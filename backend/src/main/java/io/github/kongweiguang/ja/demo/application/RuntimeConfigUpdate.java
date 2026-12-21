@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.demo.application;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+
+/**
+ * Partial configuration change accepted by the application service.
+ *
+ * @param apiKey write-only credential material; never include it in logs or responses
+ * @author kongweiguang
+ */
+public record RuntimeConfigUpdate(
+        String mode,
+        String provider,
+        String api,
+        String model,
+        String endpoint,
+        ThinkingLevel thinkingLevel,
+        String systemPrompt,
+        ToolExecutionMode toolExecutionMode,
+        Integer maxTurns,
+        @JsonIgnore String apiKey,
+        Boolean clearApiKey) {
+    /** Prevents accidental credential disclosure through diagnostic string conversion. */
+    @Override
+    public String toString() {
+        return "RuntimeConfigUpdate(mode=" + mode
+                + ", provider=" + provider
+                + ", api=" + api
+                + ", model=" + model
+                + ", thinkingLevel=" + thinkingLevel
+                + ", toolExecutionMode=" + toolExecutionMode
+                + ", maxTurns=" + maxTurns
+                + ", apiKey=<redacted>"
+                + ", clearApiKey=" + clearApiKey
+                + ")";
+    }
+}

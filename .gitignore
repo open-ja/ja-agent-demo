@@ -1,0 +1,49 @@
+# Java / Maven
+/target/
+/backend/target/
+**/target/
+*.class
+*.jar
+*.war
+*.ear
+dependency-reduced-pom.xml
+build-number.properties
+
+# Local H2 and application data
+/data/
+/backend/data/
+./data/
+*.mv.db
+*.trace.db
+*.lock.db
+
+# Node / Vite / frontend build output
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+*.tsbuildinfo
+
+# IDE
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+.classpath
+.project
+.settings/
+*.swp
+*.swo
+*~
+
+# Local secrets and logs
+.env
+.env.*
+!.env.example
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,69 @@
+server:
+  port: ${JA_DEMO_PORT:8088}
+
+spring:
+  application:
+    name: ja-agent-demo
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: "${JA_DEMO_DB_URL:jdbc:h2:file:./data/ja-demo;AUTO_SERVER=TRUE;MODE=PostgreSQL}"
+    username: ${JA_DEMO_DB_USERNAME:sa}
+    password: ${JA_DEMO_DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${JA_DEMO_DB_POOL_SIZE:10}
+      connection-timeout: 5000
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+
+ja:
+  agent:
+    enabled: true
+    model:
+      provider: ${JA_LLM_PROVIDER:magpie}
+      name: ${JA_LLM_MODEL:auto/deepseek-v4.1-flash}
+      api: ${JA_LLM_API:openai-completions}
+      endpoint: ${JA_LLM_BASE_URL:http://127.0.0.1:3425/v1}
+      credential-id: ${JA_LLM_CREDENTIAL_ID:}
+      thinking-level: ${JA_LLM_THINKING_LEVEL:HIGH}
+    system-prompt: ${JA_DEMO_SYSTEM_PROMPT:You are Ja, a reliable Java 21 backend agent assistant.}
+    max-turns: ${JA_DEMO_MAX_TURNS:12}
+    tool-execution-mode: ${JA_DEMO_TOOL_EXECUTION_MODE:PARALLEL}
+    steering-mode: ONE_AT_A_TIME
+    follow-up-mode: ONE_AT_A_TIME
+    retry:
+      max-attempts: ${JA_LLM_MAX_ATTEMPTS:3}
+      initial-delay: 300ms
+      max-delay: 10s
+    compaction:
+      context-window-tokens: 128000
+      output-reserve-tokens: 8192
+      auto-compact-threshold: 0.80
+      keep-recent-turns: 1
+  demo:
+    mode: ${JA_DEMO_MODE:live}
+    read-local-pi-auth: ${JA_DEMO_READ_LOCAL_PI_AUTH:true}
+    connection-test-timeout: ${JA_DEMO_CONNECTION_TEST_TIMEOUT:20s}
+    allowed-origins: ${JA_DEMO_CORS_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
+    mcp-servers: []
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+  info:
+    java:
+      enabled: true
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%X{requestId}] [%thread] %logger{36} - %msg%n"
+  level:
+    root: INFO
+    io.github.kongweiguang.ja.demo: INFO

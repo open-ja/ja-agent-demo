@@ -1,0 +1,237 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.demo.application;
+
+import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * Immutable public runtime settings; credential material is deliberately held by another port.
+ *
+ * <p>The endpoint is the user-facing base or complete URL, not an internal transport detail.
+ * Protocol path expansion happens only when a {@code ModelRef} is built.
+ *
+ * @author kongweiguang
+ */
+public record RuntimeConfig(
+        String mode,
+        String provider,
+        String api,
+        String model,
+        String endpoint,
+        ThinkingLevel thinkingLevel,
+        String systemPrompt,
+        ToolExecutionMode toolExecutionMode,
+        int maxTurns,
+        String credentialId) {
+    public static final String DEMO_MODE = "demo";
+    public static final String LIVE_MODE = "live";
+    public static final String DEMO_API = "demo-sim";
+    public static final String DEMO_MODEL = "ja-demo-sim";
+    public static final String DEFAULT_PROMPT = "You are Ja, a reliable Java 21 backend agent assistant.";
+    public static final String DEFAULT_MAGPIE_MODEL = "auto/deepseek-v4.1-flash";
+    public static final String DEFAULT_MAGPIE_ENDPOINT = "http://127.0.0.1:3425/v1";
+    private static final Set<String> SUPPORTED_APIS = Set.of(
+            DEMO_API,
+            ModelApi.OPENAI_COMPLETIONS,
+            ModelApi.OPENAI_RESPONSES,
+            ModelApi.ANTHROPIC_MESSAGES);
+
+    /** Normalizes and validates every non-secret value at the application boundary. */
+    public RuntimeConfig {
+        api = requireText(api, "api", 64).toLowerCase(Locale.ROOT);
+        if (!SUPPORTED_APIS.contains(api)) {
+            throw new IllegalArgumentException("Unsupported api: " + api);
+        }
+        mode = normalizeMode(mode, api);
+        provider = requireText(provider, "provider", 64).toLowerCase(Locale.ROOT);
+        model = requireText(model, "model", 512);
+        endpoint = endpoint == null ? "" : endpoint.trim();
+        if (endpoint.length() > 2_048) {
+            throw new IllegalArgumentException("endpoint is too long");
+        }
+        thinkingLevel = Objects.requireNonNull(thinkingLevel, "thinkingLevel");
+        systemPrompt = systemPrompt == null ? DEFAULT_PROMPT : systemPrompt;
+        toolExecutionMode = Objects.requireNonNull(toolExecutionMode, "toolExecutionMode");
+        credentialId = requireText(credentialId, "credentialId", 128);
+        if (maxTurns <= 0 || maxTurns > 100) {
+            throw new IllegalArgumentException("maxTurns must be between 1 and 100");
+        }
+        if (systemPrompt.length() > 20_000) {
+            throw new IllegalArgumentException("systemPrompt is too long");
+        }
+    }
+
+    /** Returns credential-free local demonstration settings. */
+    public static RuntimeConfig demo() {
+        return new RuntimeConfig(
+                DEMO_MODE,
+                "demo",
+                DEMO_API,
+                DEMO_MODEL,
+                "",
+                ThinkingLevel.MEDIUM,
+                DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "DEMO_API_KEY");
+    }
+
+    /** Maps Starter and demo properties into one validated public route. */
+    public static RuntimeConfig from(JaAgentProperties properties, DemoProperties demoProperties) {
+        Objects.requireNonNull(properties, "properties");
+        Objects.requireNonNull(demoProperties, "demoProperties");
+        JaAgentProperties.ModelProperties model = properties.getModel();
+        String requestedMode = demoProperties.getMode();
+        String configuredApi = model.getApi() == null || model.getApi().isBlank()
+                ? ModelApi.OPENAI_COMPLETIONS
+                : model.getApi();
+        boolean demo = DEMO_MODE.equalsIgnoreCase(normalizeRequestedMode(requestedMode))
+                || DEMO_API.equalsIgnoreCase(configuredApi.trim());
+        if (demo) {
+            return new RuntimeConfig(
+                    DEMO_MODE,
+                    "demo",
+                    DEMO_API,
+                    DEMO_MODEL,
+                    "",
+                    model.getThinkingLevel() == null ? ThinkingLevel.MEDIUM : model.getThinkingLevel(),
+                    properties.getSystemPrompt() == null || properties.getSystemPrompt().isBlank()
+                            ? DEFAULT_PROMPT
+                            : properties.getSystemPrompt(),
+                    properties.getToolExecutionMode(),
+                    properties.getMaxTurns() <= 0 ? 12 : properties.getMaxTurns(),
+                    "DEMO_API_KEY");
+        }
+
+        String api = configuredApi.trim().toLowerCase(Locale.ROOT);
+        String provider = model.getProvider() == null || model.getProvider().isBlank()
+                ? defaultProvider(api)
+                : model.getProvider();
+        String name = model.getName() == null || model.getName().isBlank()
+                ? defaultModel(provider, api)
+                : model.getName();
+        String endpoint = model.getEndpoint() == null
+                ? defaultEndpoint(provider, api)
+                : model.getEndpoint().toString();
+        String prompt = properties.getSystemPrompt() == null || properties.getSystemPrompt().isBlank()
+                ? DEFAULT_PROMPT
+                : properties.getSystemPrompt();
+        ThinkingLevel thinking = model.getThinkingLevel() == null
+                ? ThinkingLevel.HIGH
+                : model.getThinkingLevel();
+        ToolExecutionMode executionMode = properties.getToolExecutionMode() == null
+                ? ToolExecutionMode.PARALLEL
+                : properties.getToolExecutionMode();
+        String credentialId = model.getCredentialId() == null || model.getCredentialId().isBlank()
+                ? defaultCredentialId(provider)
+                : model.getCredentialId();
+        return new RuntimeConfig(
+                LIVE_MODE,
+                provider,
+                api,
+                name,
+                endpoint,
+                thinking,
+                prompt,
+                executionMode,
+                properties.getMaxTurns() <= 0 ? 12 : properties.getMaxTurns(),
+                credentialId);
+    }
+
+    /** Returns whether this configuration selects the local simulated provider. */
+    public boolean isDemo() {
+        return DEMO_MODE.equals(mode) || DEMO_API.equals(api);
+    }
+
+    /** Returns the route-scoped environment credential name for a provider. */
+    public static String defaultCredentialId(String provider) {
+        return switch (provider == null ? "" : provider.toLowerCase(Locale.ROOT)) {
+            case "magpie" -> "MAGPIE_API_KEY";
+            case "anthropic" -> "ANTHROPIC_API_KEY";
+            case "deepseek" -> "DEEPSEEK_API_KEY";
+            case "demo" -> "DEMO_API_KEY";
+            default -> "OPENAI_API_KEY";
+        };
+    }
+
+    /** Returns a provider label when a protocol is changed without an explicit provider. */
+    public static String defaultProvider(String api) {
+        return switch (api) {
+            case DEMO_API -> "demo";
+            case ModelApi.ANTHROPIC_MESSAGES -> "anthropic";
+            default -> "openai";
+        };
+    }
+
+    /** Returns a usable model label for a newly selected provider route. */
+    public static String defaultModel(String provider, String api) {
+        if (DEMO_API.equals(api)) {
+            return DEMO_MODEL;
+        }
+        if ("magpie".equalsIgnoreCase(provider)) {
+            return DEFAULT_MAGPIE_MODEL;
+        }
+        if ("deepseek".equalsIgnoreCase(provider)) {
+            return "deepseek-chat";
+        }
+        if (ModelApi.ANTHROPIC_MESSAGES.equals(api)) {
+            return "claude-3-5-sonnet-latest";
+        }
+        return "gpt-4.1-mini";
+    }
+
+    /** Returns the conventional complete protocol endpoint used when no URL was supplied. */
+    public static String defaultEndpoint(String provider, String api) {
+        if ("magpie".equalsIgnoreCase(provider)) {
+            return DEFAULT_MAGPIE_ENDPOINT;
+        }
+        if (ModelApi.ANTHROPIC_MESSAGES.equals(api)) {
+            return "https://api.anthropic.com/v1/messages";
+        }
+        if (ModelApi.OPENAI_RESPONSES.equals(api)) {
+            return "https://api.openai.com/v1/responses";
+        }
+        if ("deepseek".equalsIgnoreCase(provider)) {
+            return "https://api.deepseek.com/chat/completions";
+        }
+        return "https://api.openai.com/v1/chat/completions";
+    }
+
+    /** Normalizes the two public mode values without accepting silent typos. */
+    private static String normalizeRequestedMode(String mode) {
+        if (mode == null || mode.isBlank()) {
+            return LIVE_MODE;
+        }
+        String normalized = mode.trim().toLowerCase(Locale.ROOT);
+        if ("real".equals(normalized)) {
+            return LIVE_MODE;
+        }
+        if (!LIVE_MODE.equals(normalized) && !DEMO_MODE.equals(normalized)) {
+            throw new IllegalArgumentException("Unsupported mode: " + mode);
+        }
+        return normalized;
+    }
+
+    /** Keeps the protocol authoritative while constraining the public mode value. */
+    private static String normalizeMode(String mode, String api) {
+        String normalized = normalizeRequestedMode(mode);
+        return DEMO_API.equals(api) || DEMO_MODE.equals(normalized) ? DEMO_MODE : LIVE_MODE;
+    }
+
+    /** Returns a required trimmed value with a transport-specific size bound. */
+    private static String requireText(String value, String field, int maximumLength) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(field + " must not be blank");
+        }
+        String trimmed = value.trim();
+        if (trimmed.length() > maximumLength) {
+            throw new IllegalArgumentException(field + " is too long");
+        }
+        return trimmed;
+    }
+}

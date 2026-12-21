@@ -1,0 +1,310 @@
+import { useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pencil,
+  Plus,
+  Search,
+  Settings2,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useStudio } from '../../store/StudioProvider';
+import type { SessionSummary } from '../../types';
+import { cn, formatRelativeTime } from '../../lib/utils';
+import { BrandMark } from '../ui/BrandMark';
+import { Button, IconButton } from '../ui/Button';
+import { ConfirmDialog } from '../ui/Modal';
+
+interface SessionSidebarProps {
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  onCloseMobile: () => void;
+  onOpenSettings: () => void;
+}
+
+const providerNames: Record<string, string> = {
+  magpie: 'Magpie',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  deepseek: 'DeepSeek',
+  demo: 'Demo',
+};
+
+/** Session navigation keeps search, inline rename and destructive confirmation in one compact rail. */
+export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, onOpenSettings }: SessionSidebarProps) {
+  const {
+    sessions,
+    sessionsLoading,
+    sessionsError,
+    selectedSessionId,
+    isRunning,
+    activeRunId,
+    config,
+    health,
+    selectSession,
+    createSession,
+    renameSession,
+    deleteSession,
+    refreshSessions,
+  } = useStudio();
+  const [query, setQuery] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<SessionSummary | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const renameSavingRef = useRef(false);
+  const cancelRenameRef = useRef(false);
+
+  const filtered = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    if (!normalized) return sessions;
+    return sessions.filter((session) => session.title.toLowerCase().includes(normalized));
+  }, [query, sessions]);
+
+  async function handleCreate(): Promise<void> {
+    setCreating(true);
+    const created = await createSession();
+    setCreating(false);
+    if (created) onCloseMobile();
+  }
+
+  function startRename(session: SessionSummary): void {
+    setRenamingId(session.sessionId);
+    setRenameValue(session.title);
+    cancelRenameRef.current = false;
+  }
+
+  async function commitRename(): Promise<void> {
+    if (!renamingId || renameSavingRef.current) return;
+    const session = sessions.find((item) => item.sessionId === renamingId);
+    if (!session || !renameValue.trim() || renameValue.trim() === session.title) {
+      setRenamingId(null);
+      return;
+    }
+    renameSavingRef.current = true;
+    const success = await renameSession(renamingId, renameValue);
+    renameSavingRef.current = false;
+    if (success) setRenamingId(null);
+  }
+
+  async function confirmDelete(): Promise<void> {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    const success = await deleteSession(deleteTarget.sessionId);
+    setDeleting(false);
+    if (success) setDeleteTarget(null);
+  }
+
+  const modelStatus = config?.mode === 'demo'
+    ? 'Demo 模拟模式'
+    : config
+      ? `${providerNames[config.provider] ?? config.provider} · ${config.model}`
+      : '正在读取模型配置…';
+  const healthColor = health === 'online' ? 'bg-success' : health === 'offline' ? 'bg-danger' : 'bg-warning';
+
+  return (
+    <>
+      <div className="flex h-full w-full flex-col bg-sidebar text-ink">
+        <header className={cn('flex h-[68px] shrink-0 items-center border-b border-line/80', collapsed ? 'justify-center px-3' : 'gap-3 px-4')}>
+          <BrandMark className="h-9 w-9 rounded-[12px]" />
+          {!collapsed && (
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[15px] font-semibold tracking-[-0.02em]">Ja · Agent Studio</div>
+              <div className="mt-0.5 font-mono text-[10px] tracking-[0.08em] text-faint">Java 21 Runtime</div>
+            </div>
+          )}
+          {!collapsed && (
+            <>
+              <IconButton label="收起会话栏" onClick={onToggleCollapsed} className="hidden h-8 w-8 lg:inline-flex">
+                <PanelLeftClose className="h-4 w-4" />
+              </IconButton>
+              <IconButton label="关闭会话栏" onClick={onCloseMobile} className="h-8 w-8 lg:hidden">
+                <X className="h-4 w-4" />
+              </IconButton>
+            </>
+          )}
+        </header>
+
+        <div className={cn('flex min-h-0 flex-1 flex-col', collapsed ? 'items-center px-3 py-4' : 'px-3 py-4')}>
+          {collapsed ? (
+            <div className="flex flex-col items-center gap-2">
+              <IconButton label="展开会话栏" onClick={onToggleCollapsed} className="hidden lg:inline-flex">
+                <PanelLeftOpen className="h-4 w-4" />
+              </IconButton>
+              <IconButton label="新建会话" onClick={() => void handleCreate()} disabled={creating} className="bg-accent text-white hover:bg-accent-hover hover:text-white">
+                <Plus className="h-[18px] w-[18px]" />
+              </IconButton>
+            </div>
+          ) : (
+            <>
+              <Button variant="primary" className="w-full justify-start" onClick={() => void handleCreate()} loading={creating}>
+                <Plus className="h-4 w-4" />
+                新建会话
+              </Button>
+              <div className="relative mt-3">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
+                <input
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="搜索会话…"
+                  aria-label="搜索会话"
+                  className="h-9 w-full rounded-xl border border-transparent bg-surface/70 pl-9 pr-8 text-xs text-ink outline-none transition placeholder:text-faint focus:border-accent/30 focus:bg-surface focus:ring-2 focus:ring-accent/10"
+                />
+                {query && (
+                  <button type="button" onClick={() => setQuery('')} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-faint hover:text-ink" aria-label="清空搜索">
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
+          <div className={cn('mt-5 flex min-h-0 flex-1 flex-col', collapsed && 'mt-4 w-full items-center')}>
+            {!collapsed && (
+              <div className="mb-2 flex items-center justify-between px-2 text-[11px] font-medium text-faint">
+                <span>会话</span>
+                <span className="font-mono tabular-nums">{filtered.length}</span>
+              </div>
+            )}
+            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overflow-x-hidden pb-3">
+              {sessionsLoading && !sessions.length && (
+                <div className="space-y-2 p-2" aria-label="正在加载会话">
+                  {[0, 1, 2].map((item) => <div key={item} className="h-16 animate-pulse rounded-xl bg-surface/70" />)}
+                </div>
+              )}
+              {sessionsError && !sessions.length && !collapsed && (
+                <div className="mx-1 rounded-xl border border-danger/20 bg-danger/5 p-3 text-xs leading-5 text-muted">
+                  <p className="font-medium text-danger">会话加载失败</p>
+                  <p className="mt-1 line-clamp-2">{sessionsError}</p>
+                  <button type="button" onClick={() => void refreshSessions()} className="mt-2 font-medium text-accent hover:underline">重新连接</button>
+                </div>
+              )}
+              {!sessionsLoading && !filtered.length && !sessionsError && !collapsed && (
+                <div className="px-3 py-8 text-center text-xs leading-5 text-faint">
+                  {query ? '没有匹配的会话' : '还没有会话，从一条消息开始'}
+                </div>
+              )}
+              {filtered.map((session, index) => {
+                const selected = session.sessionId === selectedSessionId;
+                const running = Boolean(session.activeRunId) || (selected && isRunning && Boolean(activeRunId));
+                if (collapsed) {
+                  return (
+                    <button
+                      key={session.sessionId}
+                      type="button"
+                      title={session.title}
+                      aria-label={`打开会话：${session.title}`}
+                      onClick={() => selectSession(session.sessionId)}
+                      className={cn(
+                        'relative mx-auto flex h-10 w-10 items-center justify-center rounded-xl font-mono text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                        selected ? 'bg-accent/12 text-accent' : 'text-muted hover:bg-surface hover:text-ink',
+                      )}
+                    >
+                      {session.title.slice(0, 1).toUpperCase() || <MessageSquare className="h-4 w-4" />}
+                      {running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
+                      <span className="sr-only">{index + 1}</span>
+                    </button>
+                  );
+                }
+                return (
+                  <div
+                    key={session.sessionId}
+                    className={cn(
+                      'group relative rounded-xl border transition-colors',
+                      selected ? 'border-accent/15 bg-surface shadow-sm' : 'border-transparent hover:bg-surface/65',
+                    )}
+                  >
+                    {renamingId === session.sessionId ? (
+                      <div className="px-3 py-2.5">
+                        <div className="flex items-center gap-2">
+                          <input
+                            value={renameValue}
+                            onChange={(event) => setRenameValue(event.target.value)}
+                            onBlur={() => { if (!cancelRenameRef.current) void commitRename(); else cancelRenameRef.current = false; }}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter') { event.preventDefault(); void commitRename(); }
+                              if (event.key === 'Escape') { event.preventDefault(); cancelRenameRef.current = true; setRenamingId(null); }
+                            }}
+                            autoFocus
+                            aria-label="会话名称"
+                            className="h-7 min-w-0 flex-1 rounded-md border border-accent/30 bg-surface px-2 text-[13px] font-medium text-ink outline-none ring-2 ring-accent/10"
+                          />
+                          <Check className="h-3.5 w-3.5 shrink-0 text-accent" />
+                        </div>
+                        <div className="mt-1.5 text-[11px] text-faint">Enter 保存 · Esc 取消</div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => { selectSession(session.sessionId); onCloseMobile(); }}
+                        onDoubleClick={() => startRename(session)}
+                        className="block w-full rounded-xl px-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                        title="双击重命名"
+                      >
+                        <div className="flex items-center gap-2 pr-12">
+                          {running && <span className="h-1.5 w-1.5 shrink-0 animate-soft-pulse rounded-full bg-success" aria-label="运行中" />}
+                          <span className={cn('min-w-0 flex-1 truncate text-[13px] leading-5', selected ? 'font-medium text-ink' : 'text-muted group-hover:text-ink')}>{session.title}</span>
+                        </div>
+                        <div className="mt-1.5 flex items-center gap-2 pl-0 text-[11px] text-faint">
+                          <span className="font-mono tabular-nums">{session.messageCount} 条消息</span>
+                          <span>·</span>
+                          <span title={new Date(session.updatedAt).toLocaleString('zh-CN')}>{formatRelativeTime(session.updatedAt)}</span>
+                        </div>
+                      </button>
+                    )}
+                    {renamingId !== session.sessionId && (
+                      <div className="absolute right-2 top-2 flex translate-x-0 gap-0.5 rounded-lg border border-line bg-surface p-0.5 opacity-100 shadow-sm transition-all sm:translate-x-1 sm:opacity-0 sm:group-hover:translate-x-0 sm:group-hover:opacity-100 sm:group-focus-within:translate-x-0 sm:group-focus-within:opacity-100">
+                        <button type="button" onClick={() => startRename(session)} className="rounded-md p-1.5 text-faint hover:bg-subtle hover:text-ink" aria-label={`重命名 ${session.title}`} title="重命名">
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button type="button" onClick={() => setDeleteTarget(session)} className="rounded-md p-1.5 text-faint hover:bg-danger/10 hover:text-danger" aria-label={`删除 ${session.title}`} title="删除">
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <footer className={cn('shrink-0 border-t border-line/80 p-3', collapsed && 'flex justify-center')}>
+          {collapsed ? (
+            <button type="button" onClick={onOpenSettings} className="relative rounded-xl p-2 text-muted transition-colors hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label="打开模型设置" title={modelStatus}>
+              <Settings2 className="h-5 w-5" />
+              <span className={cn('absolute right-1 top-1 h-2 w-2 rounded-full ring-2 ring-sidebar', healthColor)} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="group w-full rounded-xl border border-line/80 bg-surface/65 p-3 text-left transition-all hover:border-accent/25 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <div className="flex items-center gap-2">
+                <span className={cn('h-2 w-2 shrink-0 rounded-full', healthColor, health === 'online' && 'animate-soft-pulse')} />
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-medium text-muted group-hover:text-ink">{modelStatus}</span>
+                <Settings2 className="h-3.5 w-3.5 shrink-0 text-faint" />
+              </div>
+              <div className="mt-1.5 pl-4 text-[10px] text-faint">
+                {health === 'offline' ? '后端离线 · 点击检查设置' : '当前连接模型 · 点击打开设置'}
+              </div>
+            </button>
+          )}
+        </footer>
+      </div>
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => { if (!deleting) setDeleteTarget(null); }}
+        onConfirm={() => void confirmDelete()}
+        loading={deleting}
+        title="删除这个会话？"
+        description={deleteTarget ? `“${deleteTarget.title}”将从工作台移除。` : ''}
+      />
+    </>
+  );
+}

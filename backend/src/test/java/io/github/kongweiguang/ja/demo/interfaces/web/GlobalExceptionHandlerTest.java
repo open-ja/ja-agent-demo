@@ -1,0 +1,57 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+package io.github.kongweiguang.ja.demo.interfaces.web;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import java.time.Duration;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+
+/**
+ * Focused contract tests for provider-error HTTP mapping and ProblemDetail metadata.
+ *
+ * @author kongweiguang
+ */
+class GlobalExceptionHandlerTest {
+    private final GlobalExceptionHandler handler = new GlobalExceptionHandler();
+
+    /** Prevents correlation state from leaking into other tests on the same thread. */
+    @AfterEach
+    void clearMdc() {
+        MDC.clear();
+    }
+
+    /** Verifies 400/401/429/502/503 mapping plus code, requestId, and retryable metadata. */
+    @Test
+    void jaExceptionCategoriesMapToStableProblemResponses() {
+        MDC.put(RequestCorrelationFilter.MDC_KEY, "handler-test-123");
+        assertThat(handler.jaError(JaException.invalidArgument("bad")).getStatusCode())
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(handler.jaError(JaException.unauthorized("bad key")).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(handler.jaError(JaException.providerError("upstream", true, 500, null))
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+        assertThat(handler.jaError(JaException.networkTimeout("timeout", null)).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+
+        ResponseEntity<ProblemDetail> limited = handler.jaError(
+                JaException.rateLimited("slow down", 429, Duration.ofSeconds(1)));
+        assertThat(limited.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(limited.getBody().getProperties())
+                .containsEntry("code", "A0429")
+                .containsEntry("requestId", "handler-test-123")
+                .containsEntry("retryable", true);
+        assertThat(limited.getBody().toString()).doesNotContain("stackTrace");
+
+        ResponseEntity<ProblemDetail> redacted = handler.jaError(
+                JaException.invalidArgument("apiKey=secret-value Bearer token-value sk-abcdef123"));
+        assertThat(redacted.getBody().getDetail())
+                .doesNotContain("secret-value", "token-value", "sk-abcdef123")
+                .contains("[redacted]");
+    }
+}

@@ -1,0 +1,21 @@
+spring:
+  datasource:
+    url: "${JA_DEMO_DB_URL:jdbc:postgresql://127.0.0.1:5432/ja_demo}"
+    username: ${JA_DEMO_DB_USERNAME:ja_demo}
+    password: ${JA_DEMO_DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${JA_DEMO_DB_POOL_SIZE:20}
+      connection-timeout: 5000
+
+server:
+  forward-headers-strategy: ${JA_DEMO_FORWARD_HEADERS_STRATEGY:framework}
+
+ja:
+  demo:
+    # Production never reads developer credential files and does not enable Vite origins.
+    read-local-pi-auth: false
+    allowed-origins: []
+
+logging:
+  level:
+    root: ${JA_DEMO_LOG_LEVEL:INFO}
