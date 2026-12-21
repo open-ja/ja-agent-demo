@@ -1,15 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
-import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
-import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
-import io.github.kongweiguang.ja.ai.domain.model.Message;
-import io.github.kongweiguang.ja.ai.domain.model.SystemMessage;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
-import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.kongweiguang.ja.agent.application.AgentSession;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
+import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.EntryType;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
@@ -17,18 +15,32 @@ import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.SessionTree;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
+import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.json.JsonString;
+import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
 import io.github.kongweiguang.ja.demo.application.DemoCredentialResolver;
+import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.application.RuntimeConfig;
+import io.github.kongweiguang.ja.demo.domain.output.DemoOutputContracts;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ApprovalBatchView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ApprovalItemView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ApprovalResolutionView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.AttachmentMetaView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CapabilitiesResponse;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ChildRunView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactionView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.McpCapability;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.MessageView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.OutputContractView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionDetail;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionSummary;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillCapability;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillDetailResponse;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.StructuredOutputView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolCallView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolCapability;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.TreeNode;
@@ -38,8 +50,15 @@ import io.github.kongweiguang.ja.skills.domain.SkillDescriptor;
 import io.github.kongweiguang.ja.skills.domain.SkillDocument;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -50,6 +69,8 @@ import java.util.stream.Collectors;
  * @author kongweiguang
  */
 final class DemoViewMapper {
+    private static final ObjectMapper VALUE_MAPPER = new ObjectMapper();
+
     /** Prevents instantiation of this mapper holder. */
     private DemoViewMapper() {
     }
@@ -72,13 +93,14 @@ final class DemoViewMapper {
                 config.maxTurns());
     }
 
-    /** Maps tool schemas, skill descriptors, and optional MCP health into the capability directory. */
+    /** Maps tool schemas, skill descriptors, optional MCP health, and built-in output contracts. */
     static CapabilitiesResponse capabilities(
             List<AgentTool> tools, List<SkillDescriptor> skills, List<McpServerStatus> mcpServers) {
         return new CapabilitiesResponse(
                 tools.stream().map(DemoViewMapper::tool).toList(),
                 skills.stream().map(DemoViewMapper::skill).toList(),
-                mcpServers.stream().map(DemoViewMapper::mcp).toList());
+                mcpServers.stream().map(DemoViewMapper::mcp).toList(),
+                outputContracts(DemoOutputContracts.all()));
     }
 
     /** Maps one tool definition and its explicit execution flags. */
@@ -137,8 +159,18 @@ final class DemoViewMapper {
                 descriptor.name(), descriptor.description(), descriptor.tags(), document.body());
     }
 
-    /** Maps a fresh session header and active-path message count. */
+    /** Maps a fresh session header and active-path message count with idle Phase 8 defaults. */
     static SessionSummary summary(AgentSession session, String activeRunId) {
+        return summary(session, activeRunId, null, null, 0);
+    }
+
+    /** Maps a session header including suspended run identity, run state, and pending approvals. */
+    static SessionSummary summary(
+            AgentSession session,
+            String activeRunId,
+            String suspendedRunId,
+            String runState,
+            int pendingApprovalCount) {
         SessionSnapshot snapshot = session.snapshot();
         int messageCount = (int) session.tree().activePath().stream()
                 .filter(entry -> entry.type() == EntryType.MESSAGE)
@@ -150,38 +182,80 @@ final class DemoViewMapper {
                 snapshot.tipEntryId(),
                 messageCount,
                 activeRunId,
+                suspendedRunId,
+                runState,
+                pendingApprovalCount,
                 snapshot.createdAt(),
                 snapshot.updatedAt());
     }
 
-    /** Maps only the active root-to-tip path for the conversation view. */
+    /** Maps only the active root-to-tip path with Phase 8 fields left empty for legacy callers. */
     static SessionDetail detail(AgentSession session, String activeRunId) {
+        return detail(session, activeRunId, null, null, null, List.of());
+    }
+
+    /** Maps the active conversation path with approval, attachment, structured, and child projections. */
+    static SessionDetail detail(
+            AgentSession session,
+            String activeRunId,
+            String suspendedRunId,
+            String runState,
+            io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView pendingApproval,
+            List<ChildRunView> children) {
+        return detail(
+                session, activeRunId, suspendedRunId, runState, approvalBatch(pendingApproval),
+                children, Map.of(), null, null);
+    }
+
+    /** Maps one recovery-complete detail with exact structured messages and operation identity. */
+    static SessionDetail detail(
+            AgentSession session,
+            String activeRunId,
+            String suspendedRunId,
+            String runState,
+            ApprovalBatchView pendingApproval,
+            List<ChildRunView> children,
+            Map<String, StructuredOutputView> structuredOutputs,
+            String streamEpoch,
+            String activeOperationKey) {
         SessionTree tree = session.tree();
         SessionSnapshot snapshot = tree.snapshot();
+        Map<String, StructuredOutputView> outputs = structuredOutputs == null
+                ? Map.of()
+                : structuredOutputs;
         return new SessionDetail(
                 snapshot.sessionId(),
                 snapshot.title(),
                 snapshot.version(),
                 snapshot.tipEntryId(),
                 activeRunId,
-                tree.activePath().stream().map(DemoViewMapper::message).toList());
+                suspendedRunId,
+                runState,
+                pendingApproval,
+                tree.activePath().stream()
+                        .map(entry -> message(entry, snapshot.sessionId(), outputs))
+                        .toList(),
+                children == null ? List.of() : List.copyOf(children),
+                streamEpoch,
+                activeOperationKey);
     }
 
     /** Maps every appended node and marks exactly the current active path. */
     static TreeResponse tree(AgentSession session) {
         SessionTree tree = session.tree();
+        String sessionId = tree.snapshot().sessionId();
         Set<String> active = tree.activePath().stream()
                 .map(SessionEntry::id)
                 .collect(Collectors.toCollection(HashSet::new));
         List<TreeNode> nodes = tree.allEntries().stream()
-                .map(entry -> node(entry, active.contains(entry.id())))
+                .map(entry -> node(entry, active.contains(entry.id()), sessionId))
                 .toList();
-        return new TreeResponse(tree.snapshot().sessionId(), tree.snapshot().tipEntryId(), nodes);
+        return new TreeResponse(sessionId, tree.snapshot().tipEntryId(), nodes);
     }
 
     /** Maps one tree node with a bounded preview and stable revision metadata. */
-    private static TreeNode node(SessionEntry entry, boolean onActivePath) {
-        MessageView message = message(entry);
+    private static TreeNode node(SessionEntry entry, boolean onActivePath, String sessionId) {
+        MessageView message = message(entry, sessionId);
         String preview = message.text();
         if (preview == null || preview.isBlank()) {
             preview = message.thinking();
@@ -205,62 +279,184 @@ final class DemoViewMapper {
                 entry.createdAt());
     }
 
-    /** Maps all message union members and the compaction union member to one safe view. */
-    private static MessageView message(SessionEntry entry) {
+    /**
+     * Maps a persisted entry without materializing attachment payloads.
+     *
+     * <p>Message payloads are decoded structurally so {@code type=attachment} references never need
+     * an {@code AttachmentResolver}; attachment metadata comes from {@link
+     * MessageCodec#extractAttachmentRefs(JsonValue)} and preview URLs always remain session-scoped.
+     */
+    static MessageView message(SessionEntry entry, String sessionId) {
+        return message(entry, sessionId, Map.of());
+    }
+
+    /** Maps one entry and attaches structured output only to its exact final assistant entry. */
+    static MessageView message(
+            SessionEntry entry,
+            String sessionId,
+            Map<String, StructuredOutputView> structuredOutputs) {
         if (entry.type() == EntryType.COMPACTION) {
             CompactionPayload payload = CompactionPayload.fromJson(entry.payload());
             return new MessageView(
                     entry.id(), entry.parentId(), entry.type().name(), "compaction", null, null,
-                    List.of(), null, null, false, 0L, compaction(payload), entry.createdAt());
+                    List.of(), List.of(), null, null, false, 0L, compaction(payload), null,
+                    entry.createdAt());
         }
         if (entry.type() != EntryType.MESSAGE) {
             return new MessageView(
                     entry.id(), entry.parentId(), entry.type().name(), "system", null, null,
-                    List.of(), null, null, false, 0L, null, entry.createdAt());
+                    List.of(), List.of(), null, null, false, 0L, null, null, entry.createdAt());
         }
-        Message message = MessageCodec.fromJson(entry.payload());
-        if (message instanceof UserMessage user) {
-            return base(entry, "user", textOf(user.content()), null, List.of(), null, null,
-                    false, 0L, null);
+        JsonObject payload = requirePayload(entry);
+        String messageType = textField(payload.get("type"));
+        List<AttachmentMetaView> attachments = attachmentViews(entry, sessionId);
+        if ("user".equals(messageType)) {
+            return messageView(entry, "user", textFromContent(payload), null, List.of(),
+                    attachments, null, null, false, 0L, null, null);
         }
-        if (message instanceof AssistantMessage assistant) {
-            List<ToolCallView> calls = assistant.toolCalls().stream()
-                    .map(DemoViewMapper::toolCall)
-                    .toList();
-            return base(entry, "assistant", assistant.text(), assistant.thinking(), calls,
-                    null, null, assistant.errorMessage() != null, assistant.duration().toMillis(), null);
+        if ("assistant".equals(messageType)) {
+            boolean isError = textField(payload.get("errorMessage")) != null;
+            return messageView(
+                    entry, "assistant", textFromContent(payload), thinkingFromContent(payload),
+                    toolCalls(payload), attachments, null, null, isError,
+                    durationMillis(textField(payload.get("duration"))), null,
+                    structuredOutputs == null ? null : structuredOutputs.get(entry.id()));
         }
-        if (message instanceof ToolResultMessage result) {
-            return base(entry, "tool", textOf(result.content()), null, List.of(),
-                    result.toolCallId(), result.toolName(), result.isError(), result.duration().toMillis(), null);
+        if ("tool-result".equals(messageType)) {
+            return messageView(
+                    entry, "tool", textFromContent(payload), null, List.of(), attachments,
+                    textField(payload.get("toolCallId")),
+                    textField(payload.get("toolName")),
+                    booleanField(payload.get("isError")),
+                    durationMillis(textField(payload.get("duration"))),
+                    null,
+                    null);
         }
-        if (message instanceof SystemMessage system) {
-            return base(entry, "system", system.content(), null, List.of(), null, null,
-                    false, 0L, null);
+        if ("system".equals(messageType)) {
+            return messageView(
+                    entry, "system", textField(payload.get("content")), null, List.of(),
+                    attachments, null, null, false, 0L, null, null);
         }
         throw new IllegalArgumentException("Unsupported persisted message type");
     }
 
     /** Creates a complete message view with nulls for fields not applicable to the variant. */
-    private static MessageView base(
+    private static MessageView messageView(
             SessionEntry entry,
             String role,
             String text,
             String thinking,
             List<ToolCallView> calls,
+            List<AttachmentMetaView> attachments,
             String toolCallId,
             String toolName,
             boolean isError,
             long durationMillis,
-            CompactionView compaction) {
+            CompactionView compaction,
+            StructuredOutputView structuredOutput) {
         return new MessageView(
                 entry.id(), entry.parentId(), entry.type().name(), role, text, thinking, calls,
-                toolCallId, toolName, isError, durationMillis, compaction, entry.createdAt());
+                attachments, toolCallId, toolName, isError, durationMillis, compaction,
+                structuredOutput, entry.createdAt());
     }
 
-    /** Maps a tool call while recursively converting its arguments to plain JSON values. */
-    private static ToolCallView toolCall(ToolCall call) {
-        return new ToolCallView(call.id(), call.name(), JsonViews.toJava(call.arguments()));
+    /** Extracts durable attachment references and projects them to same-origin preview metadata. */
+    private static List<AttachmentMetaView> attachmentViews(SessionEntry entry, String sessionId) {
+        if (entry.type() != EntryType.MESSAGE) {
+            return List.of();
+        }
+        return MessageCodec.extractAttachmentRefs(entry.payload()).stream()
+                .map(reference -> new AttachmentMetaView(
+                        reference.attachmentId(),
+                        reference.modality().name(),
+                        reference.mimeType(),
+                        reference.fileName(),
+                        reference.sizeBytes(),
+                        "/api/v1/sessions/" + encodePath(sessionId)
+                                + "/attachments/" + encodePath(reference.attachmentId())))
+                .toList();
+    }
+
+    /** Requires a persisted message payload to be a JSON object. */
+    private static JsonObject requirePayload(SessionEntry entry) {
+        if (entry.payload() instanceof JsonObject object) {
+            return object;
+        }
+        throw new IllegalArgumentException("Persisted message payload must be an object");
+    }
+
+    /** Reads a string JSON field or returns null for absent/null/other JSON types. */
+    private static String textField(JsonValue value) {
+        return value instanceof JsonString string ? string.value() : null;
+    }
+
+    /** Reads a boolean JSON field or returns false when absent. */
+    private static boolean booleanField(JsonValue value) {
+        return value instanceof JsonBoolean bool && bool.value();
+    }
+
+    /** Returns persisted content blocks from a message payload, tolerating system string content. */
+    private static List<JsonValue> contentBlocks(JsonObject payload) {
+        return payload.get("content") instanceof JsonArray array ? array.values() : List.of();
+    }
+
+    /** Concatenates visible text blocks in original order. */
+    private static String textFromContent(JsonObject payload) {
+        StringBuilder text = new StringBuilder();
+        for (JsonValue blockValue : contentBlocks(payload)) {
+            if (blockValue instanceof JsonObject block
+                    && "text".equals(textField(block.get("type")))) {
+                String value = textField(block.get("text"));
+                if (value != null) {
+                    text.append(value);
+                }
+            }
+        }
+        return text.toString();
+    }
+
+    /** Concatenates assistant thinking blocks in original order. */
+    private static String thinkingFromContent(JsonObject payload) {
+        StringBuilder thinking = new StringBuilder();
+        for (JsonValue blockValue : contentBlocks(payload)) {
+            if (blockValue instanceof JsonObject block
+                    && "thinking".equals(textField(block.get("type")))) {
+                String value = textField(block.get("thinking"));
+                if (value != null) {
+                    thinking.append(value);
+                }
+            }
+        }
+        return thinking.toString();
+    }
+
+    /** Maps persisted tool-call blocks without touching attachment blocks. */
+    private static List<ToolCallView> toolCalls(JsonObject payload) {
+        List<ToolCallView> calls = new ArrayList<>();
+        for (JsonValue blockValue : contentBlocks(payload)) {
+            if (!(blockValue instanceof JsonObject block)
+                    || !"tool-call".equals(textField(block.get("type")))) {
+                continue;
+            }
+            JsonValue arguments = block.get("arguments");
+            calls.add(new ToolCallView(
+                    textField(block.get("id")),
+                    textField(block.get("name")),
+                    arguments == null ? null : JsonViews.toJava(arguments)));
+        }
+        return calls;
+    }
+
+    /** Parses a persisted ISO-8601 duration, defaulting to zero when absent or malformed. */
+    private static long durationMillis(String isoDuration) {
+        if (isoDuration == null || isoDuration.isBlank()) {
+            return 0L;
+        }
+        try {
+            return Duration.parse(isoDuration).toMillis();
+        } catch (RuntimeException ignored) {
+            return 0L;
+        }
     }
 
     /** Maps the compaction payload to its frozen transport shape. */
@@ -276,13 +472,175 @@ final class DemoViewMapper {
                 .orElseGet(() -> new CompactResponse(false, "", 0L, 0L));
     }
 
-    /** Concatenates visible text blocks and ignores images and opaque signatures. */
-    private static String textOf(List<ContentBlock> content) {
-        return content.stream()
-                .filter(TextContent.class::isInstance)
-                .map(TextContent.class::cast)
-                .map(TextContent::text)
-                .collect(Collectors.joining());
+    /** Maps one domain approval batch into the frozen transport shape. */
+    static ApprovalBatchView approvalBatch(
+            io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView batch) {
+        return approvalBatch(batch, null);
+    }
+
+    /** Maps a batch with its authoritative durable state; legacy callers derive an open state. */
+    static ApprovalBatchView approvalBatch(
+            io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView batch,
+            ApprovalBatchStatus durableState) {
+        if (batch == null) {
+            return null;
+        }
+        String state = durableState != null
+                ? durableState.name()
+                : batch.approvals().stream().anyMatch(item -> item.status() == ApprovalStatus.PENDING)
+                        ? "WAITING"
+                        : "READY";
+        return new ApprovalBatchView(
+                batch.batchId(),
+                batch.runId(),
+                batch.batchVersion(),
+                batch.expectedSessionVersion(),
+                batch.serverTime(),
+                batch.approvals().stream().map(DemoViewMapper::approvalItem).toList(),
+                state);
+    }
+
+    /** Maps one approval request with a redacted argument summary and optional resolution. */
+    private static ApprovalItemView approvalItem(ApprovalView view) {
+        Map<String, Object> argumentSummary = toMap(view.request().argumentSummary());
+        return new ApprovalItemView(
+                view.request().approvalId(),
+                view.request().batchId(),
+                view.request().toolCallId(),
+                view.request().toolName(),
+                view.request().reason(),
+                argumentSummary == null ? Map.of() : argumentSummary,
+                view.status().name(),
+                view.request().createdAt(),
+                view.request().expiresAt(),
+                view.resolution() == null ? null : approvalResolution(view.resolution()));
+    }
+
+    /** Maps one recorded approval decision and its authenticated owner. */
+    private static ApprovalResolutionView approvalResolution(ApprovalResolution resolution) {
+        return new ApprovalResolutionView(
+                resolution.approvalId(),
+                resolution.decision().name(),
+                resolution.decidedBy(),
+                resolution.reason(),
+                resolution.decidedAt());
+    }
+
+    /** Maps built-in structured-output registrations into display templates with real schemas. */
+    static List<OutputContractView> outputContracts(List<DemoOutputContracts.Registration> registrations) {
+        return registrations.stream().map(DemoViewMapper::outputContract).toList();
+    }
+
+    /** Maps one registered output contract and its generated JSON Schema. */
+    private static OutputContractView outputContract(DemoOutputContracts.Registration registration) {
+        Map<String, Object> schema = toMap(registration.contract().schema());
+        return new OutputContractView(
+                registration.id(),
+                registration.name(),
+                registration.description(),
+                registration.contract().strategy().name(),
+                registration.contract().maxCorrectionAttempts(),
+                schema == null ? Map.of() : schema);
+    }
+
+    /** Maps a validated structured-output snapshot into its transport projection. */
+    static StructuredOutputView structuredOutput(
+            String runId,
+            String finalEntryId,
+            String contractId,
+            String contractName,
+            Object strategyUsed,
+            int correctionAttempts,
+            boolean valid,
+            Object value,
+            Object schema,
+            String rawJson) {
+        String strategy = strategyUsed == null || strategyUsed.toString().isBlank()
+                ? "AUTO"
+                : strategyUsed.toString();
+        return new StructuredOutputView(
+                runId,
+                finalEntryId,
+                contractId,
+                contractName,
+                strategy,
+                correctionAttempts,
+                valid,
+                toMap(value),
+                toMap(schema),
+                rawJson);
+    }
+
+    /** Maps one application snapshot without allowing a null strategy onto the wire. */
+    static StructuredOutputView structuredOutput(
+            DemoRuntimeManager.StructuredOutputSnapshot snapshot) {
+        return structuredOutput(
+                snapshot.runId(),
+                snapshot.finalEntryId(),
+                snapshot.contractId(),
+                snapshot.contractName(),
+                snapshot.strategyUsed(),
+                snapshot.correctionAttempts(),
+                snapshot.valid(),
+                snapshot.value(),
+                snapshot.schema(),
+                snapshot.rawJson());
+    }
+
+    /** Maps one child-run snapshot into the collaboration card projection. */
+    static ChildRunView childRun(
+            String childSessionId,
+            String childRunId,
+            String parentSessionId,
+            String parentRunId,
+            String title,
+            String state,
+            int turns,
+            String summary,
+            String errorMessage,
+            long durationMillis,
+            Instant createdAt) {
+        return new ChildRunView(
+                childSessionId,
+                childRunId,
+                parentSessionId,
+                parentRunId,
+                title,
+                state,
+                turns,
+                summary,
+                errorMessage,
+                durationMillis,
+                createdAt);
+    }
+
+    /** Converts a domain JSON value, Java map, or typed record/map into a string-keyed map view. */
+    private static Map<String, Object> toMap(Object value) {
+        if (value == null) {
+            return null;
+        }
+        Object converted = value;
+        if (value instanceof JsonValue jsonValue) {
+            converted = JsonViews.toJava(jsonValue);
+        }
+        if (converted instanceof Map<?, ?> map) {
+            Map<String, Object> result = new LinkedHashMap<>();
+            map.forEach((key, item) -> result.put(String.valueOf(key), item));
+            return result;
+        }
+        if (value instanceof String || value instanceof Number || value instanceof Boolean) {
+            return null;
+        }
+        return VALUE_MAPPER.convertValue(value, new TypeReference<LinkedHashMap<String, Object>>() {
+        });
+    }
+
+    /** Encodes one URL path segment without changing ordinary identifiers. */
+    private static String encodePath(String value) {
+        if (value == null) {
+            return "";
+        }
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     /** Clips previews by Unicode code point rather than splitting surrogate pairs. */

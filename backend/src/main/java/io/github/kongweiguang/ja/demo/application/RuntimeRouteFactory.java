@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
+import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
@@ -11,6 +14,7 @@ import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
 import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
 import java.net.URI;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Pure factory for public config merges and provider-neutral model routes.
@@ -41,7 +45,8 @@ final class RuntimeRouteFactory {
             return new ModelRef(
                     "demo", config.model(), DemoSimulatedProvider.API,
                     URI.create("http://localhost/demo-sim"), null,
-                    CompatibilityProfile.standard());
+                    CompatibilityProfile.standard(),
+                    fullCapabilities(true, true, true));
         }
         String api = config.api();
         String provider = config.provider();
@@ -53,7 +58,47 @@ final class RuntimeRouteFactory {
             case ModelApi.OPENAI_RESPONSES, ModelApi.ANTHROPIC_MESSAGES -> CompatibilityProfile.standard();
             default -> CompatibilityProfile.openAiCompatible();
         };
-        return new ModelRef(provider, config.model(), api, endpoint, config.credentialId(), compatibility);
+        boolean officialOpenAi = isOfficialOpenAiEndpoint(endpoint);
+        boolean nativeSchema = officialOpenAi && api.startsWith("openai-");
+        return new ModelRef(
+                provider,
+                config.model(),
+                api,
+                endpoint,
+                config.credentialId(),
+                compatibility,
+                fullCapabilities(true, nativeSchema, nativeSchema));
+    }
+
+    /**
+     * Builds explicit multimodal capabilities shared by demo and configured live routes.
+     *
+     * <p>OpenAI-compatible gateways (for example a local Magpie DeepSeek endpoint) keep native
+     * tools and forced named tool choice but leave native JSON Schema disabled so AUTO structured
+     * output cleanly selects {@code ToolFallbackStrategy}; only the official OpenAI endpoint enables
+     * native schema fields. All configured routes accept the default image and document MIME sets.
+     */
+    private static ModelCapabilities fullCapabilities(
+            boolean tools, boolean nativeJsonSchema, boolean nativeJsonSchemaWithTools) {
+        AttachmentLimits limits = AttachmentLimits.defaults();
+        return new ModelCapabilities(
+                tools,
+                nativeJsonSchema,
+                nativeJsonSchemaWithTools,
+                true,
+                Set.of(
+                        MediaModality.TEXT,
+                        MediaModality.IMAGE,
+                        MediaModality.PDF,
+                        MediaModality.TEXT_DOCUMENT),
+                limits.allowedMimeTypes(),
+                limits);
+    }
+
+    /** Returns whether the complete endpoint targets the official OpenAI API host. */
+    private static boolean isOfficialOpenAiEndpoint(URI endpoint) {
+        String host = endpoint.getHost();
+        return host != null && "api.openai.com".equalsIgnoreCase(host);
     }
 
     /** Merges a partial web command with the current immutable configuration. */

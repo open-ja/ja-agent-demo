@@ -29,6 +29,7 @@ public class DemoHealthController {
                 "UP",
                 System.getProperty("java.version", "unknown"),
                 "jdbc",
-                manager.activeRunCount());
+                manager.activeRunCount(),
+                manager.waitingRunCount());
     }
 }

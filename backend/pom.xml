@@ -56,6 +56,11 @@
             <artifactId>ja-agent-mcp</artifactId>
             <version>${ja.version}</version>
         </dependency>
+        <dependency>
+            <groupId>io.github.kongweiguang</groupId>
+            <artifactId>ja-agent-observability</artifactId>
+            <version>${ja.version}</version>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>

@@ -1,0 +1,267 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { RunStreamManager } from '../runStreamManager.ts';
+import type { RunStreamCallbacks, RunStreamDependencies } from '../runStreamManager.ts';
+import type { ConsumeOptions, RunStreamOutcome } from '../../lib/sse.ts';
+import type { AgentStreamEvent, ConnectionState } from '../../types.ts';
+
+interface PendingStream {
+  options: ConsumeOptions;
+  resolve: (outcome: RunStreamOutcome) => void;
+  reject: (error: unknown) => void;
+}
+
+interface ConnectionRecord {
+  sessionId: string;
+  runId: string;
+  state: ConnectionState;
+}
+
+interface Harness {
+  manager: RunStreamManager;
+  streams: PendingStream[];
+  connections: ConnectionRecord[];
+  events: Array<{ sessionId: string; runId: string; eventName: string }>;
+  terminals: Array<{ sessionId: string; runId: string; eventName: string }>;
+  suspended: Array<{ sessionId: string; runId: string }>;
+  epochChanges: Array<{ sessionId: string; runId: string; epoch: string }>;
+  unrecoverable: unknown[];
+  waitCalls: number;
+}
+
+function createHarness(): Harness {
+  const streams: PendingStream[] = [];
+  const connections: ConnectionRecord[] = [];
+  const events: Harness['events'] = [];
+  const terminals: Harness['terminals'] = [];
+  const suspended: Harness['suspended'] = [];
+  const epochChanges: Harness['epochChanges'] = [];
+  const unrecoverable: unknown[] = [];
+  const harness: Harness = {
+    manager: null as unknown as RunStreamManager,
+    streams,
+    connections,
+    events,
+    terminals,
+    suspended,
+    epochChanges,
+    unrecoverable,
+    waitCalls: 0,
+  };
+
+  const callbacks: RunStreamCallbacks = {
+    onConnection: (sessionId, runId, state) => connections.push({ sessionId, runId, state }),
+    onEvent: (sessionId, runId, eventName) => events.push({ sessionId, runId, eventName }),
+    onTerminal: (info, eventName) => terminals.push({ sessionId: info.sessionId, runId: info.runId, eventName }),
+    onDisconnect: () => undefined,
+    onReconnected: () => undefined,
+    onUnrecoverable: (_info, error) => unrecoverable.push(error),
+    onSuspended: (sessionId, runId) => suspended.push({ sessionId, runId }),
+    onEpochChange: (info, epoch) => epochChanges.push({ sessionId: info.sessionId, runId: info.runId, epoch }),
+  };
+  const dependencies: RunStreamDependencies = {
+    consumeRunEvents: (options) => new Promise<RunStreamOutcome>((resolve, reject) => {
+      options.onOpen();
+      streams.push({ options, resolve, reject });
+    }),
+    waitForReconnect: async () => {
+      harness.waitCalls += 1;
+      return true;
+    },
+  };
+  harness.manager = new RunStreamManager(callbacks, dependencies);
+  return harness;
+}
+
+async function flush(times = 5): Promise<void> {
+  for (let index = 0; index < times; index += 1) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+/** Delivers one SSE frame in order and resolves terminal outcomes like the real consumer. */
+function emit(
+  stream: PendingStream,
+  eventName: string,
+  event: AgentStreamEvent,
+): boolean | void {
+  if (typeof event.sequence === 'number') stream.options.onSequence(event.sequence);
+  const result = stream.options.onEvent(eventName, { type: eventName, ...event });
+  if (result === false) stream.resolve('terminal');
+  return result;
+}
+
+test('run_suspended closes SSE without reconnecting and keeps the cursor for same-epoch resume', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-1', { streamEpoch: 'epoch-1' });
+  await flush();
+
+  assert.equal(harness.streams.length, 1);
+  const stream = harness.streams[0];
+  assert.equal(stream.options.runId, 'run-1');
+  assert.equal(stream.options.afterSequence, 0);
+  assert.equal(stream.options.streamEpoch, 'epoch-1');
+
+  emit(stream, 'approval_requested', { sequence: 1, streamEpoch: 'epoch-1' });
+  assert.equal(emit(stream, 'run_suspended', { sequence: 2, streamEpoch: 'epoch-1' }), true);
+  stream.resolve('suspended');
+  await flush(8);
+
+  assert.deepEqual(harness.suspended, [{ sessionId: 'sess-1', runId: 'run-1' }]);
+  assert.equal(harness.terminals.length, 0);
+  assert.equal(harness.unrecoverable.length, 0);
+  assert.equal(harness.streams.length, 1);
+  assert.equal(harness.waitCalls, 0);
+  assert.equal(harness.connections.at(-1)?.state, 'closed');
+  assert.equal(harness.connections.some((item) => item.state === 'reconnecting'), false);
+
+  // Auto-ensure while suspended must not reopen the paused stream and create a refresh loop.
+  harness.manager.ensure('sess-1', 'run-1');
+  await flush();
+  assert.equal(harness.streams.length, 1);
+  assert.equal(harness.suspended.length, 1);
+
+  // Approval resume restarts SSE on the same runId from the persisted cursor in the same epoch.
+  harness.manager.resume('sess-1', 'run-1', 'epoch-1');
+  await flush();
+  assert.equal(harness.streams.length, 2);
+  const resumed = harness.streams[1];
+  assert.equal(resumed.options.runId, 'run-1');
+  assert.equal(resumed.options.afterSequence, 2);
+  assert.equal(resumed.options.streamEpoch, 'epoch-1');
+  assert.equal(harness.epochChanges.length, 0);
+});
+
+test('suspended outcome directly from consumeRunEvents closes and notifies exactly once', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-2', 'run-2', { streamEpoch: 'epoch-1' });
+  await flush();
+
+  harness.streams[0].resolve('suspended');
+  await flush(8);
+
+  assert.deepEqual(harness.suspended, [{ sessionId: 'sess-2', runId: 'run-2' }]);
+  assert.equal(harness.terminals.length, 0);
+  assert.equal(harness.waitCalls, 0);
+  assert.equal(harness.streams.length, 1);
+  assert.equal(harness.connections.at(-1)?.state, 'closed');
+});
+
+test('epoch change notifies the store and resets the cursor; a new epoch resumes from zero', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-1', { streamEpoch: 'epoch-1' });
+  await flush();
+  const first = harness.streams[0];
+
+  emit(first, 'approval_requested', { sequence: 5, streamEpoch: 'epoch-1' });
+  assert.equal(harness.epochChanges.length, 0);
+
+  // Server restarted: the epoch advances and sequences begin again from 1.
+  first.options.onEpochChange?.('epoch-2');
+  emit(first, 'message_start', { sequence: 1, streamEpoch: 'epoch-2', messageType: 'assistant' });
+  assert.deepEqual(harness.epochChanges, [{ sessionId: 'sess-1', runId: 'run-1', epoch: 'epoch-2' }]);
+
+  emit(first, 'run_suspended', { sequence: 2, streamEpoch: 'epoch-2' });
+  first.resolve('suspended');
+  await flush(8);
+  assert.equal(harness.streams.length, 1);
+
+  // Approval resume after another server epoch restarts the same runId with afterSequence=0.
+  harness.manager.resume('sess-1', 'run-1', 'epoch-3');
+  await flush();
+  assert.equal(harness.streams.length, 2);
+  const resumed = harness.streams[1];
+  assert.equal(resumed.options.runId, 'run-1');
+  assert.equal(resumed.options.streamEpoch, 'epoch-3');
+  assert.equal(resumed.options.afterSequence, 0);
+  assert.deepEqual(harness.epochChanges.at(-1), { sessionId: 'sess-1', runId: 'run-1', epoch: 'epoch-3' });
+});
+
+test('P1-03: epoch-reset outcome reconnects immediately from sequence 0 under the new epoch', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-1', { streamEpoch: 'epoch-1' });
+  await flush();
+  const first = harness.streams[0];
+  first.options.onSequence(7); // cursor advanced under the old epoch
+
+  // The SSE layer discovered the mismatch on a request opened with afterSequence=7: it
+  // notifies the manager, aborts the stale request and resolves 'epoch-reset'.
+  first.options.onEpochChange?.('epoch-2');
+  first.options.onEpochDiscovered?.('epoch-2', 'epoch-1');
+  first.resolve('epoch-reset');
+  await flush(8);
+
+  assert.equal(harness.streams.length, 2);
+  const reconnected = harness.streams[1];
+  assert.equal(reconnected.options.afterSequence, 0);
+  assert.equal(reconnected.options.streamEpoch, 'epoch-2');
+  assert.deepEqual(harness.epochChanges, [{ sessionId: 'sess-1', runId: 'run-1', epoch: 'epoch-2' }]);
+  assert.equal(harness.waitCalls, 0); // no backoff before the from-zero reconnect
+});
+
+test('P1-03: ensure() with a mismatched epoch aborts the live request and recreates from zero', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-1', { streamEpoch: 'epoch-1' });
+  await flush();
+  harness.streams[0].options.onSequence(4);
+
+  harness.manager.ensure('sess-1', 'run-1', { streamEpoch: 'epoch-2' });
+  await flush(8);
+
+  assert.equal(harness.streams.length, 2);
+  assert.equal(harness.streams[1].options.afterSequence, 0);
+  assert.equal(harness.streams[1].options.streamEpoch, 'epoch-2');
+  assert.deepEqual(harness.epochChanges.at(-1), { sessionId: 'sess-1', runId: 'run-1', epoch: 'epoch-2' });
+});
+
+test('P2-10: cursor eviction removes persisted sessionStorage entries and stays bounded', async () => {
+  // Minimal in-memory sessionStorage stub (node has no browser storage).
+  const store = new Map<string, string>();
+  const globalRef = globalThis as { sessionStorage?: unknown };
+  const previous = globalRef.sessionStorage;
+  globalRef.sessionStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => { store.set(key, String(value)); },
+    removeItem: (key: string) => { store.delete(key); },
+  };
+  try {
+    const harness = createHarness();
+    for (let i = 0; i < 105; i += 1) {
+      harness.manager.ensure(`sess-${i}`, `run-${i}`, { streamEpoch: 'epoch-1' });
+      await flush(2);
+      harness.streams[i]?.options.onSequence(1);
+    }
+    const cursorKeys = [...store.keys()].filter((key) => key.startsWith('ja-studio-cursor:'));
+    assert.ok(cursorKeys.length <= 100, `expected bounded cursors, got ${cursorKeys.length}`);
+    assert.equal(store.has('ja-studio-cursor:run-0'), false); // evicted LRU entry purged
+    assert.equal(store.has('ja-studio-cursor:run-104'), true);
+    harness.manager.abortAll();
+    assert.equal([...store.keys()].filter((key) => key.startsWith('ja-studio-cursor:')).length, 0);
+  } finally {
+    if (previous === undefined) delete globalRef.sessionStorage;
+    else globalRef.sessionStorage = previous;
+  }
+});
+
+test('terminal event converges without reconnect and later ensure does not restart', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-1', { streamEpoch: 'epoch-1' });
+  await flush();
+  const stream = harness.streams[0];
+
+  emit(stream, 'message_start', { sequence: 1, streamEpoch: 'epoch-1', messageType: 'assistant' });
+  assert.equal(emit(stream, 'run_completed', { sequence: 2, streamEpoch: 'epoch-1', state: 'COMPLETED' }), false);
+  await flush(8);
+
+  assert.deepEqual(harness.terminals, [{ sessionId: 'sess-1', runId: 'run-1', eventName: 'run_completed' }]);
+  assert.equal(harness.streams.length, 1);
+  assert.equal(harness.waitCalls, 0);
+  assert.equal(harness.unrecoverable.length, 0);
+  assert.equal(harness.connections.at(-1)?.state, 'connected');
+  assert.equal(harness.connections.some((item) => item.state === 'reconnecting'), false);
+
+  harness.manager.ensure('sess-1', 'run-1');
+  await flush();
+  assert.equal(harness.streams.length, 1);
+  assert.equal(harness.terminals.length, 1);
+});

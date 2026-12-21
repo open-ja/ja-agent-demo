@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
+import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
@@ -25,6 +26,8 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 /**
@@ -100,12 +103,16 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(JaException.class)
     public ResponseEntity<ProblemDetail> jaError(JaException error) {
         HttpStatus status = switch (error.errorCode()) {
-            case INVALID_ARGUMENT, CLIENT_ERROR -> HttpStatus.BAD_REQUEST;
+            case INVALID_ARGUMENT, CLIENT_ERROR, INVALID_ATTACHMENT -> HttpStatus.BAD_REQUEST;
             case UNAUTHORIZED -> HttpStatus.UNAUTHORIZED;
             case RATE_LIMITED -> HttpStatus.TOO_MANY_REQUESTS;
             case PROVIDER_ERROR, PROTOCOL_ERROR -> HttpStatus.BAD_GATEWAY;
             case NETWORK_TIMEOUT, PROVIDER_NOT_FOUND, SLOW_SUBSCRIBER -> HttpStatus.SERVICE_UNAVAILABLE;
-            case CANCELLED -> HttpStatus.CONFLICT;
+            case CANCELLED, APPROVAL_CONFLICT, RUN_OUTCOME_UNKNOWN -> HttpStatus.CONFLICT;
+            case UNSUPPORTED_MEDIA -> HttpStatus.UNSUPPORTED_MEDIA_TYPE;
+            case ATTACHMENT_TOO_LARGE -> HttpStatus.PAYLOAD_TOO_LARGE;
+            case OUTPUT_VALIDATION_FAILED, UNSUPPORTED_RESPONSE_FORMAT -> HttpStatus.UNPROCESSABLE_ENTITY;
+            case APPROVAL_EXPIRED -> HttpStatus.GONE;
             case INTERNAL_ERROR -> HttpStatus.INTERNAL_SERVER_ERROR;
         };
         String detail = status.is5xxServerError()
@@ -116,6 +123,32 @@ public class GlobalExceptionHandler {
                     requestId(), error.code(), error.errorCode());
         }
         return problem(status, "Agent request error", detail, error.code(), error.retryable());
+    }
+
+    /** Maps Servlet multipart size rejections to the attachment size-budget error code. */
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public ResponseEntity<ProblemDetail> uploadTooLarge(MaxUploadSizeExceededException error) {
+        return problem(
+                HttpStatus.PAYLOAD_TOO_LARGE,
+                "Payload too large",
+                "The uploaded attachment exceeds the server size limit",
+                JaErrorCode.ATTACHMENT_TOO_LARGE.code(),
+                false);
+    }
+
+    /** Preserves explicit web status failures such as fail-closed 401 identity rejection. */
+    @ExceptionHandler(ResponseStatusException.class)
+    public ResponseEntity<ProblemDetail> responseStatus(ResponseStatusException error) {
+        HttpStatus status = HttpStatus.valueOf(error.getStatusCode().value());
+        String detail = error.getReason() == null || error.getReason().isBlank()
+                ? status.getReasonPhrase()
+                : error.getReason();
+        return problem(
+                status,
+                status.getReasonPhrase(),
+                detail,
+                "A" + String.format(java.util.Locale.ROOT, "%04d", status.value()),
+                false);
     }
 
     /** Maps ordinary argument validation failures to 400. */
@@ -139,6 +172,7 @@ public class GlobalExceptionHandler {
         ProblemDetail body = ProblemDetail.forStatusAndDetail(status, safeText(detail));
         body.setTitle(title);
         body.setProperty("code", code);
+        body.setProperty("errorCode", code);
         body.setProperty("requestId", requestId());
         body.setProperty("retryable", retryable);
         return ResponseEntity.status(status)

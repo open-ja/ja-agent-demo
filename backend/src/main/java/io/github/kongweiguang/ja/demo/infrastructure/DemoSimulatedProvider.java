@@ -3,13 +3,20 @@ package io.github.kongweiguang.ja.demo.infrastructure;
 
 import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
+import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
+import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
@@ -21,9 +28,13 @@ import io.github.kongweiguang.ja.ai.domain.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
 import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.infrastructure.provider.AssistantMessageAccumulator;
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -36,10 +47,10 @@ import org.slf4j.LoggerFactory;
  * High-fidelity, credential-free {@link ModelProvider} for the executable demo.
  *
  * <p>Each request gets an isolated accumulator and cancellation scope. Scenario state is keyed by
- * the runtime's run id only to remember the original scenario across tool and steering turns; all
- * emitted content and tool arguments remain request-local. Real tool results are read from the
- * next completion request, so the second turn is a genuine Agent loop rather than a canned SSE
- * response.
+ * the runtime's run id only to remember the original scenario across tool, approval, correction,
+ * and steering turns; all emitted content and tool arguments remain request-local. Real tool
+ * results, attachments, approval decisions, and correction diagnostics are read from the next
+ * completion request, so later turns are genuine Agent loop iterations rather than canned responses.
  *
  * @author kongweiguang
  */
@@ -48,6 +59,18 @@ public final class DemoSimulatedProvider implements ModelProvider {
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoSimulatedProvider.class);
     private static final int MAX_REMEMBERED_RUNS = 256;
     private static final int TEXT_CHUNK_CODE_POINTS = 32;
+    private static final ModelCapabilities FULL_CAPABILITIES = new ModelCapabilities(
+            true,
+            true,
+            true,
+            true,
+            Set.of(
+                    MediaModality.TEXT,
+                    MediaModality.IMAGE,
+                    MediaModality.PDF,
+                    MediaModality.TEXT_DOCUMENT),
+            fullMimeTypes(),
+            AttachmentLimits.defaults());
 
     private final JsonCodec codec = new JacksonJsonCodec();
     private final ConcurrentHashMap<String, DemoScriptState> scripts = new ConcurrentHashMap<>();
@@ -59,6 +82,25 @@ public final class DemoSimulatedProvider implements ModelProvider {
     @Override
     public String api() {
         return API;
+    }
+
+    /**
+     * Declares the full demo protocol ceiling intersected with the model route's own capabilities.
+     *
+     * <p>Intersection only narrows capabilities, so a restricted model route can never gain schema
+     * or media support merely because the simulated provider is selected.
+     */
+    @Override
+    public ModelCapabilities capabilities(ModelRef model) {
+        Objects.requireNonNull(model, "model");
+        return FULL_CAPABILITIES.intersect(model.capabilities());
+    }
+
+    /** Builds the complete image and document MIME allow-list declared by the simulated route. */
+    private static Set<String> fullMimeTypes() {
+        LinkedHashSet<String> types = new LinkedHashSet<>(AttachmentLimits.DEFAULT_IMAGE_MIME_TYPES);
+        types.addAll(AttachmentLimits.DEFAULT_DOCUMENT_MIME_TYPES);
+        return Set.copyOf(types);
     }
 
     /**
@@ -98,18 +140,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
             cancellation.throwIfCancelled();
             accumulator.start();
             RequestScript script = script(request, scriptKey);
-            if (script.turn() == 1 && script.scenario() != DemoScenario.GENERAL) {
-                emitFirstTurn(accumulator, script, cancellation);
-                complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
-            } else {
-                String thinking = finalThinking(script);
-                emitThinking(accumulator, thinking, cancellation);
-                String report = DemoReportRenderer.render(
-                        request, script.scenario(), script.latestUserText(),
-                        script.guidance(), script.originalPrompt());
-                emitText(accumulator, report, cancellation);
-                complete(accumulator, stream, request, script, StopReason.STOP, report);
-            }
+            DemoScenario scenario = effectiveScenario(request, script.scenario());
+            emitScenario(accumulator, stream, request, script, scenario, cancellation);
         } catch (Throwable error) {
             JaException failure = normalize(error, cancellation);
             AssistantMessage message = accumulator.error(failure);
@@ -120,12 +152,209 @@ public final class DemoSimulatedProvider implements ModelProvider {
         }
     }
 
+    /** Selects the response plan from request shape and the stored prompt scenario. */
+    private void emitScenario(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            DemoScenario scenario,
+            CancellationToken cancellation) {
+        switch (scenario) {
+            case INCIDENT, CALC, LONG -> {
+                if (script.turn() == 1) {
+                    emitFirstTurn(accumulator, script, scenario, cancellation);
+                    complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+                } else {
+                    emitFinalReport(accumulator, stream, request, script, scenario, cancellation);
+                }
+            }
+            case GENERAL -> emitFinalReport(accumulator, stream, request, script, scenario, cancellation);
+            case APPROVAL_SINGLE, APPROVAL_EXPIRY -> emitApprovalSingle(
+                    accumulator, stream, request, script, scenario, cancellation);
+            case APPROVAL_BATCH -> emitApprovalBatch(
+                    accumulator, stream, request, script, cancellation);
+            case STRUCTURED_RETRY -> emitStructuredRetry(
+                    accumulator, stream, request, script, cancellation);
+            case MULTIMODAL -> emitFinalReport(accumulator, stream, request, script, scenario, cancellation);
+            case SUBRUN -> emitSubrun(accumulator, stream, request, script, cancellation);
+            case COMBINED -> emitCombined(accumulator, stream, request, script, cancellation);
+        }
+    }
+
+    /** Emits one approval-gated refund request, then summarizes the real approval result. */
+    private void emitApprovalSingle(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            DemoScenario scenario,
+            CancellationToken cancellation) {
+        if (DemoStructuredPayloads.lastCurrentToolResult(request, "refund_order") == null) {
+            emitThinking(accumulator,
+                    "用户请求一笔退款审批。我会调用需要人工批准的 refund_order；在真实审批通过前工具不会执行，"
+                            + "账本也不会产生记录。",
+                    cancellation);
+            emitToolCall(accumulator, script, "refund_order",
+                    refundArgs("ORD-20261221-1024", "128.00", "Duplicate charge"), cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        emitFinalReport(accumulator, stream, request, script, scenario, cancellation);
+    }
+
+    /** Emits three parallel calls in one batch, then summarizes every real result in order. */
+    private void emitApprovalBatch(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        if (DemoStructuredPayloads.currentToolResults(request).isEmpty()) {
+            emitThinking(accumulator,
+                    "用户要求批量处理两笔退款。我会在同一批并行发起库存查询与两笔需要审批的退款；"
+                            + "框架会冻结完整调用批次，并在真实审批决定后按原始顺序返回结果。",
+                    cancellation);
+            emitToolCall(accumulator, script, "check_inventory",
+                    JsonObject.builder().put("orderId", "ORD-1024").build(), cancellation);
+            emitToolCall(accumulator, script, "refund_order",
+                    refundArgs("ORD-1024", "128.00", "Duplicate charge"), cancellation);
+            emitToolCall(accumulator, script, "refund_order",
+                    refundArgs("ORD-1025", "520.00", "Damaged package"), cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        emitFinalReport(accumulator, stream, request, script, DemoScenario.APPROVAL_BATCH, cancellation);
+    }
+
+    /** Emits an intentionally invalid candidate first, then a schema-valid answer after correction. */
+    private void emitStructuredRetry(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        boolean correction = DemoStructuredPayloads.hasCorrectionDiagnostic(request.messages());
+        JsonObject payload = correction
+                ? DemoStructuredPayloads.validPayload(request)
+                : DemoStructuredPayloads.invalidPayload(request);
+        String thinking = correction
+                ? "已收到框架的纠正诊断，本轮返回符合合同的完整结构化终答，交由真实校验器复核。"
+                : "结构化输出已启用；本轮先返回缺少必需字段的候选，由框架真实校验并触发有限纠正。";
+        emitStructuredPayload(accumulator, stream, request, script, payload, thinking, cancellation);
+    }
+
+    /** Emits a structured payload over the active native or synthetic-tool channel. */
+    private void emitStructuredPayload(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            JsonObject payload,
+            String thinking,
+            CancellationToken cancellation) {
+        if (request.responseFormat() != null) {
+            String json = codec.toJson(payload);
+            emitThinking(accumulator, thinking, cancellation);
+            emitText(accumulator, json, cancellation);
+            complete(accumulator, stream, request, script, StopReason.STOP, json);
+            return;
+        }
+        if (DemoStructuredPayloads.hasSyntheticTool(request)) {
+            emitThinking(accumulator, thinking, cancellation);
+            emitToolCall(accumulator, script, DemoStructuredPayloads.SYNTHETIC_TOOL, payload, cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        String json = codec.toJson(payload);
+        emitThinking(accumulator, thinking, cancellation);
+        emitText(accumulator, json, cancellation);
+        complete(accumulator, stream, request, script, StopReason.STOP, json);
+    }
+
+    /** Delegates a database-analysis subtask, reads its real handle, then summarizes the result. */
+    private void emitSubrun(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        ToolResultMessage delegate = DemoStructuredPayloads.lastCurrentToolResult(
+                request, "delegate_subtask");
+        if (delegate == null) {
+            if (hasTool(request, "delegate_subtask")) {
+                emitThinking(accumulator,
+                        "用户要求委派数据库分析子任务。我会调用 delegate_subtask 创建独立子 Session，"
+                                + "父运行不阻塞等待子任务完成。",
+                        cancellation);
+                emitToolCall(accumulator, script, "delegate_subtask", delegateArgs(), cancellation);
+                complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+                return;
+            }
+            emitFinalReport(accumulator, stream, request, script, DemoScenario.SUBRUN, cancellation);
+            return;
+        }
+        ToolResultMessage fetched = DemoStructuredPayloads.lastCurrentToolResult(
+                request, "get_subtask_result");
+        if (fetched == null && hasTool(request, "get_subtask_result")) {
+            JsonObject handle = childHandle(delegate);
+            if (handle != null) {
+                emitThinking(accumulator,
+                        "子任务句柄已返回，我会调用 get_subtask_result 读取该子任务当前的真实状态与摘要。",
+                        cancellation);
+                emitToolCall(accumulator, script, "get_subtask_result", handle, cancellation);
+                complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+                return;
+            }
+        }
+        emitFinalReport(accumulator, stream, request, script, DemoScenario.SUBRUN, cancellation);
+    }
+
+    /** Inspects order attachments, calls inventory plus approval-gated refund, then returns JSON. */
+    private void emitCombined(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        boolean structured = DemoStructuredPayloads.isStructured(request);
+        boolean hasOrderTool = hasTool(request, "check_inventory") || hasTool(request, "refund_order");
+        boolean hasOrderResult = DemoStructuredPayloads.currentToolResults(request).stream()
+                .anyMatch(result -> "check_inventory".equals(result.toolName())
+                        || "refund_order".equals(result.toolName()));
+        if (!hasOrderResult && hasOrderTool) {
+            emitThinking(accumulator,
+                    "用户上传了订单凭证并要求分析退款。我先核对订单附件，再调用库存查询与需要人工审批的退款工具；"
+                            + "结构化终答会在真实审批结果返回后生成。",
+                    cancellation);
+            if (hasTool(request, "check_inventory")) {
+                emitToolCall(accumulator, script, "check_inventory",
+                        JsonObject.builder().put("orderId", "ORD-20261221-1024").build(), cancellation);
+            }
+            if (hasTool(request, "refund_order")) {
+                emitToolCall(accumulator, script, "refund_order",
+                        refundArgs("ORD-20261221-1024", "128.00", "Duplicate charge"), cancellation);
+            }
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        if (structured) {
+            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            emitStructuredPayload(accumulator, stream, request, script, payload,
+                    "附件、库存与退款审批的真实结果已齐备，我将按订单分析合同输出结构化终答，交由框架严格校验。",
+                    cancellation);
+            return;
+        }
+        emitFinalReport(accumulator, stream, request, script, DemoScenario.COMBINED, cancellation);
+    }
+
     /** Emits the scenario's first thinking block and its real model-requested tool calls. */
     private void emitFirstTurn(
             AssistantMessageAccumulator accumulator,
             RequestScript script,
+            DemoScenario scenario,
             CancellationToken cancellation) {
-        switch (script.scenario()) {
+        switch (scenario) {
             case INCIDENT -> {
                 emitThinking(accumulator,
                         "用户需要线上故障排查。我先并行采集 server_metrics、system_time，并按需加载 incident-triage SOP；"
@@ -158,8 +387,26 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 emitToolCall(accumulator, script, "batch_diagnostic_job",
                         JsonObject.builder().put("task", "demo-batch").build(), cancellation);
             }
-            case GENERAL -> throw new IllegalStateException("General scenario has no tool-first turn");
+            default -> throw new IllegalStateException(
+                    "Scenario " + scenario + " has no tool-first turn");
         }
+    }
+
+    /** Emits final reasoning and the Markdown report rendered from actual request state. */
+    private void emitFinalReport(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            DemoScenario scenario,
+            CancellationToken cancellation) {
+        String thinking = finalThinking(scenario, script.guidance());
+        emitThinking(accumulator, thinking, cancellation);
+        String report = DemoReportRenderer.render(
+                request, scenario, script.latestUserText(),
+                script.guidance(), script.originalPrompt());
+        emitText(accumulator, report, cancellation);
+        complete(accumulator, stream, request, script, StopReason.STOP, report);
     }
 
     /** Emits one complete tool call through the standard assistant streaming protocol. */
@@ -179,13 +426,21 @@ public final class DemoSimulatedProvider implements ModelProvider {
     }
 
     /** Selects the final reasoning prelude, including an explicit steering acknowledgement. */
-    private static String finalThinking(RequestScript script) {
-        String steering = script.guidance() == null ? "" : " 用户刚刚发送了新的引导，我会先引用并落实它。";
-        return switch (script.scenario()) {
+    private static String finalThinking(DemoScenario scenario, String guidance) {
+        String steering = guidance == null ? "" : " 用户刚刚发送了新的引导，我会先引用并落实它。";
+        return switch (scenario) {
             case INCIDENT -> "三类工具结果已经返回。我要交叉检查指标、时间和 SOP，区分已证实事实与待验证假设。" + steering;
             case CALC -> "计算和知识检索结果已齐备，接下来汇总数值、依据与注意事项。" + steering;
             case LONG -> "批处理结果已返回，我会结合任务状态和用户最新引导调整后续方案。" + steering;
             case GENERAL -> "我会结合当前问题和会话上下文，组织简洁、结构化且可执行的回答。" + steering;
+            case APPROVAL_SINGLE, APPROVAL_EXPIRY ->
+                    "退款审批结果已经由框架按真实审批决定返回，我将依据实际工具结果总结，不预先假定批准或拒绝。" + steering;
+            case APPROVAL_BATCH ->
+                    "批量审批结果已经按原始顺序返回，我将逐项引用真实结果，明确区分已执行、被拒绝或已过期。" + steering;
+            case STRUCTURED_RETRY -> "我将根据结构化合同返回 JSON 终答，交由框架严格校验。" + steering;
+            case MULTIMODAL -> "我已收到真实物化后的附件内容块，将逐项汇总模态、MIME 类型与文件名。" + steering;
+            case SUBRUN -> "子任务通过独立子 Session 异步执行，我将基于真实工具返回的句柄与状态进行总结。" + steering;
+            case COMBINED -> "附件、库存与退款审批的真实结果已齐备，我将按订单分析合同输出结构化结论。" + steering;
         };
     }
 
@@ -235,7 +490,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
     /** Resolves scenario state and the current turn from runtime metadata or message shape. */
     private RequestScript script(CompletionRequest request, String scriptKey) {
         int turn = turn(request);
-        String latest = latestUserText(request.messages());
+        String latest = DemoStructuredPayloads.latestUserText(request.messages());
         DemoScriptState fresh = new DemoScriptState(DemoScenario.detect(latest), latest);
         DemoScriptState existing = scripts.putIfAbsent(scriptKey, fresh);
         if (existing == null) {
@@ -251,6 +506,33 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 latest,
                 snapshot.guidance(),
                 snapshot.originalPrompt());
+    }
+
+    /** Resolves the effective scenario from real request shape before prompt-only fallback. */
+    private static DemoScenario effectiveScenario(CompletionRequest request, DemoScenario stored) {
+        boolean structured = DemoStructuredPayloads.isStructured(request);
+        boolean hasAttachments = !DemoStructuredPayloads.attachments(request).isEmpty();
+        String contractId = DemoStructuredPayloads.contractId(request);
+        String prompt = DemoStructuredPayloads.latestUserText(request.messages());
+        if (structured
+                && DemoStructuredPayloads.ORDER_ANALYSIS_ID.equals(contractId)
+                && hasAttachments
+                && DemoStructuredPayloads.mentionsOrderOrRefund(prompt)) {
+            return DemoScenario.COMBINED;
+        }
+        if (structured) {
+            return DemoScenario.STRUCTURED_RETRY;
+        }
+        if (hasAttachments) {
+            return DemoScenario.MULTIMODAL;
+        }
+        if (stored == DemoScenario.STRUCTURED_RETRY) {
+            String lower = prompt.toLowerCase(Locale.ROOT);
+            return lower.contains("故障") || lower.contains("事件") || lower.contains("incident")
+                    ? DemoScenario.INCIDENT
+                    : DemoScenario.GENERAL;
+        }
+        return stored;
     }
 
     /** Returns a stable run key, or an isolated local key for direct provider use. */
@@ -282,18 +564,60 @@ public final class DemoSimulatedProvider implements ModelProvider {
         return 1;
     }
 
-    /** Finds the latest user text while ignoring system and tool messages. */
-    private static String latestUserText(List<Message> messages) {
-        for (int index = messages.size() - 1; index >= 0; index--) {
-            if (messages.get(index) instanceof UserMessage user) {
-                return textOf(user.content());
+    /** Returns whether the request exposes a concrete tool definition by name. */
+    private static boolean hasTool(CompletionRequest request, String name) {
+        for (ToolDefinition tool : request.tools()) {
+            if (name.equals(tool.name())) {
+                return true;
             }
         }
-        return "hello";
+        return false;
+    }
+
+    /** Builds refund_order arguments with an exact decimal amount. */
+    private static JsonObject refundArgs(String orderId, String amount, String reason) {
+        return JsonObject.builder()
+                .put("orderId", orderId)
+                .put("amount", JsonNumber.of(new BigDecimal(amount)))
+                .put("reason", reason)
+                .build();
+    }
+
+    /** Builds a deterministic subtask request that cannot recursively trigger the subrun scenario. */
+    private static JsonObject delegateArgs() {
+        return JsonObject.builder()
+                .put("task", "分析订单数据库查询性能与索引健康状态，列出主要风险与优化建议")
+                .put("background", "来自父会话的独立分析请求")
+                .put("inheritContext", true)
+                .build();
+    }
+
+    /** Extracts childSessionId and childRunId from a real delegate_subtask result. */
+    private JsonObject childHandle(ToolResultMessage delegate) {
+        if (delegate.isError()) {
+            return null;
+        }
+        try {
+            JsonObject parsed = codec.parseObject(textOf(delegate.content()));
+            String childSessionId = parsed.getString("childSessionId");
+            String childRunId = parsed.getString("childRunId");
+            if (childSessionId == null
+                    || childSessionId.isBlank()
+                    || childRunId == null
+                    || childRunId.isBlank()) {
+                return null;
+            }
+            return JsonObject.builder()
+                    .put("childSessionId", childSessionId)
+                    .put("childRunId", childRunId)
+                    .build();
+        } catch (RuntimeException error) {
+            return null;
+        }
     }
 
     /** Concatenates only visible text blocks; images and opaque signatures are not rendered. */
-    private static String textOf(List<io.github.kongweiguang.ja.ai.domain.model.ContentBlock> content) {
+    private static String textOf(List<ContentBlock> content) {
         StringBuilder text = new StringBuilder();
         content.stream()
                 .filter(TextContent.class::isInstance)
@@ -373,5 +697,4 @@ public final class DemoSimulatedProvider implements ModelProvider {
             String guidance,
             String originalPrompt) {
     }
-
 }

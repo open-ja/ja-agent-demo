@@ -3,16 +3,22 @@ package io.github.kongweiguang.ja.demo.infrastructure;
 
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.TurnDecision;
 import io.github.kongweiguang.ja.agent.domain.run.TurnContext;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
+import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
+import io.github.kongweiguang.ja.demo.application.DemoLatencyRecorder;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.util.Optional;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -32,10 +38,37 @@ public class AuditMiddleware implements AgentMiddleware {
     private static final Logger LOGGER = LoggerFactory.getLogger(AuditMiddleware.class);
 
     private final MeterRegistry metrics;
+    private final DemoLatencyRecorder latencyRecorder;
 
-    /** Creates the middleware with Spring Boot's actuator registry. */
-    public AuditMiddleware(MeterRegistry metrics) {
+    /** Creates the middleware with Spring Boot's registry and the shared observation-time recorder. */
+    @Autowired
+    public AuditMiddleware(MeterRegistry metrics, DemoLatencyRecorder latencyRecorder) {
         this.metrics = metrics;
+        this.latencyRecorder = latencyRecorder;
+    }
+
+    /** Creates an isolated middleware for focused tests with no Spring container. */
+    public AuditMiddleware(MeterRegistry metrics) {
+        this(metrics, new DemoLatencyRecorder());
+    }
+
+    /**
+     * Captures each completed logical model call directly from the run event stream.
+     *
+     * <p>This path is independent of metrics-panel polling and retains individual attempts rather
+     * than turn averages, including retries and calls from different provider series.
+     */
+    @Override
+    public Optional<EventSubscriber<AgentEvent>> observeRun(SessionKey key, String runId) {
+        return Optional.of(new EventSubscriber<>() {
+            @Override
+            public void onEvent(SequencedEvent<AgentEvent> sequenced) {
+                if (sequenced != null
+                        && sequenced.event() instanceof AgentEvent.ModelCallEnded ended) {
+                    latencyRecorder.record(ended.duration());
+                }
+            }
+        });
     }
 
     /** Runs after application request defaults while remaining independent of business guardrails. */

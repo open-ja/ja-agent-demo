@@ -12,11 +12,42 @@ enum DemoScenario {
     INCIDENT,
     CALC,
     LONG,
-    GENERAL;
+    GENERAL,
+    APPROVAL_SINGLE,
+    APPROVAL_BATCH,
+    APPROVAL_EXPIRY,
+    STRUCTURED_RETRY,
+    MULTIMODAL,
+    SUBRUN,
+    COMBINED;
 
     /** Selects the first matching high-value demo scenario without external services. */
     static DemoScenario detect(String text) {
         String value = text == null ? "" : text.toLowerCase(Locale.ROOT);
+        if (containsAny(value, "批量处理", "两笔退款", "批量退款", "batch refund")) {
+            return APPROVAL_BATCH;
+        }
+        if (containsAny(value, "审批过期", "过期审批", "approval expiry", "approval expire",
+                "expire approval")) {
+            return APPROVAL_EXPIRY;
+        }
+        if (containsAny(value, "退款审批", "refund approval", "演示一笔退款", "单笔退款")) {
+            return APPROVAL_SINGLE;
+        }
+        if (containsAny(value, "委派", "子任务", "delegate", "subtask")) {
+            return SUBRUN;
+        }
+        if (containsAny(value, "订单凭证", "combined")
+                || (value.contains("订单") && containsAny(value, "附件", "凭证", "上传"))) {
+            return COMBINED;
+        }
+        if (containsAny(value, "生成事件分析报告", "事件分析报告", "结构化", "structured",
+                "incident report", "code review", "代码审查")) {
+            return STRUCTURED_RETRY;
+        }
+        if (containsAny(value, "图片", "pdf", "附件", "上传", "multimodal", "image")) {
+            return MULTIMODAL;
+        }
         if (containsAny(value, "排查", "故障", "监控", "指标", "metrics", "incident")) {
             return INCIDENT;
         }

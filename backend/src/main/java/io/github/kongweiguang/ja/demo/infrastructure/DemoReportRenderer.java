@@ -35,7 +35,193 @@ final class DemoReportRenderer {
             case CALC -> calculationReport(request, originalPrompt, guidance);
             case LONG -> longTaskReport(request, guidance);
             case GENERAL -> generalReport(request, latestUserText, guidance);
+            case APPROVAL_SINGLE -> approvalSingleReport(request, guidance, false);
+            case APPROVAL_EXPIRY -> approvalSingleReport(request, guidance, true);
+            case APPROVAL_BATCH -> approvalBatchReport(request, guidance);
+            case STRUCTURED_RETRY -> generalReport(request, latestUserText, guidance);
+            case MULTIMODAL -> multimodalReport(request, guidance);
+            case SUBRUN -> subrunReport(request, guidance);
+            case COMBINED -> combinedReport(request, guidance);
         };
+    }
+
+    /** Renders the real outcome of a single refund approval, denial, or expiry. */
+    private static String approvalSingleReport(
+            CompletionRequest request, String guidance, boolean expiry) {
+        ToolResultMessage result = DemoStructuredPayloads.lastCurrentToolResult(
+                request, "refund_order");
+        StringBuilder report = new StringBuilder()
+                .append("## 退款审批结果\n\n");
+        if (result == null) {
+            report.append("当前没有收到 `refund_order` 的工具执行结果；退款账本保持 0 次记录。\n");
+        } else if (result.isError()) {
+            report.append("本次退款**未执行**（审批被拒绝、过期或校验失败），"
+                            + "`DemoRefundLedger` 保持 0 次记录。\n\n")
+                    .append("### 实际工具结果\n\n```text\nrefund_order: ")
+                    .append(fenceSafe(toolResultText(result), 900))
+                    .append("\n```\n");
+        } else {
+            report.append("本次退款已获得批准并**真实执行一次**，结果已写入 `DemoRefundLedger`。\n\n")
+                    .append("### 实际工具结果\n\n```text\nrefund_order: ")
+                    .append(fenceSafe(toolResultText(result), 900))
+                    .append("\n```\n");
+        }
+        if (expiry) {
+            report.append("\n> 审批过期由真实服务端时钟与审批协调器闭合，过期请求不会执行副作用。\n");
+        }
+        appendGuidance(report, guidance);
+        return report.toString();
+    }
+
+    /** Renders every batch tool result in exact original call order without hiding denials. */
+    private static String approvalBatchReport(CompletionRequest request, String guidance) {
+        List<ToolResultMessage> results = DemoStructuredPayloads.currentToolResults(request);
+        StringBuilder report = new StringBuilder()
+                .append("## 批量退款审批结果\n\n")
+                .append("以下为框架按原始调用顺序返回的真实工具结果：\n\n")
+                .append("| 顺序 | 工具 | 状态 | 实际结果 |\n")
+                .append("| --- | --- | --- | --- |\n");
+        if (results.isEmpty()) {
+            report.append("| - | - | 暂无结果 | 当前请求没有可汇总的工具结果 |\n");
+        } else {
+            int order = 1;
+            for (ToolResultMessage result : results) {
+                report.append("| ").append(order++).append(" | `")
+                        .append(result.toolName()).append("` | ")
+                        .append(result.isError() ? "未执行/错误" : "已执行")
+                        .append(" | ").append(tableCell(toolResultText(result), 260))
+                        .append(" |\n");
+            }
+        }
+        report.append("\n### 原始工具结果（按调用顺序）\n\n```text\n");
+        for (ToolResultMessage result : results) {
+            report.append(result.toolName()).append(": ")
+                    .append(fenceSafe(toolResultText(result), 700)).append('\n');
+        }
+        report.append("```\n");
+        appendGuidance(report, guidance);
+        return report.toString();
+    }
+
+    /** Summarizes every real materialized attachment with modality, MIME type, name, and size. */
+    private static String multimodalReport(CompletionRequest request, String guidance) {
+        List<DemoStructuredPayloads.ReceivedAttachment> attachments =
+                DemoStructuredPayloads.attachments(request);
+        StringBuilder report = new StringBuilder()
+                .append("## 多模态附件分析\n\n");
+        if (attachments.isEmpty()) {
+            report.append("本次请求未包含图片或文档附件。\n");
+        } else {
+            report.append("模型实际收到 **").append(attachments.size())
+                    .append("** 个附件，均已通过框架的真实附件校验与内容传递：\n\n");
+            appendAttachmentTable(report, attachments);
+            report.append("\n### 逐项说明\n\n");
+            int index = 1;
+            for (DemoStructuredPayloads.ReceivedAttachment attachment : attachments) {
+                report.append("- 附件 #").append(index++).append("：模态 `")
+                        .append(attachment.modality().name())
+                        .append("`，MIME `").append(attachment.mimeType())
+                        .append("`，文件名 `")
+                        .append(attachment.fileName() == null
+                                ? "(inline image)"
+                                : tableCell(attachment.fileName(), 120))
+                        .append("`，解码后约 `").append(attachment.decodedBytes())
+                        .append("` 字节。\n");
+            }
+            report.append("\n所有 `ImageContent` / `DocumentContent` 均保留真实 `mimeType`、"
+                    + "`fileName`（文档）与 `modality()`；Provider 未伪造附件类型。\n");
+        }
+        appendGuidance(report, guidance);
+        return report.toString();
+    }
+
+    /** Renders the asynchronous subtask handle and real polling result. */
+    private static String subrunReport(CompletionRequest request, String guidance) {
+        ToolResultMessage delegate = DemoStructuredPayloads.lastCurrentToolResult(
+                request, "delegate_subtask");
+        ToolResultMessage fetched = DemoStructuredPayloads.lastCurrentToolResult(
+                request, "get_subtask_result");
+        StringBuilder report = new StringBuilder()
+                .append("## 子任务协作结果\n\n")
+                .append("| 步骤 | 工具 | 状态 |\n")
+                .append("| --- | --- | --- |\n")
+                .append("| 1 | `delegate_subtask` | ")
+                .append(delegate == null
+                        ? "未调用"
+                        : delegate.isError() ? "调用失败" : "已创建子任务句柄")
+                .append(" |\n")
+                .append("| 2 | `get_subtask_result` | ")
+                .append(fetched == null
+                        ? "未读取"
+                        : fetched.isError() ? "读取失败" : "已读取真实状态")
+                .append(" |\n\n");
+        if (delegate != null) {
+            report.append("### 子任务句柄\n\n```json\n")
+                    .append(fenceSafe(toolResultText(delegate), 1_200))
+                    .append("\n```\n\n");
+        }
+        if (fetched != null) {
+            report.append("### 子任务状态与结果\n\n```json\n")
+                    .append(fenceSafe(toolResultText(fetched), 1_600))
+                    .append("\n```\n");
+        }
+        if (delegate == null && fetched == null) {
+            report.append("当前环境未启用子任务工具或尚未返回结果。\n");
+        }
+        appendGuidance(report, guidance);
+        return report.toString();
+    }
+
+    /** Renders attachments and real tool results for combined mode without a structured contract. */
+    private static String combinedReport(CompletionRequest request, String guidance) {
+        List<DemoStructuredPayloads.ReceivedAttachment> attachments =
+                DemoStructuredPayloads.attachments(request);
+        List<ToolResultMessage> results = DemoStructuredPayloads.currentToolResults(request);
+        StringBuilder report = new StringBuilder()
+                .append("## 订单退款综合分析\n\n")
+                .append("### 1. 订单凭证附件\n\n");
+        if (attachments.isEmpty()) {
+            report.append("本次请求未包含附件。\n");
+        } else {
+            appendAttachmentTable(report, attachments);
+        }
+        report.append("\n### 2. 真实工具结果\n\n");
+        if (results.isEmpty()) {
+            report.append("暂无工具结果。\n");
+        } else {
+            int order = 1;
+            for (ToolResultMessage result : results) {
+                report.append(order++).append(". `").append(result.toolName()).append("`：")
+                        .append(result.isError() ? "未执行/错误：" : "成功：")
+                        .append(tableCell(toolResultText(result), 300)).append('\n');
+            }
+        }
+        appendGuidance(report, guidance);
+        return report.toString();
+    }
+
+    /** Appends a uniform attachment table shared by multimodal and combined reports. */
+    private static void appendAttachmentTable(
+            StringBuilder report,
+            List<DemoStructuredPayloads.ReceivedAttachment> attachments) {
+        report.append("| # | 模态 | MIME 类型 | 文件名 | 解码后大小 |\n")
+                .append("| --- | --- | --- | --- | --- |\n");
+        int index = 1;
+        for (DemoStructuredPayloads.ReceivedAttachment attachment : attachments) {
+            report.append("| ").append(index++).append(" | `")
+                    .append(attachment.modality().name()).append("` | `")
+                    .append(tableCell(attachment.mimeType(), 80)).append("` | `")
+                    .append(attachment.fileName() == null
+                            ? "(inline image)"
+                            : tableCell(attachment.fileName(), 120))
+                    .append("` | ").append(attachment.decodedBytes()).append(" bytes |\n");
+        }
+    }
+
+    /** Returns the visible text of a tool result with an explicit error marker. */
+    private static String toolResultText(ToolResultMessage result) {
+        String text = textOf(result.content());
+        return (result.isError() ? "ERROR: " : "") + (text.isBlank() ? "(empty result)" : text);
     }
 
     /** Renders an incident report with tables, fenced evidence, and bounded real tool output. */

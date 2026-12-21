@@ -1,0 +1,204 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  CircleAlert,
+  Copy,
+  ExternalLink,
+  GitBranch,
+} from 'lucide-react';
+import type { ChildRun } from '../../types';
+import { cn, copyText } from '../../lib/utils';
+import { Button } from '../ui/Button';
+
+interface ChildRunCardProps {
+  child: ChildRun;
+  onOpenSession?: (childSessionId: string) => void;
+  defaultExpanded?: boolean;
+  className?: string;
+}
+
+type ChildStateKind = 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'other';
+type CopyState = 'idle' | 'copied' | 'error';
+
+interface ChildStateMeta {
+  kind: ChildStateKind;
+  label: string;
+  badgeClassName: string;
+  dotClassName: string;
+  pulse: boolean;
+}
+
+/** Maps every child run lifecycle state to a distinct badge tone and live indicator. */
+function childStateMeta(state: string): ChildStateMeta {
+  const normalized = (state ?? '').toUpperCase();
+  if (normalized === 'RUNNING' || normalized === 'IN_PROGRESS' || normalized === 'ACTIVE') {
+    return { kind: 'running', label: '正在工作', badgeClassName: 'bg-accent/10 text-accent', dotClassName: 'bg-accent', pulse: true };
+  }
+  if (normalized === 'WAITING_APPROVAL' || normalized === 'PENDING_APPROVAL' || normalized === 'WAITING') {
+    return { kind: 'waiting', label: '等待审批', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: true };
+  }
+  if (normalized === 'COMPLETED' || normalized === 'SUCCEEDED' || normalized === 'SUCCESS') {
+    return { kind: 'completed', label: '已完成', badgeClassName: 'bg-success/10 text-success', dotClassName: 'bg-success', pulse: false };
+  }
+  if (normalized === 'FAILED' || normalized === 'ERROR') {
+    return { kind: 'failed', label: '失败', badgeClassName: 'bg-danger/10 text-danger', dotClassName: 'bg-danger', pulse: false };
+  }
+  if (normalized === 'CANCELLED' || normalized === 'CANCELED' || normalized === 'ABORTED') {
+    return { kind: 'cancelled', label: '已取消', badgeClassName: 'bg-danger/10 text-danger', dotClassName: 'bg-danger', pulse: false };
+  }
+  return { kind: 'other', label: state?.trim() || '未知状态', badgeClassName: 'bg-subtle text-muted', dotClassName: 'bg-faint', pulse: false };
+}
+
+/** Formats sub-run duration compactly across millisecond, second and minute scales. */
+function formatDuration(millis: number): string {
+  if (!Number.isFinite(millis) || millis < 0) return '0 ms';
+  if (millis < 1000) return `${Math.round(millis)} ms`;
+  const seconds = millis / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)} s`;
+  const wholeSeconds = Math.round(seconds);
+  const minutes = Math.floor(wholeSeconds / 60);
+  const remain = wholeSeconds % 60;
+  return `${minutes}m ${remain}s`;
+}
+
+/** Collapsible child-run card with live status, result summary and independent-session actions. */
+export function ChildRunCard({ child, onOpenSession, defaultExpanded = false, className }: ChildRunCardProps) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [copyState, setCopyState] = useState<CopyState>('idle');
+  const copyTimerRef = useRef<number | null>(null);
+  const bodyId = useId();
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+
+  const status = childStateMeta(child.state);
+  const title = child.title?.trim() || '未命名子任务';
+  const summary = child.summary?.trim() ?? '';
+  const errorMessage = child.errorMessage?.trim() ?? '';
+  const copyPayload = summary || errorMessage;
+
+  async function handleCopy(): Promise<void> {
+    if (!copyPayload) return;
+    try {
+      await copyText(copyPayload);
+      setCopyState('copied');
+    } catch {
+      setCopyState('error');
+    }
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopyState('idle');
+    }, 1800);
+  }
+
+  return (
+    <div
+      className={cn(
+        'overflow-hidden rounded-xl border bg-subtle/35 transition-colors',
+        status.kind === 'failed' || status.kind === 'cancelled'
+          ? 'border-danger/25'
+          : status.kind === 'waiting'
+            ? 'border-warning/30'
+            : status.kind === 'running'
+              ? 'border-accent/25'
+              : 'border-line/90',
+        className,
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((current) => !current)}
+        aria-expanded={expanded}
+        aria-controls={bodyId}
+        className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-subtle/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+      >
+        <ChevronDown
+          className={cn('mt-1 h-4 w-4 shrink-0 text-faint transition-transform duration-200', !expanded && '-rotate-90')}
+          aria-hidden="true"
+        />
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line/70 bg-surface text-accent">
+          <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="shrink-0 rounded-md border border-line/80 bg-surface px-1.5 py-0.5 text-[10px] font-medium leading-4 text-muted">子任务</span>
+            <span className="min-w-0 truncate text-xs font-semibold text-ink" title={title}>{title}</span>
+          </span>
+          <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] leading-4 text-faint">
+            <span>{child.turns} 轮</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums">{formatDuration(child.durationMillis)}</span>
+          </span>
+        </span>
+        <span
+          className={cn('inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-4', status.badgeClassName)}
+          role="status"
+          title={child.state}
+          data-state={(child.state ?? '').toUpperCase()}
+        >
+          <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', status.dotClassName, status.pulse && 'animate-soft-pulse')} aria-hidden="true" />
+          {status.label}
+        </span>
+      </button>
+
+      {expanded && (
+        <div id={bodyId} className="animate-fade-slide space-y-3 border-t border-line/70 px-3 py-3">
+          {errorMessage && (
+            <div className="flex items-start gap-2 rounded-lg border border-danger/20 bg-danger/5 px-3 py-2 text-[11px] leading-5 text-danger" role="alert">
+              <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{errorMessage}</span>
+            </div>
+          )}
+          {summary ? (
+            <div className="rounded-lg border border-line/70 bg-surface px-3 py-2.5 text-[12px] leading-6 text-ink">
+              <p className="whitespace-pre-wrap break-words">{summary}</p>
+            </div>
+          ) : !errorMessage ? (
+            <p className="text-[11px] leading-5 text-faint">
+              {status.kind === 'running'
+                ? '子任务正在运行，整理出结果后会自动展示摘要。'
+                : '暂无结果摘要，可打开独立会话查看完整过程。'}
+            </p>
+          ) : null}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span
+              className="inline-flex min-w-0 items-center gap-1.5 rounded-md border border-line/70 bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-4 text-faint"
+              title={`独立会话 ${child.childSessionId}`}
+            >
+              <span className="shrink-0 text-[9px] uppercase tracking-wide">会话</span>
+              <span className="max-w-[11rem] truncate">{child.childSessionId}</span>
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="soft"
+                onClick={() => onOpenSession?.(child.childSessionId)}
+                disabled={!onOpenSession}
+                className="h-7 px-2.5 text-[11px]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                查看独立会话
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => void handleCopy()}
+                disabled={!copyPayload}
+                title={copyPayload ? '复制子任务结果' : '暂无可复制的结果'}
+                className={cn('h-7 px-2.5 text-[11px]', copyState === 'copied' && 'text-success', copyState === 'error' && 'text-danger')}
+              >
+                {copyState === 'copied' ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : copyState === 'error' ? <CircleAlert className="h-3.5 w-3.5" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+                {copyState === 'copied' ? '已复制' : copyState === 'error' ? '复制失败' : '复制结果'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

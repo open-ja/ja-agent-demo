@@ -22,6 +22,9 @@ public class DemoProperties {
     private String mode = RuntimeConfig.LIVE_MODE;
     private boolean readLocalPiAuth = true;
     private Duration connectionTestTimeout = Duration.ofSeconds(20);
+    private String operatorId = "demo-operator";
+    private boolean trustedProxyMode;
+    private String operatorHeader = "X-Ja-Operator";
     private List<String> allowedOrigins = new ArrayList<>(
             List.of("http://localhost:5173", "http://127.0.0.1:5173"));
     private List<McpServerProperties> mcpServers = new ArrayList<>();
@@ -54,6 +57,36 @@ public class DemoProperties {
     /** Sets a positive connection-probe timeout. */
     public void setConnectionTestTimeout(Duration connectionTestTimeout) {
         this.connectionTestTimeout = connectionTestTimeout;
+    }
+
+    /** Returns the explicit identity used only by the isolated single-operator demo boundary. */
+    public String getOperatorId() {
+        return operatorId;
+    }
+
+    /** Sets the single-operator identity without implicitly trusting request headers. */
+    public void setOperatorId(String operatorId) {
+        this.operatorId = operatorId;
+    }
+
+    /** Returns whether an authenticated reverse proxy may supply the operator header. */
+    public boolean isTrustedProxyMode() {
+        return trustedProxyMode;
+    }
+
+    /** Enables header-based identity only when a trusted proxy strips client-supplied copies. */
+    public void setTrustedProxyMode(boolean trustedProxyMode) {
+        this.trustedProxyMode = trustedProxyMode;
+    }
+
+    /** Returns the optional trusted-proxy identity header name. */
+    public String getOperatorHeader() {
+        return operatorHeader;
+    }
+
+    /** Sets the trusted-proxy identity header name; blank disables header resolution. */
+    public void setOperatorHeader(String operatorHeader) {
+        this.operatorHeader = operatorHeader;
     }
 
     /** Returns the explicit development origins allowed to call the API. */

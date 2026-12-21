@@ -1,9 +1,10 @@
-import { Blocks, ListTree, Settings2, X } from 'lucide-react';
+import { Activity, Blocks, ListTree, Settings2, X } from 'lucide-react';
 import type { InspectorTab } from '../../types';
 import { cn } from '../../lib/utils';
 import { IconButton } from '../ui/Button';
 import { SessionTreePanel } from './SessionTreePanel';
 import { CapabilitiesPanel } from './CapabilitiesPanel';
+import { MetricsPanel } from './MetricsPanel';
 import { SettingsPanel } from './SettingsPanel';
 
 interface InspectorPanelProps {
@@ -15,7 +16,8 @@ interface InspectorPanelProps {
 const tabs = [
   { id: 'tree' as const, label: '会话树', icon: ListTree },
   { id: 'capabilities' as const, label: '能力', icon: Blocks },
-  { id: 'settings' as const, label: '模型设置', icon: Settings2 },
+  { id: 'metrics' as const, label: '指标', icon: Activity },
+  { id: 'settings' as const, label: '设置', icon: Settings2 },
 ];
 
 /** Inspector keeps tab state visible inside the drawer as well as in the compact chat header. */
@@ -51,6 +53,7 @@ export function InspectorPanel({ tab, onTabChange, onClose }: InspectorPanelProp
       <div className="min-h-0 flex-1" role="tabpanel">
         {tab === 'tree' && <SessionTreePanel />}
         {tab === 'capabilities' && <CapabilitiesPanel />}
+        {tab === 'metrics' && <MetricsPanel visible={tab === 'metrics'} />}
         {tab === 'settings' && <SettingsPanel />}
       </div>
     </div>

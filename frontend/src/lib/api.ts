@@ -1,22 +1,48 @@
 import type {
   AgentConfig,
+  ApprovalDecisionRequest,
+  ApprovalDecisionResponse,
+  ApprovalStatusResponse,
   Capabilities,
+  ChildRun,
   CompactionResult,
   ConfigTestResult,
   ConfigUpdate,
+  ObservabilitySummary,
+  OperationInfo,
+  OutputContract,
   ProblemDetail,
   RunAccepted,
   SessionDetail,
   SessionSummary,
   SessionTree,
   SkillDetail,
+  SpawnChildRequest,
+  StartRunPayload,
+  StructuredOutputResult,
 } from '../types';
+import { isOutcomeUnknownError, isRetryableError } from './errorCodes.ts';
 
 const API_BASE = '/api/v1';
+
+/** Deterministic client errors must stop SSE loops instead of reconnecting forever. */
+const NON_RETRYABLE_STATUSES: ReadonlySet<number> = new Set([400, 404, 410, 413, 415, 422]);
+
+/**
+ * Expose the shared retry classification so reconnect managers and SSE share one source of truth.
+ * HTTP 409 is deliberately NOT in the static set: B0400 (RUN_OUTCOME_UNKNOWN) arrives as 409 but
+ * is never retryable, while A0409 (approval conflict) is retryable only after a state refresh.
+ * Callers must use `isRetryableError()` from errorCodes.ts for per-error classification.
+ */
+export function isNonRetryableStatus(status: number): boolean {
+  return NON_RETRYABLE_STATUSES.has(status);
+}
 
 export class ApiError extends Error {
   readonly status: number;
   readonly problem?: ProblemDetail;
+  /** RFC 7807 stable error code (`errorCode` preferred, legacy `code` fallback). */
+  readonly errorCode?: string;
   /** Preserve backend RFC 7807 retry semantics so SSE loops stop on non-retryable 4xx. */
   readonly retryable?: boolean;
 
@@ -25,7 +51,16 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
     this.problem = problem;
-    this.retryable = typeof problem?.retryable === 'boolean' ? problem.retryable : undefined;
+    this.errorCode = problem?.errorCode || problem?.code || undefined;
+    // Respect explicit backend retryability metadata first; fall back to status-based defaults.
+    // B0400 (RUN_OUTCOME_UNKNOWN) is forced non-retryable even though it arrives as HTTP 409.
+    if (isOutcomeUnknownError(this)) {
+      this.retryable = false;
+    } else if (typeof problem?.retryable === 'boolean') {
+      this.retryable = problem.retryable;
+    } else {
+      this.retryable = isRetryableError(this);
+    }
   }
 }
 
@@ -52,7 +87,9 @@ export async function responseToApiError(response: Response): Promise<ApiError> 
 /** All business requests stay same-origin so the Vite proxy and production reverse proxy share one contract. */
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const multipart = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  // Never set multipart Content-Type manually: the browser must add the boundary parameter.
+  if (init.body && !multipart && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   headers.set('Accept', 'application/json');
   let response: Response;
   try {
@@ -70,6 +107,64 @@ function jsonBody(value: unknown): string {
 
 function segment(value: string): string {
   return encodeURIComponent(value);
+}
+
+/** MIME types the backend accepts; used to normalize File.type before multipart transport. */
+const KNOWN_MIME_BY_EXTENSION: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  csv: 'text/csv',
+  json: 'application/json',
+};
+
+/**
+ * Resolves the effective MIME type for transport. When the browser left `file.type` empty or
+ * generic (`application/octet-stream`) but the extension maps to a known allowed type, we
+ * reconstruct the File with the resolved MIME so backend content validation matches the
+ * local preflight that already accepted the file.
+ */
+export function normalizeFileForTransport(file: File): File {
+  const raw = (file.type || '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (raw && raw !== 'application/octet-stream') return file;
+  const name = (file.name || '').trim().toLowerCase();
+  const dot = name.lastIndexOf('.');
+  if (dot < 0) return file;
+  const resolved = KNOWN_MIME_BY_EXTENSION[name.slice(dot + 1)];
+  if (!resolved) return file;
+  try {
+    return new File([file], file.name, { type: resolved, lastModified: file.lastModified });
+  } catch {
+    return file;
+  }
+}
+
+/** Select JSON vs multipart without changing the existing two-step run contract. */
+function startRunRequest(sessionId: string, payload: StartRunPayload): Promise<RunAccepted> {
+  const request: Record<string, unknown> = {};
+  if (payload.text !== undefined) request.text = payload.text;
+  if (payload.operationKey !== undefined) request.operationKey = payload.operationKey;
+  if (payload.outputContractId !== undefined) request.outputContractId = payload.outputContractId;
+  if (payload.outputStrategy !== undefined) request.outputStrategy = payload.outputStrategy;
+
+  const files = payload.files ?? [];
+  const path = `/sessions/${segment(sessionId)}/runs`;
+  if (files.length > 0) {
+    const form = new FormData();
+    form.append('request', new Blob([JSON.stringify(request)], { type: 'application/json' }));
+    for (const file of files) {
+      const normalized = normalizeFileForTransport(file);
+      form.append('files', normalized, normalized.name);
+    }
+    return apiFetch<RunAccepted>(path, { method: 'POST', body: form });
+  }
+  return apiFetch<RunAccepted>(path, { method: 'POST', body: jsonBody(request) });
 }
 
 export const api = {
@@ -99,10 +194,9 @@ export const api = {
     body: jsonBody({ targetEntryId }),
   }),
   compactSession: (sessionId: string) => apiFetch<CompactionResult>(`/sessions/${segment(sessionId)}/compact`, { method: 'POST' }),
-  createRun: (sessionId: string, text: string, operationKey: string) => apiFetch<RunAccepted>(`/sessions/${segment(sessionId)}/runs`, {
-    method: 'POST',
-    body: jsonBody({ text, operationKey }),
-  }),
+  createRun: (sessionId: string, text: string, operationKey: string) =>
+    startRunRequest(sessionId, { text, operationKey }),
+  startRun: (sessionId: string, payload: StartRunPayload) => startRunRequest(sessionId, payload),
   steerRun: (runId: string, text: string) => apiFetch<void>(`/runs/${segment(runId)}/steer`, {
     method: 'POST',
     body: jsonBody({ text }),
@@ -115,6 +209,39 @@ export const api = {
     method: 'POST',
     body: jsonBody({ reason }),
   }),
+  getPendingApprovals: (sessionId: string) =>
+    apiFetch<ApprovalStatusResponse>(`/sessions/${segment(sessionId)}/approvals`),
+  submitApprovalDecision: (sessionId: string, approvalId: string, body: ApprovalDecisionRequest) =>
+    apiFetch<ApprovalDecisionResponse>(
+      `/sessions/${segment(sessionId)}/approvals/${segment(approvalId)}/decision`,
+      { method: 'POST', body: jsonBody(body) },
+    ),
+  resumeRun: (sessionId: string, runId: string) =>
+    apiFetch<RunAccepted>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/resume`, { method: 'POST' }),
+  getOutputContracts: () => apiFetch<OutputContract[]>('/output-contracts'),
+  getRunStructuredOutput: (runId: string) =>
+    apiFetch<StructuredOutputResult>(`/runs/${segment(runId)}/output`),
+  spawnChildRun: (runId: string, body: SpawnChildRequest) =>
+    apiFetch<ChildRun>(`/runs/${segment(runId)}/children`, { method: 'POST', body: jsonBody(body) }),
+  listChildRuns: (runId: string, sessionId: string) =>
+    apiFetch<ChildRun[]>(`/runs/${segment(runId)}/children?sessionId=${segment(sessionId)}`),
+  getObservabilitySummary: (signal?: AbortSignal) => apiFetch<ObservabilitySummary>('/observability/summary', { signal }),
+  attachmentPreviewUrl: (sessionId: string, attachmentId: string) =>
+    `${API_BASE}/sessions/${segment(sessionId)}/attachments/${segment(attachmentId)}`,
+  /**
+   * Looks up a submission by its idempotency operation key. Returns null on 404 so the caller
+   * can distinguish "not accepted" from "accepted" when recovering from an ambiguous failure.
+   */
+  lookupOperation: async (sessionId: string, operationKey: string): Promise<OperationInfo | null> => {
+    try {
+      return await apiFetch<OperationInfo>(
+        `/sessions/${segment(sessionId)}/operations/${segment(operationKey)}`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  },
 };
 
 export function errorTitle(error: unknown): string {

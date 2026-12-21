@@ -1,7 +1,13 @@
-import { ApiError } from '../lib/api';
-import { consumeRunEvents, waitForReconnect } from '../lib/sse';
-import { sessionStorageGet, sessionStorageRemove, sessionStorageSet } from '../lib/utils';
+import { sessionStorageGet, sessionStorageRemove, sessionStorageSet } from '../lib/utils.ts';
+import { forgetRunStreamEpoch } from '../lib/streamEpochCache.ts';
+import type { ConsumeOptions, RunStreamOutcome } from '../lib/sse.ts';
 import type { AgentStreamEvent, ConnectionState } from '../types';
+import { isRetryableError } from '../lib/errorCodes.ts';
+
+/** Maximum number of terminal run IDs, cursors and epochs retained before LRU eviction (P2-10). */
+const MAX_RETAINED_RUNS = 100;
+/** Maximum consecutive 5xx/network reconnect attempts before giving up (P2-11). */
+const MAX_RECONNECT_ATTEMPTS = 8;
 
 export interface TerminalRunInfo {
   sessionId: string;
@@ -9,42 +15,137 @@ export interface TerminalRunInfo {
   abortRequested: boolean;
 }
 
-interface RunStreamCallbacks {
+export interface RunStreamCallbacks {
   onConnection: (sessionId: string, runId: string, state: ConnectionState) => void;
   onEvent: (sessionId: string, runId: string, eventName: string, event: AgentStreamEvent) => void;
   onTerminal: (info: TerminalRunInfo, eventName: string, event: AgentStreamEvent) => void;
   onDisconnect: (info: TerminalRunInfo, error: unknown, lastSequence: number) => void;
   onReconnected: (info: TerminalRunInfo, lastSequence: number) => void;
   onUnrecoverable: (info: TerminalRunInfo, error: unknown) => void;
+  /** Invoked once when a run pauses awaiting approval; no reconnect loop is scheduled. */
+  onSuspended?: (sessionId: string, runId: string) => void;
+  /** Invoked when the SSE stream epoch changes so the store refreshes authoritative snapshots. */
+  onEpochChange?: (info: TerminalRunInfo, newEpoch: string) => void;
+}
+
+export type ConsumeRunEventsFn = (options: ConsumeOptions) => Promise<RunStreamOutcome>;
+export type WaitForReconnectFn = (delayMs: number, signal: AbortSignal) => Promise<boolean>;
+
+export interface RunStreamDependencies {
+  consumeRunEvents: ConsumeRunEventsFn;
+  waitForReconnect: WaitForReconnectFn;
+}
+
+export interface EnsureStreamOptions {
+  /** Known server epoch used to scope the replay cursor. */
+  streamEpoch?: string | null;
+  /** Permits restarting a run previously paused by run_suspended after approval resume. */
+  allowResume?: boolean;
+  /** Explicit replay cursor that overrides stored cursor resolution. */
+  afterSequence?: number;
+}
+
+interface StoredCursor {
+  epoch: string | null;
+  sequence: number;
 }
 
 interface Connection extends TerminalRunInfo {
   controller: AbortController;
   lastSequence: number;
+  streamEpoch: string | null;
   retry: number;
   terminal: boolean;
+  suspended: boolean;
+  suspendedNotified: boolean;
   disconnectNotified: boolean;
 }
 
-function sequenceKey(runId: string): string {
-  return `ja-studio-sequence:${runId}`;
+function cursorKey(runId: string): string {
+  return `ja-studio-cursor:${runId}`;
 }
 
-/** Network drops, transient 5xx and explicit retryable problems may reconnect; 4xx stops immediately. */
+/**
+ * Network drops, transient 5xx and explicit retryable problems may reconnect; deterministic
+ * 4xx stops immediately. B0400 (RUN_OUTCOME_UNKNOWN) is never reconnectable even as HTTP 409.
+ * Respects backend `retryable` metadata where present.
+ */
 function isReconnectable(error: unknown): boolean {
-  if (!(error instanceof ApiError)) return true;
-  if (error.status === 0 || error.status >= 500) return true;
-  return error.retryable === true;
+  return isRetryableError(error);
 }
 
-/** Own SSE sockets and replay cursors independently from React rendering and session CRUD. */
+/**
+ * Owns SSE sockets and replay cursors independently from React rendering and session CRUD.
+ *
+ * `streamEpoch` scopes sequence deduplication: a new epoch resets the cursor, notifies the
+ * store, and lets a resume after approval wait reconnect on the same `runId`.
+ */
 export class RunStreamManager {
   private readonly connections = new Map<string, Connection>();
+  private readonly suspendedRuns = new Map<string, string>();
+  private readonly terminalRuns = new Set<string>();
+  private readonly terminalRunOrder: string[] = [];
+  private readonly cursors = new Map<string, StoredCursor>();
+  private readonly cursorOrder: string[] = [];
+  private readonly callbacks: RunStreamCallbacks;
+  private readonly injectedDeps: Partial<RunStreamDependencies>;
+  private dependenciesPromise: Promise<RunStreamDependencies> | null = null;
 
-  constructor(private readonly callbacks: RunStreamCallbacks) {}
+  constructor(callbacks: RunStreamCallbacks, dependencies: Partial<RunStreamDependencies> = {}) {
+    this.callbacks = callbacks;
+    this.injectedDeps = dependencies;
+  }
 
-  ensure(sessionId: string, runId: string): void {
-    if (this.connections.has(runId)) return;
+  /**
+   * Evicts the oldest terminal run ID when the bounded history exceeds MAX_RETAINED_RUNS (P2-10).
+   * LRU-style: re-adding an existing ID moves it to the most-recent position.
+   */
+  private trackTerminalRun(runId: string): void {
+    const existingIndex = this.terminalRunOrder.indexOf(runId);
+    if (existingIndex >= 0) this.terminalRunOrder.splice(existingIndex, 1);
+    this.terminalRunOrder.push(runId);
+    this.terminalRuns.add(runId);
+    while (this.terminalRunOrder.length > MAX_RETAINED_RUNS) {
+      const evicted = this.terminalRunOrder.shift();
+      if (evicted) this.terminalRuns.delete(evicted);
+    }
+  }
+
+  /**
+   * Bounds the in-memory cursor cache (P2-10). Eviction removes the persisted sessionStorage
+   * cursor AND the cached stream epoch too, so abandoned runs leave no unbounded residue.
+   */
+  private trackCursor(runId: string): void {
+    const existingIndex = this.cursorOrder.indexOf(runId);
+    if (existingIndex >= 0) this.cursorOrder.splice(existingIndex, 1);
+    this.cursorOrder.push(runId);
+    while (this.cursorOrder.length > MAX_RETAINED_RUNS) {
+      const evicted = this.cursorOrder.shift();
+      if (evicted && evicted !== runId) this.clearCursor(evicted);
+    }
+  }
+
+  ensure(sessionId: string, runId: string, options: EnsureStreamOptions = {}): void {
+    // Forward streamEpoch through EVERY branch — including when an empty placeholder stream
+    // already exists for this runId (P1-03). The accepted epoch must never be dropped.
+    const requestedEpoch = typeof options.streamEpoch === 'string' && options.streamEpoch.trim()
+      ? options.streamEpoch.trim()
+      : null;
+    if (this.connections.has(runId)) {
+      const existing = this.connections.get(runId);
+      if (existing && requestedEpoch && existing.streamEpoch !== requestedEpoch) {
+        // P1-03: epoch mismatch on a LIVE connection — resetting bookkeeping is not enough,
+        // the open request still carries the old afterSequence. Abort it and recreate the
+        // subscription from sequence 0 so no events excluded by the server are lost.
+        this.restartFromZero(sessionId, runId, requestedEpoch, existing);
+      }
+      return;
+    }
+    if (this.terminalRuns.has(runId)) return;
+    if (this.suspendedRuns.has(runId)) {
+      if (!options.allowResume) return;
+      this.suspendedRuns.delete(runId);
+    }
     for (const connection of this.connections.values()) {
       if (connection.sessionId === sessionId && connection.runId !== runId) {
         connection.terminal = true;
@@ -52,19 +153,41 @@ export class RunStreamManager {
         this.connections.delete(connection.runId);
       }
     }
-    const stored = Number(sessionStorageGet(sequenceKey(runId)) ?? 0);
-    const connection: Connection = {
-      controller: new AbortController(),
-      sessionId,
-      runId,
-      abortRequested: false,
-      lastSequence: Number.isFinite(stored) && stored > 0 ? stored : 0,
-      retry: 0,
-      terminal: false,
-      disconnectNotified: false,
-    };
-    this.connections.set(runId, connection);
-    void this.pump(connection);
+    const cursor = this.resolveCursor(runId, options);
+    const connection = this.startConnection(sessionId, runId, cursor.epoch, cursor.afterSequence);
+    if (cursor.epochChanged && cursor.epoch) {
+      this.callbacks.onEpochChange?.(this.info(connection), cursor.epoch);
+    }
+  }
+
+  /**
+   * Restarts SSE for the same run after an approval resumes it. A same-epoch resume continues
+   * from the persisted cursor; a changed epoch resets `afterSequence` to 0 and refreshes state.
+   */
+  resume(sessionId: string, runId: string, streamEpoch?: string | null): void {
+    this.terminalRuns.delete(runId);
+    const idx = this.terminalRunOrder.indexOf(runId);
+    if (idx >= 0) this.terminalRunOrder.splice(idx, 1);
+    this.suspendedRuns.delete(runId);
+    const existing = this.connections.get(runId);
+    if (existing && !existing.terminal && !existing.suspended) {
+      const requested = typeof streamEpoch === 'string' && streamEpoch.trim() ? streamEpoch.trim() : null;
+      if (requested && existing.streamEpoch !== requested) {
+        // P1-03: same live-mismatch rule as ensure() — abort stale SSE, reconnect from zero.
+        this.restartFromZero(sessionId, runId, requested, existing);
+      }
+      return;
+    }
+    if (existing) {
+      existing.terminal = true;
+      existing.controller.abort();
+      this.connections.delete(runId);
+    }
+    const cursor = this.resolveCursor(runId, { streamEpoch });
+    const connection = this.startConnection(sessionId, runId, cursor.epoch, cursor.afterSequence);
+    if (cursor.epochChanged && cursor.epoch) {
+      this.callbacks.onEpochChange?.(this.info(connection), cursor.epoch);
+    }
   }
 
   markAbortRequested(runId: string): void {
@@ -73,11 +196,20 @@ export class RunStreamManager {
   }
 
   abortSession(sessionId: string): void {
+    for (const [suspendedRunId, suspendedSessionId] of this.suspendedRuns) {
+      if (suspendedSessionId === sessionId) {
+        this.suspendedRuns.delete(suspendedRunId);
+        // Suspended runs hold no live connection; purge their persisted cursor/epoch too (P2-10).
+        this.clearCursor(suspendedRunId);
+      }
+    }
     for (const connection of this.connections.values()) {
       if (connection.sessionId === sessionId) {
         connection.terminal = true;
         connection.controller.abort();
         this.connections.delete(connection.runId);
+        // Clean up abandoned cursors and epochs for the deleted session (P2-10).
+        this.clearCursor(connection.runId);
       }
     }
   }
@@ -87,69 +219,276 @@ export class RunStreamManager {
       connection.terminal = true;
       connection.controller.abort();
     }
+    const runIds = new Set<string>([
+      ...this.connections.keys(),
+      ...this.suspendedRuns.keys(),
+      ...this.cursors.keys(),
+    ]);
     this.connections.clear();
+    this.suspendedRuns.clear();
+    this.terminalRuns.clear();
+    this.terminalRunOrder.length = 0;
+    this.cursors.clear();
+    this.cursorOrder.length = 0;
+    // P2-10: persisted cursors and cached epochs must not outlive the manager.
+    for (const runId of runIds) {
+      sessionStorageRemove(cursorKey(runId));
+      sessionStorageRemove(`ja-studio-sequence:${runId}`);
+      forgetRunStreamEpoch(runId);
+    }
+  }
+
+  /**
+   * Aborts a stale-epoch live request and recreates the subscription from sequence 0 under
+   * the new epoch (P1-03). The old pump exits because its connection was replaced.
+   */
+  private restartFromZero(
+    sessionId: string,
+    runId: string,
+    streamEpoch: string,
+    existing: Connection,
+  ): void {
+    existing.terminal = true;
+    existing.controller.abort();
+    this.connections.delete(runId);
+    this.writeCursor(runId, { epoch: streamEpoch, sequence: 0 });
+    const connection = this.startConnection(sessionId, runId, streamEpoch, 0);
+    this.callbacks.onEpochChange?.(this.info(connection), streamEpoch);
   }
 
   private info(connection: Connection): TerminalRunInfo {
     return { sessionId: connection.sessionId, runId: connection.runId, abortRequested: connection.abortRequested };
   }
 
+  /** Lazily loads the SSE module in browsers while tests inject deterministic fakes. */
+  private getDependencies(): Promise<RunStreamDependencies> {
+    const { consumeRunEvents, waitForReconnect } = this.injectedDeps;
+    if (consumeRunEvents && waitForReconnect) {
+      return Promise.resolve({ consumeRunEvents, waitForReconnect });
+    }
+    if (!this.dependenciesPromise) {
+      this.dependenciesPromise = import('../lib/sse').then((module) => ({
+        consumeRunEvents: consumeRunEvents ?? module.consumeRunEvents,
+        waitForReconnect: waitForReconnect ?? module.waitForReconnect,
+      }));
+    }
+    return this.dependenciesPromise;
+  }
+
+  private readCursor(runId: string): StoredCursor {
+    const cached = this.cursors.get(runId);
+    if (cached) return cached;
+    const raw = sessionStorageGet(cursorKey(runId));
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { epoch?: unknown; sequence?: unknown };
+        const sequence = typeof parsed.sequence === 'number' && Number.isFinite(parsed.sequence) && parsed.sequence > 0
+          ? Math.floor(parsed.sequence)
+          : 0;
+        const epoch = typeof parsed.epoch === 'string' && parsed.epoch.trim() ? parsed.epoch.trim() : null;
+        const cursor: StoredCursor = { epoch, sequence };
+        this.cursors.set(runId, cursor);
+        this.trackCursor(runId);
+        return cursor;
+      } catch {
+        // Corrupt cursor storage falls back to an initial replay.
+      }
+    }
+    return { epoch: null, sequence: 0 };
+  }
+
+  private writeCursor(runId: string, cursor: StoredCursor): void {
+    this.cursors.set(runId, cursor);
+    this.trackCursor(runId);
+    if (cursor.sequence > 0 || cursor.epoch) {
+      sessionStorageSet(cursorKey(runId), JSON.stringify(cursor));
+    } else {
+      sessionStorageRemove(cursorKey(runId));
+    }
+  }
+
+  private clearCursor(runId: string): void {
+    this.cursors.delete(runId);
+    const idx = this.cursorOrder.indexOf(runId);
+    if (idx >= 0) this.cursorOrder.splice(idx, 1);
+    sessionStorageRemove(cursorKey(runId));
+    sessionStorageRemove(`ja-studio-sequence:${runId}`);
+    // P2-10: invoke the shared epoch-cache cleanup on every cursor eviction/abort path.
+    forgetRunStreamEpoch(runId);
+  }
+
+  /** Resolves the replay cursor, resetting it when a provided epoch differs from the stored one. */
+  private resolveCursor(
+    runId: string,
+    options: EnsureStreamOptions,
+  ): { epoch: string | null; afterSequence: number; epochChanged: boolean } {
+    const cursor = this.readCursor(runId);
+    const requested = typeof options.streamEpoch === 'string' && options.streamEpoch.trim()
+      ? options.streamEpoch.trim()
+      : null;
+    const epoch = requested ?? cursor.epoch;
+    const epochChanged = Boolean(requested && cursor.epoch && requested !== cursor.epoch);
+    if (options.afterSequence !== undefined && Number.isFinite(options.afterSequence)) {
+      const afterSequence = Math.max(0, Math.floor(options.afterSequence));
+      this.writeCursor(runId, { epoch, sequence: afterSequence });
+      return { epoch, afterSequence, epochChanged };
+    }
+    const afterSequence = epochChanged ? 0 : cursor.sequence;
+    if (epochChanged) {
+      this.writeCursor(runId, { epoch, sequence: 0 });
+    }
+    return { epoch, afterSequence, epochChanged };
+  }
+
+  private startConnection(sessionId: string, runId: string, streamEpoch: string | null, afterSequence: number): Connection {
+    const connection: Connection = {
+      controller: new AbortController(),
+      sessionId,
+      runId,
+      abortRequested: false,
+      lastSequence: afterSequence,
+      streamEpoch,
+      retry: 0,
+      terminal: false,
+      suspended: false,
+      suspendedNotified: false,
+      disconnectNotified: false,
+    };
+    this.connections.set(runId, connection);
+    void this.pump(connection);
+    return connection;
+  }
+
+  /** Releases the stream cleanly after run_suspended; no reconnect or backoff is scheduled. */
+  private handleSuspended(connection: Connection): void {
+    if (connection.terminal || connection.suspendedNotified) return;
+    connection.suspendedNotified = true;
+    connection.suspended = true;
+    const { sessionId, runId } = connection;
+    this.suspendedRuns.set(runId, sessionId);
+    this.terminalRuns.delete(runId);
+    if (this.connections.get(runId) === connection) this.connections.delete(runId);
+    connection.controller.abort();
+    this.callbacks.onConnection(sessionId, runId, 'closed');
+    this.callbacks.onSuspended?.(sessionId, runId);
+  }
+
   /** Retry backoff advances only when no event progresses, so flapping handshakes cannot reset it. */
   private async pump(connection: Connection): Promise<void> {
     const { controller, sessionId, runId } = connection;
-    while (this.connections.get(runId) === connection && !connection.terminal) {
-      this.callbacks.onConnection(sessionId, runId, connection.retry > 0 ? 'reconnecting' : 'connecting');
-      try {
-        const result = await consumeRunEvents({
-          runId,
-          afterSequence: connection.lastSequence,
-          signal: controller.signal,
-          onSequence: (sequence) => {
-            const recovered = connection.disconnectNotified;
-            connection.lastSequence = Math.max(connection.lastSequence, sequence);
-            connection.retry = 0;
-            connection.disconnectNotified = false;
-            sessionStorageSet(sequenceKey(runId), String(connection.lastSequence));
-            if (recovered) this.callbacks.onReconnected(this.info(connection), connection.lastSequence);
-          },
-          onOpen: () => this.callbacks.onConnection(sessionId, runId, 'connected'),
-          onEvent: (eventName, event) => {
-            this.callbacks.onEvent(sessionId, runId, eventName, event);
-            if (eventName === 'run_completed' || eventName === 'run_failed') {
-              connection.terminal = true;
-              sessionStorageRemove(sequenceKey(runId));
-              this.callbacks.onTerminal(this.info(connection), eventName, event);
-              return false;
-            }
-            return true;
-          },
-        });
-        if (result === 'terminal' || connection.terminal) break;
-        throw new ApiError('事件流已结束', 0);
-      } catch (error) {
-        if (controller.signal.aborted || connection.terminal || this.connections.get(runId) !== connection) break;
-        if (!isReconnectable(error)) {
+    try {
+      const { consumeRunEvents } = await this.getDependencies();
+      while (this.connections.get(runId) === connection && !connection.terminal && !connection.suspended) {
+        // Cap persistent 5xx/network reconnects cleanly (P2-11) — infinite retry loops hammer
+        // a downed backend and never surface the failure to the user.
+        if (connection.retry >= MAX_RECONNECT_ATTEMPTS) {
           connection.terminal = true;
-          sessionStorageRemove(sequenceKey(runId));
+          this.trackTerminalRun(runId);
           if (this.connections.get(runId) === connection) this.connections.delete(runId);
           this.callbacks.onConnection(sessionId, runId, 'error');
-          this.callbacks.onUnrecoverable(this.info(connection), error);
+          this.callbacks.onUnrecoverable(this.info(connection), new Error('连续重连失败，请检查网络或后端状态后手动刷新'));
           break;
         }
-        this.callbacks.onConnection(sessionId, runId, 'reconnecting');
-        if (!connection.disconnectNotified) {
-          connection.disconnectNotified = true;
-          this.callbacks.onDisconnect(this.info(connection), error, connection.lastSequence);
+        this.callbacks.onConnection(sessionId, runId, connection.retry > 0 ? 'reconnecting' : 'connecting');
+        try {
+          const result = await consumeRunEvents({
+            runId,
+            afterSequence: connection.lastSequence,
+            streamEpoch: connection.streamEpoch,
+            signal: controller.signal,
+            onSequence: (sequence) => {
+              const recovered = connection.disconnectNotified;
+              connection.lastSequence = Math.max(connection.lastSequence, sequence);
+              connection.retry = 0;
+              connection.disconnectNotified = false;
+              this.writeCursor(runId, { epoch: connection.streamEpoch, sequence: connection.lastSequence });
+              if (recovered) this.callbacks.onReconnected(this.info(connection), connection.lastSequence);
+            },
+            onOpen: () => this.callbacks.onConnection(sessionId, runId, 'connected'),
+            onEvent: (eventName, event) => {
+              this.callbacks.onEvent(sessionId, runId, eventName, event);
+              if (eventName === 'run_completed' || eventName === 'run_failed') {
+                connection.terminal = true;
+                this.trackTerminalRun(runId);
+                this.clearCursor(runId);
+                this.callbacks.onTerminal(this.info(connection), eventName, event);
+                return false;
+              }
+              if (eventName === 'run_suspended') {
+                connection.suspended = true;
+                return true;
+              }
+              return true;
+            },
+            onSuspended: () => {
+              connection.suspended = true;
+            },
+            onEpochChange: (newEpoch) => {
+              connection.streamEpoch = newEpoch;
+              connection.lastSequence = 0;
+              this.writeCursor(runId, { epoch: newEpoch, sequence: 0 });
+              this.callbacks.onEpochChange?.(this.info(connection), newEpoch);
+            },
+            onEpochDiscovered: (newEpoch, previousEpoch) => {
+              // Persist (afterSequence, streamEpoch) together on FIRST discovery too (P1-03).
+              // When previousEpoch was null, the cursor had no epoch scope — now it does.
+              connection.streamEpoch = newEpoch;
+              if (previousEpoch !== null && previousEpoch !== newEpoch) {
+                connection.lastSequence = 0;
+                this.writeCursor(runId, { epoch: newEpoch, sequence: 0 });
+              } else {
+                this.writeCursor(runId, { epoch: newEpoch, sequence: connection.lastSequence });
+              }
+            },
+          });
+          if (result === 'epoch-reset') {
+            // P1-03: the SSE layer aborted a stale-epoch request whose afterSequence excluded
+            // events. Reconnect IMMEDIATELY from sequence 0 under the new epoch (cursor and
+            // connection.streamEpoch were already reset by the onEpochChange/onEpochDiscovered
+            // callbacks) — no backoff, so zero excluded events are lost.
+            connection.retry = 0;
+            connection.disconnectNotified = false;
+            continue;
+          }
+          if (connection.suspended || result === 'suspended') {
+            this.handleSuspended(connection);
+            break;
+          }
+          if (connection.terminal || result === 'terminal') break;
+          throw new Error('事件流已结束');
+        } catch (error) {
+          if (connection.suspended) {
+            this.handleSuspended(connection);
+            break;
+          }
+          if (controller.signal.aborted || connection.terminal || this.connections.get(runId) !== connection) break;
+          if (!isReconnectable(error)) {
+            connection.terminal = true;
+            this.trackTerminalRun(runId);
+            this.clearCursor(runId);
+            if (this.connections.get(runId) === connection) this.connections.delete(runId);
+            this.callbacks.onConnection(sessionId, runId, 'error');
+            this.callbacks.onUnrecoverable(this.info(connection), error);
+            break;
+          }
+          this.callbacks.onConnection(sessionId, runId, 'reconnecting');
+          if (!connection.disconnectNotified) {
+            connection.disconnectNotified = true;
+            this.callbacks.onDisconnect(this.info(connection), error, connection.lastSequence);
+          }
         }
+        if (connection.terminal || connection.suspended || this.connections.get(runId) !== connection) break;
+        connection.retry += 1;
+        const delay = Math.min(1000 * 2 ** (connection.retry - 1), 8000);
+        const { waitForReconnect } = await this.getDependencies();
+        if (!await waitForReconnect(delay, controller.signal)) break;
       }
-      connection.retry += 1;
-      const delay = Math.min(1000 * 2 ** (connection.retry - 1), 8000);
-      if (!await waitForReconnect(delay, controller.signal)) break;
-    }
-    if (this.connections.get(runId) === connection) {
-      this.connections.delete(runId);
-      if (!connection.terminal && !controller.signal.aborted) {
-        this.callbacks.onConnection(sessionId, runId, 'error');
+    } finally {
+      if (this.connections.get(runId) === connection) {
+        this.connections.delete(runId);
+        if (!connection.terminal && !connection.suspended && !controller.signal.aborted) {
+          this.callbacks.onConnection(sessionId, runId, 'error');
+        }
       }
     }
   }

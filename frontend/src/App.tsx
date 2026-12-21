@@ -35,6 +35,19 @@ function StudioShell() {
     return () => media.removeEventListener('change', onChange);
   }, []);
 
+  // Escape closes the mobile sidebar drawer unless a modal already consumed the key.
+  useEffect(() => {
+    if (!mobileSidebarOpen) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      event.preventDefault();
+      setMobileSidebarOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileSidebarOpen]);
+
   function openInspector(tab: InspectorTab): void {
     if (inspectorOpen && inspectorTab === tab) setInspectorOpen(false);
     else {
@@ -52,13 +65,18 @@ function StudioShell() {
   const railCollapsed = sidebarCollapsed && desktopSidebar;
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-canvas text-ink">
+    <div className="relative flex h-dvh w-full overflow-hidden bg-canvas text-ink">
       {mobileSidebarOpen && (
-        <button type="button" className="fixed inset-0 z-40 bg-black/30 backdrop-blur-[2px] lg:hidden" onClick={() => setMobileSidebarOpen(false)} aria-label="关闭会话栏遮罩" />
+        <button
+          type="button"
+          className="fixed inset-0 z-40 bg-black/35 backdrop-blur-[2px] lg:hidden"
+          onClick={() => setMobileSidebarOpen(false)}
+          aria-label="关闭会话栏遮罩"
+        />
       )}
       <aside
         className={cn(
-          'fixed inset-y-0 left-0 z-50 w-[286px] shrink-0 border-r border-line/80 transition-[width,transform] duration-300 ease-studio lg:relative lg:translate-x-0',
+          'fixed inset-y-0 left-0 z-50 w-[286px] shrink-0 border-r border-line/80 bg-sidebar transition-[width,transform] duration-300 ease-studio lg:relative lg:translate-x-0',
           railCollapsed ? 'lg:w-[76px]' : 'lg:w-[286px]',
           mobileSidebarOpen ? 'translate-x-0 shadow-float' : '-translate-x-full',
         )}
@@ -81,8 +99,16 @@ function StudioShell() {
 
       {inspectorOpen && (
         <>
-          <button type="button" className="fixed inset-0 z-40 bg-black/30 backdrop-blur-[2px] xl:hidden" onClick={() => setInspectorOpen(false)} aria-label="关闭检查器遮罩" />
-          <aside className="fixed inset-y-0 right-0 z-50 flex w-full max-w-[400px] animate-drawer-in border-l border-line/80 bg-sidebar shadow-float xl:relative xl:z-auto xl:w-[380px] xl:max-w-none xl:animate-none xl:shadow-none" aria-label="Agent 检查器">
+          <button
+            type="button"
+            className="fixed inset-0 z-40 bg-black/35 backdrop-blur-[2px] xl:hidden"
+            onClick={() => setInspectorOpen(false)}
+            aria-label="关闭检查器遮罩"
+          />
+          <aside
+            className="fixed inset-y-0 right-0 z-50 flex w-full max-w-[400px] animate-drawer-in border-l border-line/80 bg-sidebar shadow-float xl:relative xl:z-auto xl:w-[380px] xl:max-w-none xl:animate-none xl:shadow-none"
+            aria-label="Agent 检查器"
+          >
             <InspectorPanel tab={inspectorTab} onTabChange={setInspectorTab} onClose={() => setInspectorOpen(false)} />
           </aside>
         </>

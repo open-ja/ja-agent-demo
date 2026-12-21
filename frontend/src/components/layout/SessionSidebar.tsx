@@ -8,6 +8,7 @@ import {
   Plus,
   Search,
   Settings2,
+  ShieldAlert,
   Trash2,
   X,
 } from 'lucide-react';
@@ -33,6 +34,29 @@ const providerNames: Record<string, string> = {
   demo: 'Demo',
 };
 
+interface SessionRunStatus {
+  waiting: boolean;
+  running: boolean;
+  pendingCount: number;
+}
+
+/** Derives one sidebar status from the authoritative summary plus the selected live projection. */
+function sessionRunStatus(
+  session: SessionSummary,
+  selected: boolean,
+  selectedWaiting: boolean,
+  selectedRunning: boolean,
+): SessionRunStatus {
+  const pendingCount = session.pendingApprovalCount ?? 0;
+  const runState = (session.runState ?? '').toUpperCase();
+  const waiting = pendingCount > 0
+    || (selected && selectedWaiting)
+    || runState === 'WAITING_APPROVAL'
+    || (Boolean(session.suspendedRunId) && !session.activeRunId && !runState);
+  const running = !waiting && (Boolean(session.activeRunId) || (selected && selectedRunning));
+  return { waiting, running, pendingCount };
+}
+
 /** Session navigation keeps search, inline rename and destructive confirmation in one compact rail. */
 export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, onOpenSettings }: SessionSidebarProps) {
   const {
@@ -41,6 +65,7 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
     sessionsError,
     selectedSessionId,
     isRunning,
+    isWaitingApproval,
     activeRunId,
     config,
     health,
@@ -190,22 +215,42 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
               )}
               {filtered.map((session, index) => {
                 const selected = session.sessionId === selectedSessionId;
-                const running = Boolean(session.activeRunId) || (selected && isRunning && Boolean(activeRunId));
+                const status = sessionRunStatus(
+                  session,
+                  selected,
+                  isWaitingApproval,
+                  isRunning && Boolean(activeRunId),
+                );
+                const waitingLabel = status.pendingCount > 0 ? `${status.pendingCount} 项待审批` : '等待审批';
+                const statusTitle = status.waiting
+                  ? status.pendingCount > 0 ? `${status.pendingCount} 项审批等待处理` : '运行已挂起，等待审批决策'
+                  : status.running ? '正在工作' : '';
                 if (collapsed) {
                   return (
                     <button
                       key={session.sessionId}
                       type="button"
-                      title={session.title}
-                      aria-label={`打开会话：${session.title}`}
+                      title={`${session.title}${statusTitle ? ` · ${statusTitle}` : ''}`}
+                      aria-label={`打开会话：${session.title}${statusTitle ? `（${statusTitle}）` : ''}`}
+                      aria-current={selected ? 'true' : undefined}
                       onClick={() => selectSession(session.sessionId)}
                       className={cn(
                         'relative mx-auto flex h-10 w-10 items-center justify-center rounded-xl font-mono text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
-                        selected ? 'bg-accent/12 text-accent' : 'text-muted hover:bg-surface hover:text-ink',
+                        selected ? 'bg-accent/[0.12] text-accent' : 'text-muted hover:bg-surface hover:text-ink',
+                        status.waiting && !selected && 'bg-warning/[0.08] text-warning hover:bg-warning/[0.14]',
                       )}
                     >
                       {session.title.slice(0, 1).toUpperCase() || <MessageSquare className="h-4 w-4" />}
-                      {running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
+                      {status.waiting && (
+                        status.pendingCount > 0 ? (
+                          <span className="absolute right-0 top-0 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-warning px-1 text-[9px] font-bold leading-none text-white ring-2 ring-sidebar" aria-hidden="true">
+                            {status.pendingCount}
+                          </span>
+                        ) : (
+                          <span className="absolute right-0 top-0 h-2.5 w-2.5 animate-soft-pulse rounded-full bg-warning ring-2 ring-sidebar" aria-hidden="true" />
+                        )
+                      )}
+                      {!status.waiting && status.running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
                       <span className="sr-only">{index + 1}</span>
                     </button>
                   );
@@ -215,7 +260,13 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                     key={session.sessionId}
                     className={cn(
                       'group relative rounded-xl border transition-colors',
-                      selected ? 'border-accent/15 bg-surface shadow-sm' : 'border-transparent hover:bg-surface/65',
+                      selected
+                        ? status.waiting
+                          ? 'border-warning/35 bg-warning/[0.06] shadow-sm'
+                          : 'border-accent/15 bg-surface shadow-sm'
+                        : status.waiting
+                          ? 'border-warning/20 bg-warning/[0.03] hover:bg-warning/[0.06]'
+                          : 'border-transparent hover:bg-surface/65',
                     )}
                   >
                     {renamingId === session.sessionId ? (
@@ -242,16 +293,36 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                         type="button"
                         onClick={() => { selectSession(session.sessionId); onCloseMobile(); }}
                         onDoubleClick={() => startRename(session)}
+                        aria-current={selected ? 'true' : undefined}
                         className="block w-full rounded-xl px-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                         title="双击重命名"
                       >
                         <div className="flex items-center gap-2 pr-12">
-                          {running && <span className="h-1.5 w-1.5 shrink-0 animate-soft-pulse rounded-full bg-success" aria-label="运行中" />}
+                          {status.waiting ? (
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
+                          ) : status.running ? (
+                            <span className="h-1.5 w-1.5 shrink-0 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
+                          ) : null}
                           <span className={cn('min-w-0 flex-1 truncate text-[13px] leading-5', selected ? 'font-medium text-ink' : 'text-muted group-hover:text-ink')}>{session.title}</span>
                         </div>
-                        <div className="mt-1.5 flex items-center gap-2 pl-0 text-[11px] text-faint">
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-faint">
+                          {status.waiting && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-md border border-warning/25 bg-warning/10 px-1.5 py-0.5 text-[10px] font-semibold leading-4 text-warning"
+                              title={statusTitle}
+                            >
+                              <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-warning" aria-hidden="true" />
+                              {waitingLabel}
+                            </span>
+                          )}
+                          {status.running && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-accent">
+                              <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
+                              正在工作
+                            </span>
+                          )}
                           <span className="font-mono tabular-nums" title="会话历史节点数（含工具调用与分支节点）">{session.messageCount} 个节点</span>
-                          <span>·</span>
+                          <span aria-hidden="true">·</span>
                           <span title={new Date(session.updatedAt).toLocaleString('zh-CN')}>{formatRelativeTime(session.updatedAt)}</span>
                         </div>
                       </button>

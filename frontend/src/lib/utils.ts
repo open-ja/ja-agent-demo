@@ -106,6 +106,21 @@ export function prettyValue(value: unknown): string {
   }
 }
 
+/**
+ * P2-05: canonical same-origin relative attachment path pattern. Only URLs matching this
+ * pattern (or locally created blob: Object URLs) are trusted for rendering attachment
+ * previews — absolute/cross-origin/javascript:/data: URLs are rejected.
+ */
+const CANONICAL_ATTACHMENT_URL = /^\/api\/v1\/sessions\/[^/]+\/attachments\/[^/]+$/;
+
+/** Centralized attachment URL validator shared by thumbnails and the preview modal (P2-05). */
+export function isSafeAttachmentUrl(url: string | undefined | null): boolean {
+  if (!url) return false;
+  // Draft Object URLs (blob:) are created locally and are safe.
+  if (url.startsWith('blob:')) return true;
+  return CANONICAL_ATTACHMENT_URL.test(url);
+}
+
 export function roleLabel(role: string): string {
   const labels: Record<string, string> = {
     user: '用户',

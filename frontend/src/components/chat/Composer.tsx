@@ -1,20 +1,36 @@
 import { useEffect, useRef, useState } from 'react';
+import type { ChangeEvent, ClipboardEvent } from 'react';
 import {
   ArrowUp,
   CircleAlert,
   ListPlus,
+  LoaderCircle,
   Navigation,
+  Paperclip,
   Square,
+  X,
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
-import type { ComposerMode } from '../../types';
+import type { ComposerMode, DraftAttachment } from '../../types';
 import { cn, storageGet, storageSet } from '../../lib/utils';
-import { Button } from '../ui/Button';
+import { Button, IconButton } from '../ui/Button';
+import { AttachmentTray } from './AttachmentTray';
+import { AttachmentPreview } from './AttachmentPreview';
+import { OutputContractPicker } from './OutputContractPicker';
+
+export interface ComposerSubmitOptions {
+  files?: File[];
+  outputContractId?: string | null;
+  outputStrategy?: string;
+}
 
 interface ComposerProps {
   submitting: boolean;
-  onSubmit: (text: string, mode?: ComposerMode) => Promise<boolean>;
+  /** Existing two-argument callers stay valid; new callers forward staged files and contract options. */
+  onSubmit: (text: string, mode?: ComposerMode, options?: ComposerSubmitOptions) => Promise<boolean>;
 }
+
+const ACCEPTED_ATTACHMENTS = 'image/png,image/jpeg,image/webp,image/gif,application/pdf,text/plain,text/markdown,text/csv,application/json';
 
 const connectionLabels = {
   idle: '等待输入',
@@ -27,11 +43,33 @@ const connectionLabels = {
 
 /** The textarea stays editable during runs; only the submit intent changes between run and steer modes. */
 export function Composer({ submitting, onSubmit }: ComposerProps) {
-  const { isRunning, activeRunId, connection, streamError, abortRun, selectedSessionId, pendingDraft } = useStudio();
-  const [text, setText] = useState('');
+  const {
+    isRunning,
+    activeRunId,
+    suspendedRunId,
+    isWaitingApproval,
+    correctionStatus,
+    connection,
+    streamError,
+    abortRun,
+    selectedSessionId,
+    draftText,
+    setDraftText,
+    attachments,
+    outputContracts,
+    selectedOutputContractId,
+    selectedOutputStrategy,
+    setSelectedOutputContract,
+  } = useStudio();
+  // P1-05: text drafts are session-scoped via the provider, not component-level state.
+  // Switching sessions preserves each session's own draft text.
+  const text = draftText;
+  const setText = setDraftText;
   const [mode, setMode] = useState<ComposerMode>(() => storageGet('ja-studio-composer-mode') === 'follow-up' ? 'follow-up' : 'steer');
   const [stopping, setStopping] = useState(false);
+  const [previewItem, setPreviewItem] = useState<DraftAttachment | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -42,29 +80,52 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
 
   useEffect(() => storageSet('ja-studio-composer-mode', mode), [mode]);
 
+  // Draft previews belong to one session's staged files; close them when the workspace switches.
   useEffect(() => {
-    if (!pendingDraft) return;
-    setText((current) => current || pendingDraft);
-  }, [pendingDraft, selectedSessionId]);
+    setPreviewItem(null);
+  }, [selectedSessionId]);
 
+  /** Submits text and/or staged attachments, preserving edits and files when the request fails. */
   async function handleSubmit(): Promise<void> {
-    if (!text.trim() || submitting || stopping) return;
-    const success = await onSubmit(text, isRunning ? mode : undefined);
+    const trimmed = text.trim();
+    const staged = attachments.attachments;
+    const canSubmit = isRunning ? trimmed.length > 0 : trimmed.length > 0 || staged.length > 0;
+    if (!canSubmit || submitting || stopping || isWaitingApproval) return;
+
+    // Steer/follow-up endpoints are text-only, so files and output contracts only apply to new runs.
+    const hasNewRunPayload = !isRunning && (staged.length > 0 || selectedOutputContractId != null);
+    const options: ComposerSubmitOptions | undefined = hasNewRunPayload
+      ? {
+        ...(staged.length > 0 ? { files: staged.map((item) => item.file) } : {}),
+        outputContractId: selectedOutputContractId,
+        outputStrategy: selectedOutputStrategy,
+      }
+      : undefined;
+    const success = options
+      ? await onSubmit(text, isRunning ? mode : undefined, options)
+      : await onSubmit(text, isRunning ? mode : undefined);
     if (success) {
-      setText('');
+      // P1-05: StudioProvider is the SOLE owner of text and attachment settlement — it clears
+      // the draft only when the submitted revision is still current, preserving text typed
+      // while the request was in flight. No duplicate setText('')/cleanup here.
+      setPreviewItem(null);
       requestAnimationFrame(() => textareaRef.current?.focus());
     }
   }
 
+  /** Aborts a live run or a suspended approval wait; finally resets loading so errors cannot lock the control. */
   async function handleAbort(): Promise<void> {
-    if (!activeRunId || stopping) return;
+    if (stopping) return;
     setStopping(true);
-    await abortRun();
-    setStopping(false);
+    try {
+      await abortRun();
+    } finally {
+      setStopping(false);
+    }
   }
 
   useEffect(() => {
-    if (!isRunning) return;
+    if (!isRunning && !isWaitingApproval) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       event.preventDefault();
@@ -72,7 +133,61 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isRunning, activeRunId, stopping]);
+  }, [isRunning, isWaitingApproval, activeRunId, suspendedRunId, stopping]);
+
+  /** Accepts picker files and clears the native value so selecting the same file twice still fires change. */
+  function handleFileChange(event: ChangeEvent<HTMLInputElement>): void {
+    // P1-05: apply identical submission-disabled eligibility to picker, paste AND drag/drop.
+    if (attachDisabled) {
+      event.target.value = '';
+      return;
+    }
+    const files = event.target.files;
+    if (files && files.length > 0) attachments.addFiles(files);
+    event.target.value = '';
+  }
+
+  /** Clipboard images are staged directly; plain text paste remains available when both formats exist. */
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
+    // P1-05: identical eligibility rules for paste as picker and drag/drop.
+    if (attachDisabled) return;
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    const files: File[] = [];
+    if (clipboard.files && clipboard.files.length > 0) {
+      files.push(...Array.from(clipboard.files));
+    } else if (clipboard.items && clipboard.items.length > 0) {
+      for (const item of Array.from(clipboard.items)) {
+        if (item.kind !== 'file') continue;
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length === 0) return;
+    if (!clipboard.getData('text/plain')) event.preventDefault();
+    attachments.addFiles(files);
+  }
+
+  function handlePreviewAttachment(item: DraftAttachment): void {
+    setPreviewItem(item);
+  }
+
+  /** Closing an open preview avoids pointing at an Object URL that removeAttachment is about to revoke. */
+  function handleRemoveAttachment(id: string): void {
+    if (previewItem?.id === id) setPreviewItem(null);
+    attachments.removeAttachment(id);
+  }
+
+  function handleClearAllAttachments(): void {
+    setPreviewItem(null);
+    attachments.clearAttachments();
+  }
+
+  const attachDisabled = isRunning || isWaitingApproval || submitting || stopping;
+  const submitDisabled = stopping
+    || isWaitingApproval
+    || submitting
+    || !(isRunning ? text.trim().length > 0 : text.trim().length > 0 || attachments.attachments.length > 0);
 
   return (
     <div className="safe-bottom relative z-10 shrink-0 bg-gradient-to-t from-surface via-surface to-surface/0 px-3 pt-5 sm:px-6">
@@ -83,7 +198,52 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
             <span className="min-w-0 flex-1 break-words">{streamError}</span>
           </div>
         )}
-        {isRunning && (
+        {isWaitingApproval && (
+          <div role="alert" className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/30 bg-warning/[0.08] px-3 py-2 text-xs leading-5 text-warning">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="min-w-0 flex-1">当前会话正在等待审批决策，请先完成上方审批卡片或取消本次运行</span>
+            </div>
+            <Button
+              type="button"
+              variant="danger"
+              size="sm"
+              className="h-7 px-2.5 text-[11px]"
+              onClick={() => void handleAbort()}
+              loading={stopping}
+              disabled={stopping}
+            >
+              取消等待
+            </Button>
+          </div>
+        )}
+        {correctionStatus != null && (
+          <div className="mb-2 flex items-center px-1" role="status" aria-live="polite">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-accent/20 bg-accent/[0.07] px-2.5 py-1 text-[11px] font-medium text-accent">
+              <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              {correctionStatus.trim() ? correctionStatus : '正在校验并重新生成结构化结果…'}
+            </span>
+          </div>
+        )}
+        {attachments.errors.length > 0 && (
+          <div role="alert" className="mb-2 flex items-start gap-2 rounded-xl border border-warning/25 bg-warning/[0.07] px-3 py-2 text-xs leading-5 text-warning">
+            <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              {attachments.errors.map((message, index) => (
+                <p key={`${index}-${message}`} className="break-words">{message}</p>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={attachments.clearErrors}
+              aria-label="关闭附件提示"
+              className="rounded-md p-0.5 text-warning/80 transition-colors hover:bg-warning/10 hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+        {isRunning && !isWaitingApproval && (
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
             <div className="flex items-center rounded-xl border border-line bg-subtle p-1" role="group" aria-label="运行中消息模式">
               <button
@@ -119,12 +279,23 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
         )}
         <div className={cn(
           'rounded-2xl border bg-surface p-2 shadow-soft transition-colors focus-within:border-accent/45 focus-within:ring-4 focus-within:ring-accent/[0.06]',
-          isRunning ? 'border-accent/30' : 'border-line',
+          isWaitingApproval ? 'border-warning/35' : isRunning ? 'border-accent/30' : 'border-line',
         )}>
+          {attachments.attachments.length > 0 && (
+            <div className="px-1.5 pb-1 pt-1">
+              <AttachmentTray
+                attachments={attachments.attachments}
+                onRemove={handleRemoveAttachment}
+                onPreview={handlePreviewAttachment}
+                onClearAll={handleClearAllAttachments}
+              />
+            </div>
+          )}
           <textarea
             ref={textareaRef}
             value={text}
             onChange={(event) => setText(event.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
@@ -133,31 +304,71 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
             }}
             rows={1}
             aria-label="消息内容"
-            placeholder={isRunning
-              ? mode === 'steer' ? '输入即时引导，当前工具轮结束后注入…' : '输入后续任务，当前回复结束后执行…'
-              : selectedSessionId ? '输入消息，让 Ja 开始工作…' : '输入第一条消息，自动创建会话…'}
+            placeholder={isWaitingApproval
+              ? '请先处理上方审批决策，或取消本次运行…'
+              : isRunning
+                ? mode === 'steer' ? '输入即时引导，当前工具轮结束后注入…' : '输入后续任务，当前回复结束后执行…'
+                : selectedSessionId ? '输入消息，让 Ja 开始工作…' : '输入第一条消息，自动创建会话…'}
             className="max-h-[168px] min-h-[46px] w-full resize-none overflow-y-auto bg-transparent px-3 py-2.5 text-[15px] leading-6 text-ink outline-none placeholder:text-faint"
           />
-          <div className="flex items-end justify-between gap-3 px-1 pb-0.5">
-            <div className="hidden min-w-0 flex-1 pb-2 text-[10px] leading-4 text-faint sm:block">
-              <span className="font-medium text-muted">Enter</span> 发送 · <span className="font-medium text-muted">Shift + Enter</span> 换行
-              {isRunning && <span className="ml-2 text-accent/80">{mode === 'steer' ? '工具轮后注入' : '回复后继续'}</span>}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-0.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept={ACCEPTED_ATTACHMENTS}
+                onChange={handleFileChange}
+                disabled={attachDisabled}
+                tabIndex={-1}
+                aria-hidden="true"
+                className="hidden"
+              />
+              <IconButton
+                type="button"
+                label="添加附件（图片、PDF 或文本）"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={attachDisabled}
+              >
+                <Paperclip className="h-4 w-4" />
+              </IconButton>
+              {!isRunning && !isWaitingApproval && (
+                <OutputContractPicker
+                  contracts={outputContracts}
+                  selectedId={selectedOutputContractId}
+                  strategy={selectedOutputStrategy}
+                  onChange={setSelectedOutputContract}
+                />
+              )}
+              <div className="hidden min-w-0 truncate pb-0.5 text-[10px] leading-4 text-faint sm:block">
+                <span className="font-medium text-muted">Enter</span> 发送 · <span className="font-medium text-muted">Shift + Enter</span> 换行
+                {isRunning && <span className="ml-2 text-accent/80">{mode === 'steer' ? '工具轮后注入' : '回复后继续'}</span>}
+              </div>
             </div>
-            <div className="ml-auto flex items-center gap-2">
+            <div className="ml-auto flex shrink-0 items-center gap-2">
               {isRunning && (
-                <Button variant="danger" size="sm" className="h-9 px-3" onClick={() => void handleAbort()} loading={stopping} disabled={!activeRunId}>
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  className="h-9 px-3"
+                  onClick={() => void handleAbort()}
+                  loading={stopping}
+                  disabled={(!activeRunId && !suspendedRunId) || stopping}
+                >
                   {!stopping && <Square className="h-3 w-3 fill-current" />}
                   停止 <kbd className="ml-1 hidden rounded border border-danger/20 px-1 font-sans text-[9px] sm:inline">Esc</kbd>
                 </Button>
               )}
               <Button
+                type="button"
                 variant="primary"
                 size="sm"
                 className="h-9 min-w-[76px] px-3"
                 onClick={() => void handleSubmit()}
                 loading={submitting}
-                disabled={!text.trim() || stopping}
-                aria-label={isRunning ? mode === 'steer' ? '提交即时引导' : '提交排队任务' : '发送消息'}
+                disabled={submitDisabled}
+                aria-label={isWaitingApproval ? '等待审批决策期间不可发送' : isRunning ? mode === 'steer' ? '提交即时引导' : '提交排队任务' : '发送消息'}
               >
                 {!submitting && (isRunning
                   ? mode === 'steer' ? <Navigation className="h-4 w-4" /> : <ListPlus className="h-4 w-4" />
@@ -169,6 +380,11 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
         </div>
         <p className="mt-2 text-center text-[10px] leading-4 text-faint">内容将发送至当前配置的模型服务 · API Key 仅保存在服务端</p>
       </div>
+      <AttachmentPreview
+        open={Boolean(previewItem)}
+        item={previewItem}
+        onClose={() => setPreviewItem(null)}
+      />
     </div>
   );
 }

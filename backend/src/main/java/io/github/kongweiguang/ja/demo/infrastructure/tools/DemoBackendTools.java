@@ -7,6 +7,7 @@ import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.agent.domain.tool.JaParam;
 import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.demo.domain.tool.ArithmeticExpression;
@@ -45,6 +46,7 @@ public class DemoBackendTools {
     private static final int BATCH_STEPS = 5;
     private static final long BATCH_STEP_MILLIS = 500L;
     private final boolean virtualThreadsEnabled;
+    private final DemoRefundLedger refundLedger;
 
     private static final List<KnowledgeEntry> KNOWLEDGE = List.of(
             new KnowledgeEntry(
@@ -100,12 +102,18 @@ public class DemoBackendTools {
 
     /** Creates a direct-use tool set with the demo's default virtual-thread setting. */
     public DemoBackendTools() {
-        this(null);
+        this(null, new DemoRefundLedger());
     }
 
     /** Captures the actual Spring virtual-thread setting for truthful runtime diagnostics. */
-    @Autowired
     public DemoBackendTools(Environment environment) {
+        this(environment, new DemoRefundLedger());
+    }
+
+    /** Captures the Spring virtual-thread setting and the shared refund ledger. */
+    @Autowired
+    public DemoBackendTools(Environment environment, DemoRefundLedger refundLedger) {
+        this.refundLedger = refundLedger == null ? new DemoRefundLedger() : refundLedger;
         virtualThreadsEnabled = environment == null
                 || environment.getProperty("spring.threads.virtual.enabled", Boolean.class, true);
     }
@@ -307,6 +315,119 @@ public class DemoBackendTools {
                 List.of(TextContent.of("Batch job '" + jobName + "' completed all " + BATCH_STEPS + " steps.")),
                 details,
                 false);
+    }
+
+    /** Preserves the direct Java calling convention for isolated non-runtime tool tests. */
+    public Map<String, Object> refundOrder(String orderId, BigDecimal amount, String reason) {
+        return refundOrder(orderId, amount, reason, null);
+    }
+
+    /**
+     * Records one approved customer refund in the real ledger after human approval.
+     *
+     * <p>The tool is declared non-read-only and non-concurrency-safe with {@code requiresApproval},
+     * so the framework's preflight suspends the batch before this method can run. Only an approved
+     * resume invokes the method; denied or expired approvals leave the ledger untouched.
+     */
+    @JaTool(
+            name = "refund_order",
+            description = "Issue a customer refund for a verified order; requires explicit human approval.",
+            readOnly = false,
+            concurrencySafe = false,
+            requiresApproval = true)
+    public Map<String, Object> refundOrder(
+            @JaParam(description = "Order identifier such as ORD-20261221-1024") String orderId,
+            @JaParam(description = "Refund amount in CNY") BigDecimal amount,
+            @JaParam(description = "Refund reason") String reason,
+            ToolCallContext context) {
+        if (orderId == null || orderId.isBlank()) {
+            throw JaException.invalidArgument("orderId must not be blank");
+        }
+        if (amount == null || amount.signum() <= 0) {
+            throw JaException.invalidArgument("amount must be positive");
+        }
+        if (reason == null || reason.isBlank()) {
+            throw JaException.invalidArgument("reason must not be blank");
+        }
+        DemoRefundLedger.RefundRecord record = context == null
+                ? refundLedger.record(orderId, amount, reason)
+                : refundLedger.record(
+                        context.sessionId(), context.toolCallId(), orderId, amount, reason);
+        int orderCount = refundLedger.countForOrder(record.orderId());
+        int totalCount = refundLedger.totalCount();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("status", "REFUNDED");
+        result.put("orderId", record.orderId());
+        result.put("amount", record.amount());
+        result.put("reason", record.reason());
+        result.put("refundId", "RF-" + record.orderId() + "-" + orderCount);
+        result.put("timestamp", record.timestamp().toString());
+        result.put("ledgerCountForOrder", orderCount);
+        result.put("totalLedgerCount", totalCount);
+        result.put("message", "Refund recorded for order " + record.orderId()
+                + " (CNY " + record.amount().toPlainString() + ")");
+        return result;
+    }
+
+    /**
+     * Returns deterministic warehouse inventory and fulfillment status for one order.
+     *
+     * <p>The result depends only on the order identifier so repeated checks, retries, and live
+     * verifications observe the same JSON without random or clock-driven drift.
+     */
+    @JaTool(
+            name = "check_inventory",
+            description = "Check warehouse inventory and fulfillment status for an order.",
+            readOnly = true,
+            concurrencySafe = true)
+    public Map<String, Object> checkInventory(
+            @JaParam(description = "Order identifier") String orderId) {
+        if (orderId == null || orderId.isBlank()) {
+            throw JaException.invalidArgument("orderId must not be blank");
+        }
+        String normalized = orderId.strip();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("orderId", normalized);
+        result.put("source", "demo-warehouse");
+        if ("ORD-1024".equals(normalized) || "ORD-20261221-1024".equals(normalized)) {
+            result.put("sku", "SKU-1024");
+            result.put("warehouse", "WH-A");
+            result.put("status", "IN_STOCK");
+            result.put("onHand", 42);
+            result.put("reserved", 2);
+            result.put("available", 40);
+            result.put("fulfillmentStatus", "READY_TO_SHIP");
+            result.put("backorder", false);
+            return result;
+        }
+        if ("ORD-1025".equals(normalized)) {
+            result.put("sku", "SKU-1025");
+            result.put("warehouse", "WH-B");
+            result.put("status", "IN_STOCK");
+            result.put("onHand", 7);
+            result.put("reserved", 1);
+            result.put("available", 6);
+            result.put("fulfillmentStatus", "PACKING");
+            result.put("backorder", false);
+            return result;
+        }
+        int hash = normalized.hashCode();
+        int onHand = 10 + Math.floorMod(hash, 90);
+        int reserved = Math.floorMod(hash >>> 3, Math.min(6, onHand));
+        int available = onHand - reserved;
+        String status = available == 0 ? "OUT_OF_STOCK" : available <= 5 ? "LOW_STOCK" : "IN_STOCK";
+        String fulfillmentStatus = available == 0
+                ? "BACKORDER"
+                : Math.floorMod(hash, 3) == 0 ? "PACKING" : "READY_TO_SHIP";
+        result.put("sku", "SKU-" + (1000 + Math.floorMod(hash, 9000)));
+        result.put("warehouse", "WH-" + (char) ('A' + Math.floorMod(hash, 4)));
+        result.put("status", status);
+        result.put("onHand", onHand);
+        result.put("reserved", reserved);
+        result.put("available", available);
+        result.put("fulfillmentStatus", fulfillmentStatus);
+        result.put("backorder", available == 0);
+        return result;
     }
 
     /** Builds one immutable progressive result with machine-readable and human-readable progress. */

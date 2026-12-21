@@ -1,4 +1,5 @@
 server:
+  address: ${DEMO_SERVER_ADDRESS:127.0.0.1}
   port: ${JA_DEMO_PORT:8088}
 
 spring:
@@ -17,6 +18,11 @@ spring:
   jackson:
     serialization:
       write-dates-as-timestamps: false
+  servlet:
+    multipart:
+      enabled: true
+      max-file-size: 26MB
+      max-request-size: 32MB
 
 ja:
   agent:
@@ -42,10 +48,29 @@ ja:
       output-reserve-tokens: 8192
       auto-compact-threshold: 0.80
       keep-recent-turns: 1
+    observability:
+      enabled: true
+      metrics-enabled: true
+      tracing-enabled: false
+      histogram-enabled: true
+      allowed-tool-names:
+        - current_time
+        - calculate
+        - query_orders
+        - refund_order
+        - check_inventory
+        - read_skill
+        - delegate_subtask
+        - get_subtask_result
+    subrun:
+      enable-subtask-tool: true
   demo:
     mode: ${JA_DEMO_MODE:live}
     read-local-pi-auth: ${JA_DEMO_READ_LOCAL_PI_AUTH:true}
     connection-test-timeout: ${JA_DEMO_CONNECTION_TEST_TIMEOUT:20s}
+    operator-id: ${JA_DEMO_OPERATOR_ID:demo-operator}
+    trusted-proxy-mode: ${JA_DEMO_TRUSTED_PROXY_MODE:false}
+    operator-header: ${JA_DEMO_OPERATOR_HEADER:X-Ja-Operator}
     allowed-origins: ${JA_DEMO_CORS_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
     mcp-servers: []
 

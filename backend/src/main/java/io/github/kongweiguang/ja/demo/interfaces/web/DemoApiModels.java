@@ -5,12 +5,18 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Frozen REST transport DTOs with validation and an explicit write-only credential boundary.
+ * Frozen REST transport DTOs for Phase 8 with validation and an explicit write-only credential
+ * boundary.
+ *
+ * <p>Existing controller call sites stay compile-compatible through explicit overloaded
+ * constructors while the Phase 8 fields are exposed by the canonical record constructors.
  *
  * @author kongweiguang
  */
@@ -71,14 +77,31 @@ public final class DemoApiModels {
     }
 
     /** Lightweight application health projection. */
-    public record HealthResponse(String status, String javaVersion, String store, int activeRuns) {
+    public record HealthResponse(
+            String status,
+            String javaVersion,
+            String store,
+            int activeRuns,
+            int waitingRuns) {
+        /** Backward-compatible projection for callers that do not yet report waiting runs. */
+        public HealthResponse(String status, String javaVersion, String store, int activeRuns) {
+            this(status, javaVersion, store, activeRuns, 0);
+        }
     }
 
-    /** Tool, Skill, and MCP capability directory. */
+    /** Tool, Skill, MCP, and output-contract capability directory. */
     public record CapabilitiesResponse(
             List<ToolCapability> tools,
             List<SkillCapability> skills,
-            List<McpCapability> mcpServers) {
+            List<McpCapability> mcpServers,
+            List<OutputContractView> outputContracts) {
+        /** Backward-compatible directory without the output-contract section. */
+        public CapabilitiesResponse(
+                List<ToolCapability> tools,
+                List<SkillCapability> skills,
+                List<McpCapability> mcpServers) {
+            this(tools, skills, mcpServers, List.of());
+        }
     }
 
     /** Safe tool metadata and its generated JSON Schema. */
@@ -118,7 +141,7 @@ public final class DemoApiModels {
     public record RenameSessionRequest(@NotBlank @Size(max = 255) String title) {
     }
 
-    /** Session list item. */
+    /** Session list item including running and approval state for reconnect recovery. */
     public record SessionSummary(
             String sessionId,
             String title,
@@ -126,21 +149,78 @@ public final class DemoApiModels {
             String tipEntryId,
             int messageCount,
             String activeRunId,
+            String suspendedRunId,
+            String runState,
+            int pendingApprovalCount,
             Instant createdAt,
             Instant updatedAt) {
+        /** Backward-compatible summary without Phase 8 run and approval projections. */
+        public SessionSummary(
+                String sessionId,
+                String title,
+                long version,
+                String tipEntryId,
+                int messageCount,
+                String activeRunId,
+                Instant createdAt,
+                Instant updatedAt) {
+            this(sessionId, title, version, tipEntryId, messageCount, activeRunId,
+                    null, null, 0, createdAt, updatedAt);
+        }
     }
 
-    /** Active-path session detail. */
+    /** Active-path session detail with pending approval batch and child-run projections. */
     public record SessionDetail(
             String sessionId,
             String title,
             long version,
             String tipEntryId,
             String activeRunId,
-            List<MessageView> messages) {
+            String suspendedRunId,
+            String runState,
+            ApprovalBatchView pendingApproval,
+            List<MessageView> messages,
+            List<ChildRunView> children,
+            String streamEpoch,
+            String activeOperationKey) {
+        /** Backward-compatible detail without recovery epochs and operation identity. */
+        public SessionDetail(
+                String sessionId,
+                String title,
+                long version,
+                String tipEntryId,
+                String activeRunId,
+                String suspendedRunId,
+                String runState,
+                ApprovalBatchView pendingApproval,
+                List<MessageView> messages,
+                List<ChildRunView> children) {
+            this(sessionId, title, version, tipEntryId, activeRunId, suspendedRunId, runState,
+                    pendingApproval, messages, children, null, null);
+        }
+
+        /** Backward-compatible detail without Phase 8 approval and child-run fields. */
+        public SessionDetail(
+                String sessionId,
+                String title,
+                long version,
+                String tipEntryId,
+                String activeRunId,
+                List<MessageView> messages) {
+            this(sessionId, title, version, tipEntryId, activeRunId,
+                    null, null, null, messages, List.of());
+        }
     }
 
-    /** Frontend-friendly message projection, including tool and compaction variants. */
+    /** Durable operation-key resolution used to verify ambiguous submission recovery. */
+    public record OperationLookupResponse(
+            String operationKey,
+            String runId,
+            String state,
+            String streamEpoch) {
+    }
+
+    /** Frontend-friendly message projection, including tool, attachment, structured, and compaction variants. */
     public record MessageView(
             String entryId,
             String parentId,
@@ -149,12 +229,32 @@ public final class DemoApiModels {
             String text,
             String thinking,
             List<ToolCallView> toolCalls,
+            List<AttachmentMetaView> attachments,
             String toolCallId,
             String toolName,
             boolean isError,
             long durationMillis,
             CompactionView compaction,
+            StructuredOutputView structuredOutput,
             Instant createdAt) {
+        /** Backward-compatible projection without Phase 8 attachment and structured-output fields. */
+        public MessageView(
+                String entryId,
+                String parentId,
+                String type,
+                String role,
+                String text,
+                String thinking,
+                List<ToolCallView> toolCalls,
+                String toolCallId,
+                String toolName,
+                boolean isError,
+                long durationMillis,
+                CompactionView compaction,
+                Instant createdAt) {
+            this(entryId, parentId, type, role, text, thinking, toolCalls, List.of(),
+                    toolCallId, toolName, isError, durationMillis, compaction, null, createdAt);
+        }
     }
 
     /** Safe tool-call arguments projected from domain JSON. */
@@ -186,14 +286,33 @@ public final class DemoApiModels {
     public record BranchRequest(@NotBlank @Size(max = 128) String targetEntryId) {
     }
 
-    /** Prompt and optional idempotency key for a two-step run. */
+    /** Prompt, optional idempotency key, and optional structured-output selection for a run. */
     public record RunRequest(
-            @NotBlank @Size(max = 20_000) String text,
-            @Size(max = 256) String operationKey) {
+            @Size(max = 20_000) String text,
+            @Size(max = 256) String operationKey,
+            @Size(max = 128) String outputContractId,
+            @Size(max = 32) String outputStrategy) {
+        /** Backward-compatible request without structured-output selection. */
+        public RunRequest(String text, String operationKey) {
+            this(text, operationKey, null, null);
+        }
+
+        /** Reports whether the request carries non-blank prompt text (attachments may be the only input). */
+        public boolean hasText() {
+            return text != null && !text.isBlank();
+        }
     }
 
     /** Accepted asynchronous run handle. */
-    public record RunAccepted(String runId, String sessionId, String state) {
+    public record RunAccepted(
+            String runId,
+            String sessionId,
+            String state,
+            String streamEpoch) {
+        /** Backward-compatible handle for callers that do not yet report a stream epoch. */
+        public RunAccepted(String runId, String sessionId, String state) {
+            this(runId, sessionId, state, null);
+        }
     }
 
     /** Steering or follow-up text. */
@@ -215,5 +334,176 @@ public final class DemoApiModels {
     /** Manual compaction outcome. */
     public record CompactResponse(
             boolean compacted, String summary, long tokensBefore, long tokensAfter) {
+    }
+
+    /** Authorized attachment metadata with a same-origin preview URL. */
+    public record AttachmentMetaView(
+            String attachmentId,
+            String modality,
+            String mimeType,
+            String fileName,
+            long sizeBytes,
+            String previewUrl) {
+    }
+
+    /** Frozen approval batch exposed to the approval panel and SSE consumers. */
+    public record ApprovalBatchView(
+            String batchId,
+            String runId,
+            long batchVersion,
+            long expectedSessionVersion,
+            Instant serverTime,
+            List<ApprovalItemView> approvals,
+            String state) {
+        /** Backward-compatible batch projection; callers should supply durable state explicitly. */
+        public ApprovalBatchView(
+                String batchId,
+                String runId,
+                long batchVersion,
+                long expectedSessionVersion,
+                Instant serverTime,
+                List<ApprovalItemView> approvals) {
+            this(batchId, runId, batchVersion, expectedSessionVersion, serverTime, approvals, null);
+        }
+    }
+
+    /** One frozen tool approval request with its safe projected argument summary. */
+    public record ApprovalItemView(
+            String approvalId,
+            String batchId,
+            String toolCallId,
+            String toolName,
+            String reason,
+            Map<String, Object> argumentSummary,
+            String status,
+            Instant createdAt,
+            Instant expiresAt,
+            ApprovalResolutionView resolution) {
+    }
+
+    /** Recorded approval outcome and authenticated decision owner. */
+    public record ApprovalResolutionView(
+            String approvalId,
+            String decision,
+            String decidedBy,
+            String reason,
+            Instant decidedAt) {
+    }
+
+    /** Reconnect-safe approval status snapshot for one session. */
+    public record ApprovalStatusResponse(boolean hasPending, ApprovalBatchView batch) {
+    }
+
+    /** Single-tool approval decision with optimistic session version guard. */
+    public record ApprovalDecisionRequest(
+            @Min(0) long expectedSessionVersion,
+            @NotBlank @Pattern(regexp = "APPROVE|DENY") String decision,
+            @Size(max = 500) String reason) {
+    }
+
+    /** Approval decision acceptance with refreshed batch and run continuation metadata. */
+    public record ApprovalDecisionResponse(
+            String runId,
+            String batchId,
+            String state,
+            long batchVersion,
+            int remaining,
+            boolean resumed,
+            String streamEpoch,
+            ApprovalBatchView batch) {
+    }
+
+    /** Built-in structured-output contract descriptor and generated JSON Schema. */
+    public record OutputContractView(
+            String id,
+            String name,
+            String description,
+            String strategy,
+            int maxCorrectionAttempts,
+            Map<String, Object> schema) {
+    }
+
+    /** Validated structured-output projection for one run. */
+    public record StructuredOutputView(
+            String runId,
+            String finalEntryId,
+            String contractId,
+            String contractName,
+            String strategyUsed,
+            int correctionAttempts,
+            boolean valid,
+            Map<String, Object> value,
+            Map<String, Object> schema,
+            String rawJson) {
+    }
+
+    /** Explicit child-run delegation request scoped to a parent session and run. */
+    public record SpawnChildRequest(
+            @NotBlank @Size(max = 128) String sessionId,
+            @NotBlank @Size(max = 20_000) String task,
+            @Size(max = 2_000) String backgroundSummary,
+            Boolean inheritContext) {
+    }
+
+    /** Child-run projection for collaboration cards and reconnect recovery. */
+    public record ChildRunView(
+            String childSessionId,
+            String childRunId,
+            String parentSessionId,
+            String parentRunId,
+            String title,
+            String state,
+            int turns,
+            String summary,
+            String errorMessage,
+            long durationMillis,
+            Instant createdAt) {
+    }
+
+    /** Aggregated Micrometer-backed observability snapshot for the Inspector metrics panel. */
+    public record ObservabilitySummary(
+            boolean available,
+            Instant capturedAt,
+            long activeRuns,
+            long waitingRuns,
+            long completedRuns,
+            long failedRuns,
+            long cancelledRuns,
+            long modelCalls,
+            double modelAvgLatencyMs,
+            double modelP95LatencyMs,
+            TokenMetricsView tokens,
+            ToolMetricsView tools,
+            ApprovalMetricsView approvals,
+            long outputCorrections,
+            SubRunMetricsView subRuns,
+            List<Long> recentLatenciesMs) {
+    }
+
+    /** Token accounting counters grouped by usage kind. */
+    public record TokenMetricsView(
+            long input,
+            long output,
+            long cacheRead,
+            long cacheWrite,
+            long reasoning,
+            long total) {
+    }
+
+    /** Tool execution outcome counters. */
+    public record ToolMetricsView(long success, long error, long denied) {
+    }
+
+    /** Approval lifecycle counters and aggregate wait time. */
+    public record ApprovalMetricsView(
+            long requested,
+            long approved,
+            long denied,
+            long expired,
+            double avgWaitMs) {
+    }
+
+    /** Delegated sub-run outcome counters. */
+    public record SubRunMetricsView(long total, long completed, long failed, long cancelled) {
     }
 }

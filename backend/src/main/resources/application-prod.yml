@@ -6,6 +6,11 @@ spring:
     hikari:
       maximum-pool-size: ${JA_DEMO_DB_POOL_SIZE:20}
       connection-timeout: 5000
+  servlet:
+    multipart:
+      enabled: true
+      max-file-size: 26MB
+      max-request-size: 32MB
 
 server:
   forward-headers-strategy: ${JA_DEMO_FORWARD_HEADERS_STRATEGY:framework}

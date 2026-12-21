@@ -1,92 +1,225 @@
-import { ArrowUpRight, Calculator, GitBranch, Search, Zap } from 'lucide-react';
+import { useRef } from 'react';
+import type { ChangeEvent } from 'react';
+import {
+  ArrowUpRight,
+  Braces,
+  FileImage,
+  GitBranch,
+  Layers3,
+  ShieldCheck,
+} from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
+import { cn } from '../../lib/utils';
 import { BrandMark } from '../ui/BrandMark';
+
+export interface WelcomePromptOptions {
+  outputContractId?: string | null;
+  outputStrategy?: string;
+  files?: File[];
+}
 
 interface WelcomeProps {
   disabled: boolean;
-  onPrompt: (prompt: string) => void;
+  onPrompt: (prompt: string, options?: WelcomePromptOptions) => void;
 }
 
 interface PromptCard {
+  id: 'hitl' | 'batch' | 'structured' | 'subrun' | 'multimodal';
+  eyebrow: string;
   title: string;
   description: string;
   prompt: string;
   icon: LucideIcon;
+  tone: string;
+  wide?: boolean;
 }
+
+const INCIDENT_CONTRACT_ID = 'incident_report_v1';
+const ACCEPTED_ATTACHMENTS = 'image/png,image/jpeg,image/webp,image/gif,application/pdf,text/plain,text/markdown,text/csv,application/json';
 
 const promptCards: PromptCard[] = [
   {
-    title: '服务端指标与排障',
-    description: '读取指标、定位异常并给出可执行建议',
-    prompt: '请调用服务端监控指标和线上故障排查技能，帮我分析当前 JVM 运行状态并给出建议',
-    icon: Search,
+    id: 'hitl',
+    eyebrow: 'HITL 人工审批',
+    title: '单笔退款审批',
+    description: '工具在人工批准前保持零副作用；批准或拒绝后查看真实执行结果。',
+    prompt: '演示一笔退款审批，核对订单 ORD-20261221-1024 并申请退款',
+    icon: ShieldCheck,
+    tone: 'bg-warning/10 text-warning',
   },
   {
-    title: '精准计算 + 架构问答',
-    description: '链式调用计算与知识库技能',
-    prompt: '先帮我精确计算 (512000 - 16384) * 0.8，再检索知识库总结 Ja 框架的 DDD 与 Pi 双层循环设计',
-    icon: Calculator,
+    id: 'batch',
+    eyebrow: '混合批量审批',
+    title: '多工具批量审批',
+    description: '库存查询与两笔退款同批冻结，逐项决策后按原始顺序落盘。',
+    prompt: '批量处理两笔退款：检查库存并对 ORD-1024 与 ORD-1025 分别提交退款审批',
+    icon: Layers3,
+    tone: 'bg-amber-500/10 text-warning',
   },
   {
-    title: '运行中 Steer 引导演示',
-    description: '观察工具进度，并可在运行中引导',
-    prompt: '请启动批处理诊断任务，展示实时工具进度，并在完成后总结',
-    icon: Zap,
+    id: 'structured',
+    eyebrow: '强类型结构化输出',
+    title: '事件分析报告',
+    description: '选择 incident_report_v1 合同，经 JSON Schema 与 Java Record 双重校验。',
+    prompt: '分析订单系统近期偶发超时并输出事件分析报告',
+    icon: Braces,
+    tone: 'bg-success/10 text-success',
   },
   {
-    title: '多轮记忆与分支探索',
-    description: '保存关键约束，从任意节点探索分支',
-    prompt: '请记住我们的服务代号是 Orion-21、目标延迟 < 50ms，接下来我会从这里创建分支讨论两种架构方案',
+    id: 'subrun',
+    eyebrow: '子任务委派',
+    title: '独立子任务协作',
+    description: '在独立会话中运行子任务，自动关联父运行并汇总真实结果。',
+    prompt: '委派一个独立子任务核对订单数据库慢查询与库存记录，并汇总结果',
     icon: GitBranch,
+    tone: 'bg-accent/10 text-accent',
+  },
+  {
+    id: 'multimodal',
+    eyebrow: '多模态附件',
+    title: '拖拽图片 / PDF 分析',
+    description: '支持图片、PDF 与文本附件，拖拽、粘贴或点击选择文件，可预览原始内容。',
+    prompt: '请分析我上传的附件内容，提取关键信息并给出处理建议',
+    icon: FileImage,
+    tone: 'bg-cyan/10 text-cyan',
+    wide: true,
   },
 ];
 
-/** Empty state offers real end-to-end workflows rather than decorative placeholder content. */
+/** Empty state offers real Phase 8 end-to-end workflows rather than decorative placeholder content. */
 export function Welcome({ disabled, onPrompt }: WelcomeProps) {
-  const { selectedSessionId } = useStudio();
+  const {
+    selectedSessionId,
+    attachments,
+    outputContracts,
+    setSelectedOutputContract,
+    isRunning,
+    isWaitingApproval,
+  } = useStudio();
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const staged = attachments.attachments;
+  const locked = disabled || isRunning || isWaitingApproval;
+
+  const incidentContract = outputContracts.find((contract) => contract.id === INCIDENT_CONTRACT_ID)
+    ?? outputContracts.find((contract) => /incident|事件/i.test(`${contract.id} ${contract.name}`));
+  const structuredContractId = incidentContract?.id ?? INCIDENT_CONTRACT_ID;
+  const stagedNames = staged.slice(0, 2).map((item) => item.name).join('、');
+  const stagedSummary = staged.length > 0
+    ? `已暂存 ${staged.length} 个附件${stagedNames ? `（${stagedNames}${staged.length > 2 ? ' 等' : ''}）` : ''} · 点击卡片立即分析`
+    : undefined;
+
+  function handleCardClick(card: PromptCard): void {
+    if (locked) return;
+    if (card.id === 'multimodal') {
+      if (staged.length > 0) {
+        setSelectedOutputContract(null);
+        onPrompt(card.prompt, {
+          files: staged.map((item) => item.file),
+          outputContractId: null,
+        });
+      } else {
+        fileInputRef.current?.click();
+      }
+      return;
+    }
+    if (card.id === 'structured') {
+      setSelectedOutputContract(structuredContractId, 'AUTO');
+      onPrompt(card.prompt, {
+        outputContractId: structuredContractId,
+        outputStrategy: 'AUTO',
+      });
+      return;
+    }
+    setSelectedOutputContract(null);
+    onPrompt(card.prompt, { outputContractId: null });
+  }
+
+  function handleFileChange(event: ChangeEvent<HTMLInputElement>): void {
+    const files = event.target.files;
+    if (files && files.length > 0) attachments.addFiles(files);
+    event.target.value = '';
+  }
+
   return (
-    <div className="relative mx-auto w-full max-w-[820px] px-1 py-8 sm:py-12">
-      <div className="studio-grid pointer-events-none absolute inset-x-0 top-0 z-0 h-64 opacity-70" aria-hidden="true" />
+    // UX: `my-auto` inside the workspace's plain flex column centers the hero when space
+    // allows and top-aligns it when content overflows — the logo/heading never clip.
+    <div className="relative mx-auto my-auto w-full max-w-[840px] px-1 py-3 sm:py-4">
+      <div className="studio-grid pointer-events-none absolute inset-x-0 top-0 z-0 h-64 opacity-80" aria-hidden="true" />
       <div className="relative">
         <div className="flex animate-fade-slide items-start gap-4">
           <BrandMark className="h-12 w-12 rounded-2xl shadow-soft [&>svg]:h-8 [&>svg]:w-8" />
           <div>
             <div className="mb-2 inline-flex items-center rounded-full border border-line bg-surface/80 px-2.5 py-1 font-mono text-[10px] tracking-wide text-muted shadow-sm">
-              JAVA 21 · AGENT RUNTIME
+              JAVA 21 · AGENT RUNTIME · PHASE 8
             </div>
             <h1 className="text-balance text-[28px] font-semibold leading-tight tracking-[-0.035em] text-ink sm:text-[34px]">从一个问题，开始探索。</h1>
-            <p className="text-pretty mt-3 max-w-xl text-sm leading-6 text-muted">Ja 会保留工具现场、推理过程与分支路径，让每一次实验都可回溯、可介入。</p>
+            <p className="text-pretty mt-2 max-w-xl text-sm leading-6 text-muted">
+              Ja 会保留工具现场、审批决策、结构化结果与子任务链路，让每一次实验都可回溯、可介入。
+            </p>
           </div>
         </div>
 
-        <div className="mt-8 grid gap-3 sm:grid-cols-2">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept={ACCEPTED_ATTACHMENTS}
+          onChange={handleFileChange}
+          disabled={locked}
+          tabIndex={-1}
+          aria-hidden="true"
+          className="hidden"
+        />
+
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
           {promptCards.map((card, index) => {
             const Icon = card.icon;
+            const isMultimodal = card.id === 'multimodal';
+            const description = isMultimodal && stagedSummary ? stagedSummary : card.description;
+            const hint = card.id === 'structured'
+              ? `输出模板 ${incidentContract?.name ?? '事件分析报告'} · 自动策略 · 最多纠正 ${incidentContract?.maxCorrectionAttempts ?? 2} 次`
+              : isMultimodal && staged.length === 0
+                ? '点击选择文件 · 也支持直接拖拽或粘贴图片 / PDF 到工作区'
+                : card.prompt;
             return (
               <button
-                key={card.title}
+                key={card.id}
                 type="button"
-                disabled={disabled}
-                onClick={() => onPrompt(card.prompt)}
-                className="group relative flex min-h-[132px] animate-fade-slide flex-col rounded-2xl border border-line/90 bg-surface/85 p-4 text-left shadow-sm backdrop-blur transition-all duration-200 ease-studio hover:-translate-y-0.5 hover:border-accent/30 hover:bg-surface hover:shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-50"
+                disabled={locked}
+                onClick={() => handleCardClick(card)}
+                className={cn(
+                  'group relative flex min-h-[120px] animate-fade-slide flex-col rounded-2xl border border-line/90 bg-surface/85 p-3.5 text-left shadow-sm backdrop-blur transition-all duration-200 ease-studio hover:-translate-y-0.5 hover:border-accent/30 hover:bg-surface hover:shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-50',
+                  card.wide && 'sm:col-span-2',
+                  isMultimodal && staged.length > 0 && 'border-accent/35 bg-accent/[0.04]',
+                )}
                 style={{ animationDelay: `${80 + index * 55}ms` }}
+                aria-label={`${card.eyebrow}：${card.title}`}
               >
                 <div className="flex items-center gap-3">
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.08] text-accent transition-colors group-hover:bg-accent/10">
+                  <span className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors', card.tone)}>
                     <Icon className="h-[18px] w-[18px]" strokeWidth={1.8} />
                   </span>
-                  <span className="min-w-0 flex-1 text-sm font-semibold text-ink">{card.title}</span>
-                  <ArrowUpRight className="h-4 w-4 translate-y-1 text-faint opacity-0 transition-all group-hover:translate-y-0 group-hover:text-accent group-hover:opacity-100" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-mono text-[9px] font-medium uppercase tracking-[0.1em] text-faint">{card.eyebrow}</span>
+                    <span className="mt-0.5 block truncate text-sm font-semibold text-ink">{card.title}</span>
+                  </span>
+                  <ArrowUpRight className="h-4 w-4 translate-y-1 text-faint opacity-0 transition-all group-hover:translate-y-0 group-hover:text-accent group-hover:opacity-100" aria-hidden="true" />
                 </div>
-                <span className="mt-2 text-xs leading-5 text-muted">{card.description}</span>
-                <span className="mt-2 line-clamp-2 text-[11px] leading-[1.65] text-faint">{card.prompt}</span>
+                <span className="mt-1.5 line-clamp-2 text-xs leading-5 text-muted">{description}</span>
+                <span className="mt-1.5 line-clamp-1 text-[11px] leading-[1.65] text-faint">{hint}</span>
+                {isMultimodal && staged.length > 0 && (
+                  <span className="mt-2 inline-flex w-fit items-center gap-1.5 rounded-md border border-accent/20 bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent">
+                    <FileImage className="h-3 w-3" aria-hidden="true" />
+                    点击分析已选附件
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
-        <p className="mt-5 text-center text-[11px] leading-5 text-faint">
-          {selectedSessionId ? '当前会话已就绪 · 点击卡片立即运行' : '点击卡片将自动创建会话并运行'} · 支持实时 Steer 与分支记忆
+        <p className="mt-3 text-center text-[11px] leading-5 text-faint">
+          {selectedSessionId ? '当前会话已就绪 · 点击卡片立即运行' : '点击卡片将自动创建会话并运行'} · 支持审批暂停、结构化报告、子任务协作与附件分析
         </p>
       </div>
     </div>

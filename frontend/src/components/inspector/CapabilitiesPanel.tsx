@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import {
   Blocks,
   BookOpen,
+  Braces,
   CheckCircle2,
   Eye,
   Layers,
@@ -63,12 +64,21 @@ export function CapabilitiesPanel() {
 
   const filtered = useMemo(() => {
     if (!capabilities) return null;
+    const contracts = capabilities.outputContracts ?? [];
     const normalized = query.trim().toLowerCase();
-    if (!normalized) return capabilities;
+    if (!normalized) {
+      return {
+        tools: capabilities.tools,
+        skills: capabilities.skills,
+        mcpServers: capabilities.mcpServers,
+        outputContracts: contracts,
+      };
+    }
     return {
       tools: capabilities.tools.filter((tool) => `${tool.name} ${tool.description}`.toLowerCase().includes(normalized)),
       skills: capabilities.skills.filter((skill) => `${skill.name} ${skill.description} ${skill.tags.join(' ')}`.toLowerCase().includes(normalized)),
       mcpServers: capabilities.mcpServers.filter((server) => `${server.serverId} ${server.endpoint}`.toLowerCase().includes(normalized)),
+      outputContracts: contracts.filter((contract) => `${contract.id} ${contract.name} ${contract.description} ${contract.strategy}`.toLowerCase().includes(normalized)),
     };
   }, [capabilities, query]);
 
@@ -78,7 +88,7 @@ export function CapabilitiesPanel() {
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
             <h3 className="text-xs font-semibold text-ink">已注册能力</h3>
-            <p className="mt-1 text-[11px] text-faint">查看工具约束、技能正文与 MCP连接状态</p>
+            <p className="mt-1 text-[11px] text-faint">查看工具约束、技能正文、输出合同与 MCP 连接状态</p>
           </div>
           <IconButton label="刷新能力目录" onClick={() => void load()} disabled={loading}>
             <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} />
@@ -86,7 +96,7 @@ export function CapabilitiesPanel() {
         </div>
         <div className="relative mt-3">
           <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="过滤 Tools / Skills / MCP…" aria-label="过滤能力" className="h-9 w-full rounded-xl border border-line bg-surface pl-9 pr-3 text-xs text-ink outline-none placeholder:text-faint focus:border-accent/40 focus:ring-2 focus:ring-accent/10" />
+          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="过滤 Tools / Skills / 合同 / MCP…" aria-label="过滤能力" className="h-9 w-full rounded-xl border border-line bg-surface pl-9 pr-3 text-xs text-ink outline-none placeholder:text-faint focus:border-accent/40 focus:ring-2 focus:ring-accent/10" />
         </div>
       </div>
 
@@ -134,6 +144,24 @@ export function CapabilitiesPanel() {
               </button>
             ))}
             {!filtered.skills.length && <EmptyCapability text="没有匹配的 Skills" />}
+          </CapabilitySection>
+
+          <CapabilitySection title="结构化输出合同" count={filtered.outputContracts.length} icon={Braces}>
+            {filtered.outputContracts.map((contract) => (
+              <div key={contract.id} className="rounded-xl border border-line/80 bg-surface/70 p-3">
+                <div className="flex items-center gap-2">
+                  <Braces className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  <span className="min-w-0 flex-1 truncate text-xs font-semibold text-ink">{contract.name}</span>
+                  <span className="rounded-md bg-accent/[0.08] px-1.5 py-0.5 font-mono text-[9px] font-medium text-accent">{contract.strategy}</span>
+                </div>
+                {contract.description && <p className="mt-1.5 line-clamp-2 text-[11px] leading-5 text-muted">{contract.description}</p>}
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="rounded-md bg-subtle px-1.5 py-0.5 font-mono text-[9px] text-faint">{contract.id}</span>
+                  <span className="rounded-md bg-subtle px-1.5 py-0.5 text-[9px] text-muted">最多纠正 {contract.maxCorrectionAttempts} 次</span>
+                </div>
+              </div>
+            ))}
+            {!filtered.outputContracts.length && <EmptyCapability text="没有匹配的结构化输出合同" />}
           </CapabilitySection>
 
           <CapabilitySection title="MCP Servers" count={filtered.mcpServers.length} icon={Server}>
@@ -194,7 +222,7 @@ function CapabilitySection({ title, count, icon: Icon, children }: { title: stri
 }
 
 function CapabilityBadge({ icon: Icon, label, warning }: { icon: typeof Eye; label: string; warning?: boolean }) {
-  return <span className={cn('inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] font-medium', warning ? 'bg-warning/10 text-warning' : 'bg-subtle text-muted')}><Icon className="h-3 w-3" />{label}</span>;
+  return <span className={cn('inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] font-medium', warning ? 'bg-warning/10 text-warning ring-1 ring-inset ring-warning/25' : 'bg-subtle text-muted')}><Icon className="h-3 w-3" />{label}</span>;
 }
 
 function EmptyCapability({ text }: { text: string }) {

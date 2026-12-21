@@ -11,6 +11,7 @@ import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Focused contract tests for provider-error HTTP mapping and ProblemDetail metadata.
@@ -53,5 +54,18 @@ class GlobalExceptionHandlerTest {
         assertThat(redacted.getBody().getDetail())
                 .doesNotContain("secret-value", "token-value", "sk-abcdef123")
                 .contains("[redacted]");
+    }
+
+    /** Verifies explicit response-status failures preserve their HTTP status and safe reason. */
+    @Test
+    void responseStatusExceptionPreservesUnauthorizedMapping() {
+        ResponseEntity<ProblemDetail> response = handler.responseStatus(
+                new ResponseStatusException(
+                        HttpStatus.UNAUTHORIZED, "Missing authenticated operator identity"));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(response.getBody().getDetail())
+                .isEqualTo("Missing authenticated operator identity");
+        assertThat(response.getBody().getProperties()).containsEntry("code", "A0401");
     }
 }
