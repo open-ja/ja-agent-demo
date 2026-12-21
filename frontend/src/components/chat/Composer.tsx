@@ -27,7 +27,7 @@ const connectionLabels = {
 
 /** The textarea stays editable during runs; only the submit intent changes between run and steer modes. */
 export function Composer({ submitting, onSubmit }: ComposerProps) {
-  const { isRunning, activeRunId, connection, streamError, abortRun, selectedSessionId } = useStudio();
+  const { isRunning, activeRunId, connection, streamError, abortRun, selectedSessionId, pendingDraft } = useStudio();
   const [text, setText] = useState('');
   const [mode, setMode] = useState<ComposerMode>(() => storageGet('ja-studio-composer-mode') === 'follow-up' ? 'follow-up' : 'steer');
   const [stopping, setStopping] = useState(false);
@@ -41,6 +41,11 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   }, [text]);
 
   useEffect(() => storageSet('ja-studio-composer-mode', mode), [mode]);
+
+  useEffect(() => {
+    if (!pendingDraft) return;
+    setText((current) => current || pendingDraft);
+  }, [pendingDraft, selectedSessionId]);
 
   async function handleSubmit(): Promise<void> {
     if (!text.trim() || submitting || stopping) return;

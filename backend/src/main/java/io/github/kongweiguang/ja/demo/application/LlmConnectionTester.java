@@ -32,22 +32,29 @@ public class LlmConnectionTester {
     private static final int MAX_REPLY_CODE_POINTS = 500;
 
     private final DemoRuntimeManager manager;
-    private final ProviderRegistry providerRegistry;
     private final DemoProperties properties;
 
-    /** Creates the probe with the same runtime route and provider registry used by agent runs. */
-    public LlmConnectionTester(
-            DemoRuntimeManager manager,
-            ProviderRegistry providerRegistry,
-            DemoProperties properties) {
+    /** Creates the probe which reads one atomic runtime snapshot per invocation. */
+    public LlmConnectionTester(DemoRuntimeManager manager, DemoProperties properties) {
         this.manager = Objects.requireNonNull(manager, "manager");
-        this.providerRegistry = Objects.requireNonNull(providerRegistry, "providerRegistry");
         this.properties = Objects.requireNonNull(properties, "properties");
     }
 
     /** Executes one bounded probe and converts every failure to a safe result value. */
     public Result test() {
-        RuntimeConfig config = manager.currentConfig();
+        return probe(manager.currentSnapshot());
+    }
+
+    /**
+     * Probes one captured runtime snapshot without consulting mutable active state.
+     *
+     * <p>Configuration, route-scoped credential binding, and provider registry all come from the
+     * same immutable generation, so a concurrent hot swap cannot mix an old model route with a new
+     * credential or registry.
+     */
+    Result probe(DemoRuntimeManager.RuntimeSnapshot snapshot) {
+        Objects.requireNonNull(snapshot, "snapshot");
+        RuntimeConfig config = snapshot.config();
         long started = System.nanoTime();
         if (config.isDemo()) {
             return new Result(
@@ -73,6 +80,7 @@ public class LlmConnectionTester {
                 .metadata("purpose", "connection-test")
                 .build();
 
+        ProviderRegistry providerRegistry = snapshot.providerRegistry();
         try (CancellationTokenSource cancellation = new CancellationTokenSource()) {
             ModelProvider provider = providerRegistry.resolve(model);
             try (EventStream<AssistantMessageEvent, AssistantMessage> stream =

@@ -1,8 +1,8 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, errorMessage, errorTitle } from '../lib/api';
+import { ApiError, api, errorMessage, errorTitle } from '../lib/api';
 import { emptyStream, mergeMessages, reduceStreamEvent } from '../lib/stream';
-import { createOperationKey, titleFromText } from '../lib/utils';
+import { createOperationKey, sessionStorageGet, sessionStorageRemove, sessionStorageSet, titleFromText } from '../lib/utils';
 import type {
   AgentStreamEvent,
   ChatMessage,
@@ -41,6 +41,7 @@ interface StudioContextValue {
   isRunning: boolean;
   connection: ConnectionState;
   streamError: string | null;
+  pendingDraft: string | null;
   selectSession: (sessionId: string) => void;
   createSession: (title?: string) => Promise<SessionSummary | undefined>;
   renameSession: (sessionId: string, title: string) => Promise<boolean>;
@@ -57,6 +58,36 @@ interface StudioContextValue {
   testConfig: () => Promise<ConfigTestResult | undefined>;
 }
 
+interface PendingSubmission {
+  operationKey: string;
+  text: string;
+}
+
+type PendingSubmissions = Record<string, PendingSubmission>;
+
+const PENDING_SUBMISSIONS_KEY = 'ja-studio-pending-submits';
+
+/** Persist only the idempotency key and draft text; never store credentials or server responses. */
+function readPendingSubmissions(): PendingSubmissions {
+  const raw = sessionStorageGet(PENDING_SUBMISSIONS_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const next: PendingSubmissions = {};
+    for (const [sessionId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue;
+      const candidate = value as { operationKey?: unknown; text?: unknown };
+      if (typeof candidate.operationKey === 'string' && candidate.operationKey && typeof candidate.text === 'string') {
+        next[sessionId] = { operationKey: candidate.operationKey, text: candidate.text };
+      }
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
 const StudioContext = createContext<StudioContextValue | null>(null);
 
 /** Compose catalog/config hooks with the ephemeral run projection exposed to all views. */
@@ -64,10 +95,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const { pushToast } = useToast();
   const [streams, setStreams] = useState<Record<string, StreamState>>({});
   const [drafts, setDrafts] = useState<Record<string, ChatMessage[]>>({});
+  const [pendingSubmits, setPendingSubmits] = useState<PendingSubmissions>(readPendingSubmissions);
   const streamsRef = useRef(streams);
+  const pendingSubmitsRef = useRef(pendingSubmits);
   const mountedRef = useRef(true);
   const managerRef = useRef<RunStreamManager | null>(null);
   streamsRef.current = streams;
+  pendingSubmitsRef.current = pendingSubmits;
 
   const catalog = useSessionCatalog({
     onActiveRun: ensureStream,
@@ -110,9 +144,20 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     });
   }
 
+  function setPendingSubmission(sessionId: string, submission: PendingSubmission | null): void {
+    const next = { ...pendingSubmitsRef.current };
+    if (submission) next[sessionId] = submission;
+    else delete next[sessionId];
+    pendingSubmitsRef.current = next;
+    setPendingSubmits(next);
+    if (Object.keys(next).length > 0) sessionStorageSet(PENDING_SUBMISSIONS_KEY, JSON.stringify(next));
+    else sessionStorageRemove(PENDING_SUBMISSIONS_KEY);
+  }
+
   function handleDeletedSession(sessionId: string): void {
     managerRef.current?.abortSession(sessionId);
     clearSessionStream(sessionId);
+    setPendingSubmission(sessionId, null);
     setDrafts((current) => {
       const next = { ...current };
       delete next[sessionId];
@@ -156,6 +201,40 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  /** Non-retryable 4xx/409 ends SSE immediately and converges the UI onto authoritative history. */
+  async function handleUnrecoverable(info: TerminalRunInfo, error: unknown): Promise<void> {
+    const { sessionId, runId } = info;
+    setSessions((current) => current.map((session) => session.sessionId === sessionId && session.activeRunId === runId
+      ? { ...session, activeRunId: null }
+      : session));
+    setDetails((current) => {
+      const detail = current[sessionId];
+      return detail?.activeRunId === runId ? { ...current, [sessionId]: { ...detail, activeRunId: null } } : current;
+    });
+    setStreams((current) => {
+      const stream = current[sessionId];
+      return stream?.runId === runId ? { ...current, [sessionId]: { ...stream, terminal: true, connection: 'error', error: errorMessage(error) } } : current;
+    });
+    pushToast({ variant: 'error', title: '运行记录已结束或无法恢复', description: errorMessage(error) });
+    await catalog.loadSession(sessionId, false, true);
+    await Promise.all([catalog.loadTree(sessionId, false, true), catalog.loadSessions(false, true)]);
+    if (!mountedRef.current) return;
+    setSessions((current) => current.map((session) => session.sessionId === sessionId && session.activeRunId === runId
+      ? { ...session, activeRunId: null }
+      : session));
+    setDetails((current) => {
+      const detail = current[sessionId];
+      return detail?.activeRunId === runId ? { ...current, [sessionId]: { ...detail, activeRunId: null } } : current;
+    });
+    setStreams((current) => {
+      const stream = current[sessionId];
+      if (!stream || stream.runId !== runId) return current;
+      const next = { ...current };
+      delete next[sessionId];
+      return next;
+    });
+  }
+
   function getRunManager(): RunStreamManager {
     if (!managerRef.current) {
       managerRef.current = new RunStreamManager({
@@ -172,6 +251,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           title: '实时连接已恢复',
           description: `已从 afterSequence=${lastSequence} 继续接收事件`,
         }),
+        onUnrecoverable: (info, error) => void handleUnrecoverable(info, error),
       });
     }
     return managerRef.current;
@@ -241,7 +321,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       sessionId = created.sessionId;
     }
     const targetSessionId = sessionId;
-    const operationKey = createOperationKey();
+    const existingPending = pendingSubmitsRef.current[targetSessionId];
+    // Reuse the persisted key only for an identical retry so an ambiguous POST stays idempotent.
+    const operationKey = existingPending && existingPending.text === normalized
+      ? existingPending.operationKey
+      : createOperationKey();
+    setPendingSubmission(targetSessionId, { operationKey, text: normalized });
     const optimistic: ChatMessage = {
       entryId: `local-${operationKey}`,
       parentId: null,
@@ -252,8 +337,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       pending: true,
     };
     setDrafts((current) => ({ ...current, [targetSessionId]: [...(current[targetSessionId] ?? []), optimistic] }));
+    const removeOptimisticDraft = (): void => {
+      setDrafts((current) => ({
+        ...current,
+        [targetSessionId]: (current[targetSessionId] ?? []).filter((message) => message.entryId !== optimistic.entryId),
+      }));
+    };
     try {
       const accepted = await api.createRun(targetSessionId, normalized, operationKey);
+      setPendingSubmission(targetSessionId, null);
       setDrafts((current) => {
         const next = { ...current };
         delete next[targetSessionId];
@@ -273,11 +365,48 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       ensureStream(targetSessionId, accepted.runId);
       return true;
     } catch (error) {
-      setDrafts((current) => ({
-        ...current,
-        [targetSessionId]: (current[targetSessionId] ?? []).filter((message) => message.entryId !== optimistic.entryId),
-      }));
-      notifyError(error);
+      removeOptimisticDraft();
+      const ambiguous = error instanceof ApiError && (error.status === 0 || error.status >= 500);
+      if (!ambiguous) {
+        setPendingSubmission(targetSessionId, null);
+        notifyError(error);
+        return false;
+      }
+      let recovered: SessionDetail | undefined;
+      try {
+        const refreshed = await api.getSession(targetSessionId);
+        if (!mountedRef.current) return false;
+        recovered = refreshed;
+        setDetails((current) => ({ ...current, [targetSessionId]: refreshed }));
+      } catch {
+        // Verification itself can fail offline; keep the pending operation key for a safe retry.
+      }
+      if (recovered?.activeRunId) {
+        const adoptedRunId = recovered.activeRunId;
+        setPendingSubmission(targetSessionId, null);
+        setDrafts((current) => {
+          const next = { ...current };
+          delete next[targetSessionId];
+          return next;
+        });
+        setSessions((current) => current.map((session) => session.sessionId === targetSessionId
+          ? { ...session, activeRunId: adoptedRunId, updatedAt: new Date().toISOString() }
+          : session));
+        setStreams((current) => ({
+          ...current,
+          [targetSessionId]: { ...emptyStream(targetSessionId, adoptedRunId), messages: [optimistic] },
+        }));
+        ensureStream(targetSessionId, adoptedRunId);
+        void catalog.loadTree(targetSessionId, false, true);
+        void catalog.loadSessions(false, true);
+        pushToast({ variant: 'info', title: '已接管受理中的运行', description: '服务端已接受本次提交，正在继续接收实时事件' });
+        return true;
+      }
+      pushToast({
+        variant: 'error',
+        title: errorTitle(error),
+        description: `${errorMessage(error)}；输入内容已保留，再次发送相同内容会复用本次操作键`,
+      });
       return false;
     }
   }
@@ -328,6 +457,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     isRunning: Boolean(activeRunId),
     connection: stream?.connection ?? (activeRunId ? 'connecting' : 'idle'),
     streamError: stream?.error ?? null,
+    pendingDraft: selectedSessionId ? pendingSubmits[selectedSessionId]?.text ?? null : null,
     selectSession: catalog.setSelectedSessionId,
     createSession: catalog.createSession,
     renameSession: catalog.renameSession,

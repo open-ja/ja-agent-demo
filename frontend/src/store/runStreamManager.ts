@@ -15,6 +15,7 @@ interface RunStreamCallbacks {
   onTerminal: (info: TerminalRunInfo, eventName: string, event: AgentStreamEvent) => void;
   onDisconnect: (info: TerminalRunInfo, error: unknown, lastSequence: number) => void;
   onReconnected: (info: TerminalRunInfo, lastSequence: number) => void;
+  onUnrecoverable: (info: TerminalRunInfo, error: unknown) => void;
 }
 
 interface Connection extends TerminalRunInfo {
@@ -27,6 +28,13 @@ interface Connection extends TerminalRunInfo {
 
 function sequenceKey(runId: string): string {
   return `ja-studio-sequence:${runId}`;
+}
+
+/** Network drops, transient 5xx and explicit retryable problems may reconnect; 4xx stops immediately. */
+function isReconnectable(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  if (error.status === 0 || error.status >= 500) return true;
+  return error.retryable === true;
 }
 
 /** Own SSE sockets and replay cursors independently from React rendering and session CRUD. */
@@ -120,6 +128,14 @@ export class RunStreamManager {
         throw new ApiError('事件流已结束', 0);
       } catch (error) {
         if (controller.signal.aborted || connection.terminal || this.connections.get(runId) !== connection) break;
+        if (!isReconnectable(error)) {
+          connection.terminal = true;
+          sessionStorageRemove(sequenceKey(runId));
+          if (this.connections.get(runId) === connection) this.connections.delete(runId);
+          this.callbacks.onConnection(sessionId, runId, 'error');
+          this.callbacks.onUnrecoverable(this.info(connection), error);
+          break;
+        }
         this.callbacks.onConnection(sessionId, runId, 'reconnecting');
         if (!connection.disconnectNotified) {
           connection.disconnectNotified = true;

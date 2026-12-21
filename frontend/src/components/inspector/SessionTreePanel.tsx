@@ -15,12 +15,15 @@ import { Button, IconButton } from '../ui/Button';
 
 interface TreeBranchProps {
   node: SessionTreeNode;
+  depth: number;
   childrenMap: Map<string, SessionTreeNode[]>;
   tipEntryId: string | null;
   branchingId: string | null;
   disabled: boolean;
   onSelect: (entryId: string) => void;
 }
+
+const MAX_TREE_INDENT = 4;
 
 const roleColors: Record<string, string> = {
   user: 'bg-cyan',
@@ -29,9 +32,12 @@ const roleColors: Record<string, string> = {
   system: 'bg-faint',
 };
 
-/** Recursive nested rails make parent/child relationships visible without a heavy graph dependency. */
-function TreeBranch({ node, childrenMap, tipEntryId, branchingId, disabled, onSelect }: TreeBranchProps) {
+/** Only real forks add indentation so long linear chains stay aligned and easy to scan. */
+function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disabled, onSelect }: TreeBranchProps) {
   const children = childrenMap.get(node.id) ?? [];
+  const branching = children.length > 1;
+  const canIndent = branching && depth < MAX_TREE_INDENT;
+  const childDepth = branching ? Math.min(depth + 1, MAX_TREE_INDENT) : depth;
   const isTip = node.id === tipEntryId;
   const RoleIcon = node.role === 'user' ? UserRound : node.role === 'tool' ? Wrench : node.role === 'system' ? Archive : Sparkles;
   return (
@@ -60,18 +66,28 @@ function TreeBranch({ node, childrenMap, tipEntryId, branchingId, disabled, onSe
         </span>
       </button>
       {children.length > 0 && (
-        <div className={cn('ml-[19px] border-l pl-2', node.onActivePath ? 'border-accent/20' : 'border-line')}>
-          {children.map((child) => (
-            <TreeBranch
-              key={child.id}
-              node={child}
-              childrenMap={childrenMap}
-              tipEntryId={tipEntryId}
-              branchingId={branchingId}
-              disabled={disabled}
-              onSelect={onSelect}
+        <div className={cn('relative mt-1', branching && canIndent && 'ml-[14px] pl-1.5')}>
+          {branching && (
+            <span
+              aria-hidden="true"
+              className={cn('pointer-events-none absolute inset-y-1 w-px rounded-full', node.onActivePath ? 'bg-accent/25' : 'bg-line')}
+              style={{ left: canIndent ? 0 : -8 }}
             />
-          ))}
+          )}
+          <div className={cn(children.length > 1 && 'space-y-1.5')}>
+            {children.map((child) => (
+              <TreeBranch
+                key={child.id}
+                node={child}
+                depth={childDepth}
+                childrenMap={childrenMap}
+                tipEntryId={tipEntryId}
+                branchingId={branchingId}
+                disabled={disabled}
+                onSelect={onSelect}
+              />
+            ))}
+          </div>
         </div>
       )}
     </div>
@@ -140,7 +156,7 @@ export function SessionTreePanel() {
         ) : roots.length ? (
           <div className="space-y-1.5">
             {roots.map((node) => (
-              <TreeBranch key={node.id} node={node} childrenMap={childrenMap} tipEntryId={tipEntryId} branchingId={branchingId} disabled={isRunning} onSelect={(id) => void handleSelect(id)} />
+              <TreeBranch key={node.id} node={node} depth={0} childrenMap={childrenMap} tipEntryId={tipEntryId} branchingId={branchingId} disabled={isRunning} onSelect={(id) => void handleSelect(id)} />
             ))}
           </div>
         ) : (
@@ -154,7 +170,7 @@ export function SessionTreePanel() {
       <footer className="flex shrink-0 items-center gap-3 border-t border-line/70 px-4 py-2.5 text-[9px] text-faint">
         <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-accent" /> 活跃路径</span>
         <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-faint" /> 历史分支</span>
-        <span className="ml-auto font-mono">{tree?.nodes.length ?? 0} nodes</span>
+        <span className="ml-auto font-mono">{tree?.nodes.length ?? 0} 个节点</span>
       </footer>
     </div>
   );

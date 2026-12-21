@@ -17,12 +17,15 @@ const API_BASE = '/api/v1';
 export class ApiError extends Error {
   readonly status: number;
   readonly problem?: ProblemDetail;
+  /** Preserve backend RFC 7807 retry semantics so SSE loops stop on non-retryable 4xx. */
+  readonly retryable?: boolean;
 
   constructor(message: string, status: number, problem?: ProblemDetail) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.problem = problem;
+    this.retryable = typeof problem?.retryable === 'boolean' ? problem.retryable : undefined;
   }
 }
 

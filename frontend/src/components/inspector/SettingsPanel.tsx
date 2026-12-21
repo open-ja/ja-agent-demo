@@ -126,6 +126,7 @@ export function SettingsPanel() {
   }
 
   async function handleTest(): Promise<void> {
+    if (dirty || testing) return;
     setTesting(true);
     const result = await testConfig();
     setTestResult(result ?? null);
@@ -276,10 +277,18 @@ export function SettingsPanel() {
               <h3 className="text-xs font-semibold text-ink">真实连接测试</h3>
               <p className="mt-1 font-mono text-[9px] leading-4 text-faint">POST /api/v1/config/test</p>
             </div>
-            <Button type="button" variant="soft" size="sm" onClick={() => void handleTest()} loading={testing} disabled={testing}>{!testing && <Zap className="h-3.5 w-3.5" />}测试连接</Button>
+            <Button
+              type="button"
+              variant="soft"
+              size="sm"
+              onClick={() => void handleTest()}
+              loading={testing}
+              disabled={dirty || testing}
+              title={dirty ? '请先保存配置后再测试连接' : '测试服务端已保存配置'}
+            >{!testing && <Zap className="h-3.5 w-3.5" />}测试连接</Button>
           </div>
           <p className="mt-2 text-[10px] leading-4 text-muted">测试服务端<span className="font-medium">已保存</span>配置并返回真实延迟与模型回复。</p>
-          {dirty && <p className="mt-2 rounded-lg bg-warning/10 px-2 py-1.5 text-[10px] leading-4 text-warning">有未保存修改；请先保存，再测试新配置。</p>}
+          {dirty && <p className="mt-2 rounded-lg bg-warning/10 px-2 py-1.5 text-[10px] leading-4 text-warning">请先保存配置后再测试连接；当前有未保存修改。</p>}
           {testResult && (
             <div className={cn('mt-3 animate-fade-slide rounded-xl border bg-surface p-3', testResult.ok ? 'border-success/20' : 'border-danger/20')} role="status">
               <div className="flex items-center gap-2">

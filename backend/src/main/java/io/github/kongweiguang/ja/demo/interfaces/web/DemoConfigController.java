@@ -43,7 +43,8 @@ public class DemoConfigController {
     /** Returns the current configuration with only credential status, source, and a fixed mask. */
     @GetMapping("/config")
     public ConfigResponse config() {
-        return DemoViewMapper.config(manager.currentConfig(), manager.credentialStatus());
+        DemoRuntimeManager.RuntimeSnapshot snapshot = manager.currentSnapshot();
+        return DemoViewMapper.config(snapshot.config(), snapshot.credentials().status());
     }
 
     /** Applies a validated partial configuration change and rebuilds the runtime generation. */

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, GitBranch } from 'lucide-react';
 import type { ChatMessage } from '../../types';
 import { cn, copyText } from '../../lib/utils';
@@ -27,14 +27,23 @@ export function MessageItem({ message, branchDisabled, onBranch }: MessageItemPr
   const { pushToast } = useToast();
   const [copied, setCopied] = useState(false);
   const [branching, setBranching] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const canBranch = !message.entryId.startsWith('stream-') && !message.entryId.startsWith('local-') && !branchDisabled;
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   async function handleCopy(): Promise<void> {
     try {
       await copyText(message.text ?? '');
       setCopied(true);
       pushToast({ variant: 'success', title: '消息已复制', description: '内容已写入剪贴板' });
-      window.setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     } catch (error) {
       pushToast({ variant: 'error', title: '复制失败', description: error instanceof Error ? error.message : '请手动选择文本复制' });
     }

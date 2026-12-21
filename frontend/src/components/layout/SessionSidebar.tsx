@@ -250,7 +250,7 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                           <span className={cn('min-w-0 flex-1 truncate text-[13px] leading-5', selected ? 'font-medium text-ink' : 'text-muted group-hover:text-ink')}>{session.title}</span>
                         </div>
                         <div className="mt-1.5 flex items-center gap-2 pl-0 text-[11px] text-faint">
-                          <span className="font-mono tabular-nums">{session.messageCount} 条消息</span>
+                          <span className="font-mono tabular-nums" title="会话历史节点数（含工具调用与分支节点）">{session.messageCount} 个节点</span>
                           <span>·</span>
                           <span title={new Date(session.updatedAt).toLocaleString('zh-CN')}>{formatRelativeTime(session.updatedAt)}</span>
                         </div>

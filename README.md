@@ -25,12 +25,12 @@ $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 mvn -f backend/pom.xml spring-boot:run
 ```
 
-另一个终端启动前端（按 `frontend/package.json` 中实际 scripts 执行）：
+另一个终端启动前端（按 `frontend/package.json` 的 `packageManager` 使用 pnpm 10.33.0）：
 
 ```powershell
 Set-Location frontend
-npm install
-npm run dev -- --host 127.0.0.1
+pnpm install --frozen-lockfile
+pnpm dev -- --host 127.0.0.1
 ```
 
 Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后端默认为 `http://127.0.0.1:8088`。后端已允许这两个开发源及 `Last-Event-ID`、`X-Request-Id` 请求头。
@@ -123,15 +123,25 @@ $env:JA_LLM_API_KEY = '<from-secret-manager>'
 java -jar backend/target/ja-agent-demo-backend.jar --spring.profiles.active=prod
 ```
 
-同源部署前端时，先在 `frontend/` 执行 `npm ci && npm run build`，再将构建产物作为外部静态目录启动（不会修改前端源码）：
+同源部署前端时，先在 `frontend/` 安装锁文件依赖并构建，再将构建产物作为外部静态目录启动（不会修改前端源码）：
 
 ```powershell
-java -jar backend/target/ja-agent-demo-backend.jar `
-  --spring.profiles.active=prod `
-  --spring.web.resources.static-locations=file:./frontend/dist/,classpath:/static/
+Set-Location frontend
+pnpm install --frozen-lockfile
+pnpm build
+Set-Location ..
 ```
 
-此时浏览器通过后端同源访问页面和 `/api/v1`，不需要开启开发 CORS。也可按部署流程把 `frontend/dist` 内容复制到后端 static 资源目录后重新打包。
+启动后端时使用显式绝对路径（或通过环境变量 `SPRING_WEB_RESOURCES_STATIC_LOCATIONS` 提供），不要依赖相对工作目录的 `file:./frontend/dist/`：
+
+```powershell
+# 将 /abs/path/to/ja-agent-demo 替换为本机仓库的绝对路径
+java -jar backend/target/ja-agent-demo-backend.jar `
+  --spring.profiles.active=prod `
+  --spring.web.resources.static-locations=file:/abs/path/to/ja-agent-demo/frontend/dist/,classpath:/static/
+```
+
+此时浏览器通过后端同源访问页面和 `/api/v1`，不需要开启开发 CORS。相对路径会随进程工作目录或服务启动目录变化而失效，因此生产启动应使用上述绝对路径或环境变量。也可按部署流程把 `frontend/dist` 内容复制到后端 static 资源目录后重新打包。
 
 ## 后端分层
 

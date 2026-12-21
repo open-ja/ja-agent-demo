@@ -35,8 +35,8 @@ public final class DemoCredentialResolver implements CredentialResolver {
 
     private final DemoProperties properties;
     private final Environment environment;
-    private volatile Secret explicit = Secret.EMPTY;
-    private volatile RuntimeConfig currentRoute;
+    private final Object stateLock = new Object();
+    private volatile State state = new State(Secret.EMPTY, null);
 
     /** Creates the resolver with Spring's environment abstraction for deterministic tests. */
     public DemoCredentialResolver(DemoProperties properties, Environment environment) {
@@ -46,7 +46,11 @@ public final class DemoCredentialResolver implements CredentialResolver {
 
     /** Binds subsequent provider resolution to one non-secret immutable route. */
     public void useRoute(RuntimeConfig config) {
-        currentRoute = Objects.requireNonNull(config, "config");
+        RuntimeConfig route = Objects.requireNonNull(config, "config");
+        synchronized (stateLock) {
+            State current = state;
+            state = new State(current.explicit(), route);
+        }
     }
 
     /**
@@ -56,36 +60,101 @@ public final class DemoCredentialResolver implements CredentialResolver {
      */
     @Override
     public Optional<String> resolve(String credentialId) {
-        RuntimeConfig route = currentRoute;
+        State snapshot = state;
+        RuntimeConfig route = snapshot.route();
         if (route == null || !Objects.equals(route.credentialId(), credentialId) || route.isDemo()) {
             return Optional.empty();
         }
-        String value = resolveFor(route).value();
-        return value == null || value.isBlank() ? Optional.empty() : Optional.of(value);
+        return present(resolveFor(
+                route, snapshot.explicit(), properties.isReadLocalPiAuth(), environment));
     }
 
     /** Applies a manual credential change without returning or logging the secret. */
     public void configure(String credentialId, String apiKey, boolean clearApiKey) {
-        if (clearApiKey) {
-            explicit = Secret.EMPTY;
-            return;
+        synchronized (stateLock) {
+            State current = state;
+            Secret next = nextExplicit(current.explicit(), credentialId, apiKey, clearApiKey);
+            state = new State(next, current.route());
         }
-        if (apiKey != null) {
-            explicit = apiKey.isBlank() ? Secret.EMPTY : new Secret(credentialId, apiKey);
-            return;
+    }
+
+    /**
+     * Computes an immutable route-scoped credential snapshot without mutating active state.
+     *
+     * <p>Runtime swaps prepare and build their replacement generation from this snapshot first,
+     * then commit only after construction succeeds, so a failed hot swap leaves both the published
+     * runtime and credential state untouched.
+     */
+    public RouteScopedCredentials prepare(
+            RuntimeConfig route, String apiKey, boolean clearApiKey) {
+        RuntimeConfig boundRoute = Objects.requireNonNull(route, "route");
+        synchronized (stateLock) {
+            State current = state;
+            Secret next = nextExplicit(
+                    current.explicit(), boundRoute.credentialId(), apiKey, clearApiKey);
+            return new RouteScopedCredentials(
+                    environment, boundRoute, next, properties.isReadLocalPiAuth());
         }
-        Secret current = explicit;
-        if (current != Secret.EMPTY && !Objects.equals(current.credentialId(), credentialId)) {
-            explicit = Secret.EMPTY;
+    }
+
+    /** Commits a previously prepared snapshot as the active mutable resolver state. */
+    public void commit(RouteScopedCredentials snapshot) {
+        Objects.requireNonNull(snapshot, "snapshot");
+        synchronized (stateLock) {
+            state = new State(snapshot.explicit, snapshot.route);
         }
+    }
+
+    /** Atomically prepares and commits a route-scoped credential snapshot. */
+    public RouteScopedCredentials bind(
+            RuntimeConfig route, String apiKey, boolean clearApiKey) {
+        RouteScopedCredentials snapshot = prepare(route, apiKey, clearApiKey);
+        commit(snapshot);
+        return snapshot;
     }
 
     /** Returns only presence, source, and a fixed mask for the public configuration response. */
     public CredentialStatus status(RuntimeConfig config) {
+        State snapshot = state;
+        return statusFor(config, snapshot.explicit(), properties.isReadLocalPiAuth(), environment);
+    }
+
+    /** Resolves one credential for a frozen route and manual-secret snapshot. */
+    private static Resolution resolveFor(
+            RuntimeConfig config,
+            Secret explicit,
+            boolean readLocalPiAuth,
+            Environment environment) {
+        if (explicit != Secret.EMPTY && Objects.equals(explicit.credentialId(), config.credentialId())) {
+            return new Resolution(explicit.value(), Source.MANUAL);
+        }
+        for (String name : environmentCandidates(config)) {
+            String value = environment.getProperty(name);
+            if (value != null && !value.isBlank()) {
+                return new Resolution(value, Source.ENV);
+            }
+        }
+        if (readLocalPiAuth
+                && "magpie".equals(config.provider())
+                && isLoopbackEndpoint(config.endpoint())) {
+            String value = readLocalPiCredential();
+            if (value != null) {
+                return new Resolution(value, Source.LOCAL_PI);
+            }
+        }
+        return Resolution.EMPTY;
+    }
+
+    /** Projects a frozen route resolution into a safe public credential status. */
+    private static CredentialStatus statusFor(
+            RuntimeConfig config,
+            Secret explicit,
+            boolean readLocalPiAuth,
+            Environment environment) {
         if (config.isDemo()) {
             return CredentialStatus.none();
         }
-        Resolution resolution = resolveFor(config);
+        Resolution resolution = resolveFor(config, explicit, readLocalPiAuth, environment);
         if (resolution.value() == null) {
             return CredentialStatus.none();
         }
@@ -95,27 +164,25 @@ public final class DemoCredentialResolver implements CredentialResolver {
                 maskValue(resolution.value()));
     }
 
-    /** Resolves one route without changing the active provider route. */
-    private Resolution resolveFor(RuntimeConfig config) {
-        Secret manual = explicit;
-        if (manual != Secret.EMPTY && Objects.equals(manual.credentialId(), config.credentialId())) {
-            return new Resolution(manual.value(), Source.MANUAL);
+    /** Returns a present non-blank resolved value without exposing it in diagnostics. */
+    private static Optional<String> present(Resolution resolution) {
+        String value = resolution.value();
+        return value == null || value.isBlank() ? Optional.empty() : Optional.of(value);
+    }
+
+    /** Computes the next explicit secret while preserving the route-bound clearing rule. */
+    private static Secret nextExplicit(
+            Secret current, String credentialId, String apiKey, boolean clearApiKey) {
+        if (clearApiKey) {
+            return Secret.EMPTY;
         }
-        for (String name : environmentCandidates(config)) {
-            String value = environment.getProperty(name);
-            if (value != null && !value.isBlank()) {
-                return new Resolution(value, Source.ENV);
-            }
+        if (apiKey != null) {
+            return apiKey.isBlank() ? Secret.EMPTY : new Secret(credentialId, apiKey);
         }
-        if (properties.isReadLocalPiAuth()
-                && "magpie".equals(config.provider())
-                && isLoopbackEndpoint(config.endpoint())) {
-            String value = readLocalPiCredential();
-            if (value != null) {
-                return new Resolution(value, Source.LOCAL_PI);
-            }
+        if (current != Secret.EMPTY && !Objects.equals(current.credentialId(), credentialId)) {
+            return Secret.EMPTY;
         }
-        return Resolution.EMPTY;
+        return current;
     }
 
     /**
@@ -234,6 +301,58 @@ public final class DemoCredentialResolver implements CredentialResolver {
         /** Captures the exact public wire value. */
         Source(String wireValue) {
             this.wireValue = wireValue;
+        }
+    }
+
+    /** Immutable active route and manual secret state swapped as one reference. */
+    private record State(Secret explicit, RuntimeConfig route) {
+    }
+
+    /**
+     * Immutable route-scoped credential view safe to bind into one provider registry generation.
+     *
+     * <p>It captures the route, manual secret, and local-Pi policy at prepare time so a later hot
+     * swap cannot resolve a new route's manual key against an older model request. Environment and
+     * local-Pi fallbacks are still read lazily for the captured route only.
+     */
+    public static final class RouteScopedCredentials implements CredentialResolver {
+        private final Environment environment;
+        private final RuntimeConfig route;
+        private final Secret explicit;
+        private final boolean readLocalPiAuth;
+
+        /** Captures one immutable credential boundary for a single runtime generation. */
+        private RouteScopedCredentials(
+                Environment environment,
+                RuntimeConfig route,
+                Secret explicit,
+                boolean readLocalPiAuth) {
+            this.environment = environment;
+            this.route = route;
+            this.explicit = explicit;
+            this.readLocalPiAuth = readLocalPiAuth;
+        }
+
+        /** Resolves a credential only for the captured route's credential id. */
+        @Override
+        public Optional<String> resolve(String credentialId) {
+            if (route.isDemo() || !Objects.equals(route.credentialId(), credentialId)) {
+                return Optional.empty();
+            }
+            return present(resolveFor(route, explicit, readLocalPiAuth, environment));
+        }
+
+        /** Returns the non-secret credential status for the captured route. */
+        public CredentialStatus status() {
+            return statusFor(route, explicit, readLocalPiAuth, environment);
+        }
+
+        /** Keeps diagnostics free of credential values and mutable route details. */
+        @Override
+        public String toString() {
+            return "RouteScopedCredentials(provider=" + route.provider()
+                    + ", api=" + route.api()
+                    + ", hasManual=" + (explicit != Secret.EMPTY) + ")";
         }
     }
 

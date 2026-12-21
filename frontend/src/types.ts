@@ -210,5 +210,6 @@ export interface ProblemDetail {
   status?: number;
   detail?: string;
   instance?: string;
+  retryable?: boolean;
   [key: string]: unknown;
 }

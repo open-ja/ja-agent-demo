@@ -8,7 +8,9 @@ import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
 import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
 import io.github.kongweiguang.ja.mcp.application.McpExtension;
 import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
@@ -108,7 +110,9 @@ public class DemoConfiguration {
     @Bean(destroyMethod = "close")
     public DemoRuntimeManager demoRuntimeManager(
             SessionStore sessionStore,
-            ProviderRegistry providerRegistry,
+            HttpTransport httpTransport,
+            RetryPolicy retryPolicy,
+            ObjectProvider<ModelProvider> modelProviders,
             DemoCredentialResolver credentialResolver,
             JaAgentProperties properties,
             DemoProperties demoProperties,
@@ -123,7 +127,9 @@ public class DemoConfiguration {
             McpExtension mcpExtension) {
         return new DemoRuntimeManager(
                 sessionStore,
-                providerRegistry,
+                httpTransport,
+                retryPolicy,
+                modelProviders,
                 credentialResolver,
                 properties,
                 demoProperties,

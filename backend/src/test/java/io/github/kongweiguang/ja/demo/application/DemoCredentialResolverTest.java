@@ -82,6 +82,40 @@ class DemoCredentialResolverTest {
         assertThat(resolver.resolve(config.credentialId())).contains(UNIVERSAL_KEY);
     }
 
+    /** Verifies route-scoped snapshots stay isolated across prepare/commit hot-swap boundaries. */
+    @Test
+    void routeScopedSnapshotsStayIsolatedAcrossBindingChanges() {
+        MockEnvironment environment = new MockEnvironment();
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+        RuntimeConfig first = config(LOCAL_ENDPOINT);
+        RuntimeConfig second = config("http://127.0.0.1:4525/v1");
+        String secondKey = "sk-test-second-not-real-0006";
+
+        DemoCredentialResolver.RouteScopedCredentials firstSnapshot =
+                resolver.bind(first, MANUAL_KEY, false);
+        DemoCredentialResolver.RouteScopedCredentials prepared =
+                resolver.prepare(second, secondKey, false);
+
+        assertThat(resolver.resolve(first.credentialId())).contains(MANUAL_KEY);
+        assertThat(firstSnapshot.resolve(first.credentialId())).contains(MANUAL_KEY);
+        assertThat(firstSnapshot.status().apiKeySource()).isEqualTo("manual");
+        assertThat(prepared.resolve(second.credentialId())).contains(secondKey);
+
+        resolver.commit(prepared);
+
+        assertThat(firstSnapshot.resolve(first.credentialId())).contains(MANUAL_KEY);
+        assertThat(firstSnapshot.status().apiKeySource()).isEqualTo("manual");
+        assertThat(prepared.resolve(second.credentialId())).contains(secondKey);
+        assertThat(prepared.status().apiKeySource()).isEqualTo("manual");
+        assertThat(resolver.resolve(second.credentialId())).contains(secondKey);
+        assertThat(firstSnapshot.resolve("OPENAI_API_KEY")).isEmpty();
+        assertThat(prepared.resolve("OPENAI_API_KEY")).isEmpty();
+        assertThat(firstSnapshot.toString()).doesNotContain(MANUAL_KEY, secondKey);
+        assertThat(prepared.toString()).doesNotContain(MANUAL_KEY, secondKey);
+        assertThat(firstSnapshot.status().toString()).doesNotContain(MANUAL_KEY, secondKey);
+        assertThat(prepared.status().toString()).doesNotContain(MANUAL_KEY, secondKey);
+    }
+
     /** Verifies feature-flag, loopback, provider-baseUrl, and remote-endpoint restrictions. */
     @Test
     void localPiFallbackRejectsRemoteRoutesAndRemoteProviderDefinitions() throws IOException {

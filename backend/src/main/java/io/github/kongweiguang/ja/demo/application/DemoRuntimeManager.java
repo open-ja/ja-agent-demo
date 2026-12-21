@@ -6,7 +6,10 @@ import static io.github.kongweiguang.ja.demo.application.DemoInput.requireId;
 import static io.github.kongweiguang.ja.demo.application.DemoInput.requireText;
 
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
 import io.github.kongweiguang.ja.agent.application.AgentSession;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
@@ -57,7 +60,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     private final Object lifecycleLock = new Object();
     private final SessionStore sessionStore;
-    private final ProviderRegistry providerRegistry;
+    private final HttpTransport httpTransport;
+    private final RetryPolicy retryPolicy;
+    private final ObjectProvider<ModelProvider> modelProviders;
     private final DemoCredentialResolver credentialResolver;
     private final JaAgentProperties properties;
     private final JaToolBeanScanner toolScanner;
@@ -69,10 +74,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final ObjectProvider<PromptSection> promptSections;
     private final SkillCatalog skillCatalog;
     private final McpExtension mcpExtension;
-    private final AtomicReference<RuntimeConfig> currentConfig = new AtomicReference<>();
+    private final AtomicReference<Generation> currentGeneration = new AtomicReference<>();
     private final RunRegistry runRegistry = new RunRegistry();
 
-    private volatile AgentRuntime runtime;
     private volatile boolean closed;
 
     /**
@@ -83,7 +87,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
      */
     public DemoRuntimeManager(
             SessionStore sessionStore,
-            ProviderRegistry providerRegistry,
+            HttpTransport httpTransport,
+            RetryPolicy retryPolicy,
+            ObjectProvider<ModelProvider> modelProviders,
             DemoCredentialResolver credentialResolver,
             JaAgentProperties properties,
             DemoProperties demoProperties,
@@ -97,7 +103,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             SkillCatalog skillCatalog,
             McpExtension mcpExtension) {
         this.sessionStore = Objects.requireNonNull(sessionStore, "sessionStore");
-        this.providerRegistry = Objects.requireNonNull(providerRegistry, "providerRegistry");
+        this.httpTransport = Objects.requireNonNull(httpTransport, "httpTransport");
+        this.retryPolicy = Objects.requireNonNull(retryPolicy, "retryPolicy");
+        this.modelProviders = Objects.requireNonNull(modelProviders, "modelProviders");
         this.credentialResolver = Objects.requireNonNull(credentialResolver, "credentialResolver");
         this.properties = Objects.requireNonNull(properties, "properties");
         this.toolScanner = Objects.requireNonNull(toolScanner, "toolScanner");
@@ -110,19 +118,33 @@ public final class DemoRuntimeManager implements AutoCloseable {
         this.skillCatalog = Objects.requireNonNull(skillCatalog, "skillCatalog");
         this.mcpExtension = Objects.requireNonNull(mcpExtension, "mcpExtension");
         RuntimeConfig initial = RuntimeConfig.from(properties, demoProperties);
-        currentConfig.set(initial);
-        credentialResolver.useRoute(initial);
-        runtime = buildRuntime(initial);
+        DemoCredentialResolver.RouteScopedCredentials initialCredentials =
+                credentialResolver.prepare(initial, null, false);
+        ProviderRegistry initialRegistry = buildProviderRegistry(initialCredentials);
+        AgentRuntime initialRuntime = buildRuntime(initial, initialCredentials, initialRegistry);
+        credentialResolver.commit(initialCredentials);
+        currentGeneration.set(new Generation(
+                new RuntimeSnapshot(initial, initialCredentials, initialRegistry), initialRuntime));
     }
 
     /** Returns the current immutable runtime generation. */
     public AgentRuntime currentRuntime() {
-        return runtime;
+        return currentGeneration.get().runtime();
     }
 
     /** Returns the current non-secret configuration snapshot. */
     public RuntimeConfig currentConfig() {
-        return currentConfig.get();
+        return currentSnapshot().config();
+    }
+
+    /**
+     * Returns one atomic immutable snapshot of config, route-scoped credentials, and provider registry.
+     *
+     * <p>Callers such as connection probing must read this snapshot once and never combine a
+     * configuration value with the mutable resolver or a later generation's provider registry.
+     */
+    public RuntimeSnapshot currentSnapshot() {
+        return currentGeneration.get().snapshot();
     }
 
     /** Returns the current frozen tool catalog snapshot. */
@@ -156,7 +178,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     /** Returns one consistent non-secret credential snapshot for the active route. */
     public DemoCredentialResolver.CredentialStatus credentialStatus() {
-        return credentialResolver.status(currentConfig());
+        return currentSnapshot().credentials().status();
     }
 
     /** Returns the number of accepted runs which have not reached a terminal state. */
@@ -306,17 +328,21 @@ public final class DemoRuntimeManager implements AutoCloseable {
         synchronized (lifecycleLock) {
             ensureOpen();
             runRegistry.ensureNoActiveRuns();
-            RuntimeConfig candidate = RuntimeRouteFactory.mergedConfig(currentConfig.get(), update);
+            RuntimeConfig candidate = RuntimeRouteFactory.mergedConfig(currentConfig(), update);
             // Validate the complete internal endpoint while preserving the public base URL.
             RuntimeRouteFactory.modelRef(candidate);
-            AgentRuntime replacement = buildRuntime(candidate);
             boolean clear = Boolean.TRUE.equals(update.clearApiKey());
-            credentialResolver.configure(candidate.credentialId(), update.apiKey(), clear);
-            credentialResolver.useRoute(candidate);
-            AgentRuntime previous = runtime;
-            currentConfig.set(candidate);
-            runtime = replacement;
-            previous.close();
+            DemoCredentialResolver.RouteScopedCredentials candidateCredentials =
+                    credentialResolver.prepare(candidate, update.apiKey(), clear);
+            ProviderRegistry candidateRegistry = buildProviderRegistry(candidateCredentials);
+            AgentRuntime replacement = buildRuntime(candidate, candidateCredentials, candidateRegistry);
+            Generation previous = currentGeneration.get();
+            credentialResolver.commit(candidateCredentials);
+            currentGeneration.set(new Generation(
+                    new RuntimeSnapshot(candidate, candidateCredentials, candidateRegistry), replacement));
+            if (previous != null) {
+                previous.runtime().close();
+            }
             LOGGER.info("Demo runtime switched to mode={}, provider={}, api={}, model={}",
                     candidate.mode(), candidate.provider(), candidate.api(), candidate.model());
             return candidate;
@@ -332,22 +358,34 @@ public final class DemoRuntimeManager implements AutoCloseable {
             }
             closed = true;
             runRegistry.abortAll("Demo application shutdown");
-            AgentRuntime current = runtime;
+            Generation current = currentGeneration.get();
             if (current != null) {
-                current.close();
+                current.runtime().close();
             }
             runRegistry.clear();
             credentialResolver.configure("", null, true);
         }
     }
 
+    /** Creates one provider registry bound only to the supplied immutable credential snapshot. */
+    private ProviderRegistry buildProviderRegistry(
+            DemoCredentialResolver.RouteScopedCredentials credentials) {
+        ProviderRegistry registry = ProviderRegistry.createDefault(
+                httpTransport, credentials, retryPolicy);
+        modelProviders.orderedStream().forEach(registry::register);
+        return registry;
+    }
+
     /** Builds one immutable generation using the Starter's open tool and extension ports. */
-    private AgentRuntime buildRuntime(RuntimeConfig config) {
+    private AgentRuntime buildRuntime(
+            RuntimeConfig config,
+            DemoCredentialResolver.RouteScopedCredentials credentials,
+            ProviderRegistry providerRegistry) {
         toolScanner.scan(applicationContext);
         AgentRuntime.Builder builder = AgentRuntime.builder()
                 .model(RuntimeRouteFactory.modelRef(config))
                 .providerRegistry(providerRegistry)
-                .credentialResolver(credentialResolver)
+                .credentialResolver(credentials)
                 .sessionStore(sessionStore)
                 .systemPrompt(config.systemPrompt())
                 .maxTurns(config.maxTurns())
@@ -391,6 +429,33 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private void ensureOpen() {
         if (closed) {
             throw new IllegalStateException("Demo runtime manager is closed");
+        }
+    }
+
+    /**
+     * Immutable atomic runtime snapshot published together with each generation.
+     *
+     * <p>The provider registry is constructed around the exact route-scoped credentials instance
+     * captured here and must never be mutated after publication.
+     */
+    public record RuntimeSnapshot(
+            RuntimeConfig config,
+            DemoCredentialResolver.RouteScopedCredentials credentials,
+            ProviderRegistry providerRegistry) {
+        /** Rejects incomplete snapshots at the publication boundary. */
+        public RuntimeSnapshot {
+            Objects.requireNonNull(config, "config");
+            Objects.requireNonNull(credentials, "credentials");
+            Objects.requireNonNull(providerRegistry, "providerRegistry");
+        }
+    }
+
+    /** Pairs a published snapshot with its generation's runtime handle. */
+    private record Generation(RuntimeSnapshot snapshot, AgentRuntime runtime) {
+        /** Rejects incomplete generations. */
+        private Generation {
+            Objects.requireNonNull(snapshot, "snapshot");
+            Objects.requireNonNull(runtime, "runtime");
         }
     }
 }
