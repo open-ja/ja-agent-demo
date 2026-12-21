@@ -222,6 +222,8 @@ public class DemoSessionController {
                 children,
                 structuredOutputs,
                 epochResolver.epochFor(runSnapshot.recoveryRunId()),
-                runSnapshot.activeOperationKey());
+                runSnapshot.activeOperationKey(),
+                runSnapshot.eligibleParentRunId(),
+                runSnapshot.hasRuns());
     }
 }

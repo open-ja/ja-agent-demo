@@ -131,7 +131,7 @@ class MagpieOpenAiCompatibleIntegrationTest extends AbstractRestJsonClient {
         JsonNode probeBody = body(probeRequest);
         assertThat(probeBody.path("model").asText()).isEqualTo(MODEL);
         assertThat(probeBody.path("stream").asBoolean()).isTrue();
-        assertThat(probeBody.path("max_tokens").asInt()).isEqualTo(32);
+        assertThat(probeBody.path("max_tokens").asInt()).isEqualTo(64);
         assertThat(probeBody.has("reasoning_effort")).isFalse();
         assertThat(probeBody.path("messages").toString()).contains("Reply with exactly OK.");
 

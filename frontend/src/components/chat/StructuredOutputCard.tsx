@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import {
   Braces,
   Check,
@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { StructuredOutputResult } from '../../types';
 import { cn, copyText } from '../../lib/utils';
+import { formatMoneyExact } from '../../lib/moneyFormat.ts';
 import { JsonSchemaViewer } from './JsonSchemaViewer';
 
 interface StructuredOutputCardProps {
@@ -61,13 +62,16 @@ function listItems(value: unknown): unknown[] {
   return [value];
 }
 
-/** Formats order amounts with stable two-decimal presentation when numeric. */
+/**
+ * Formats order amounts losslessly via the shared money helper — decimal strings are padded
+ * to ≥2 fractional digits WITHOUT Number() rounding (P1-03B). Falls back to display text for
+ * non-decimal values.
+ */
 function formatAmount(value: unknown): string {
   if (value === null || value === undefined || value === '') return '—';
-  const numeric = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
-  if (Number.isFinite(numeric)) {
-    return numeric.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  }
+  // P1-03B: use the shared lossless formatter (no currency prefix — the card adds its own).
+  const exact = formatMoneyExact(value, '');
+  if (exact !== null) return exact;
   return asDisplayText(value);
 }
 
@@ -316,6 +320,8 @@ export function StructuredOutputCard({ output, className }: StructuredOutputCard
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimerRef = useRef<number | null>(null);
   const panelId = useId();
+  /** Roving-focus refs for ARIA tab keyboard navigation (P2). */
+  const tabRefs = useRef<Record<ReportTab, HTMLButtonElement | null>>({ report: null, json: null, schema: null });
 
   useEffect(() => () => {
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -389,6 +395,33 @@ export function StructuredOutputCard({ output, className }: StructuredOutputCard
     { id: 'schema', label: 'Schema', icon: <Braces className="h-3.5 w-3.5" aria-hidden="true" /> },
   ];
 
+  /** P2: ARIA tabs pattern — ArrowLeft/Right cycle, Home/End jump, roving tabIndex. */
+  function handleTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, currentTab: ReportTab): void {
+    const order: ReportTab[] = ['report', 'json', 'schema'];
+    const currentIndex = order.indexOf(currentTab);
+    let nextIndex: number | null = null;
+    switch (event.key) {
+      case 'ArrowLeft':
+        nextIndex = (currentIndex - 1 + order.length) % order.length;
+        break;
+      case 'ArrowRight':
+        nextIndex = (currentIndex + 1) % order.length;
+        break;
+      case 'Home':
+        nextIndex = 0;
+        break;
+      case 'End':
+        nextIndex = order.length - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const nextTab = order[nextIndex];
+    setTab(nextTab);
+    tabRefs.current[nextTab]?.focus();
+  }
+
   return (
     <section className={cn('my-3 overflow-hidden rounded-xl border border-line/90 bg-surface shadow-sm', className)} aria-label="结构化输出结果">
       <header className="border-b border-line/70 bg-gradient-to-r from-success/[0.06] via-surface to-surface px-4 py-3">
@@ -433,12 +466,15 @@ export function StructuredOutputCard({ output, className }: StructuredOutputCard
           {tabs.map((item) => (
             <button
               key={item.id}
+              ref={(el) => { tabRefs.current[item.id] = el; }}
               id={`${panelId}-${item.id}`}
               type="button"
               role="tab"
               aria-selected={tab === item.id}
               aria-controls={panelId}
+              tabIndex={tab === item.id ? 0 : -1}
               onClick={() => setTab(item.id)}
+              onKeyDown={(event) => handleTabKeyDown(event, item.id)}
               className={cn(
                 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
                 tab === item.id ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink',

@@ -11,27 +11,32 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import org.springframework.core.env.Environment;
 
 /**
- * Route-bound, in-memory credential resolver with environment and loopback-only Pi fallbacks.
+ * Route-bound, in-memory credential resolver with environment and exact-origin Pi fallbacks.
  *
  * <p>The resolver never writes credential material and never includes it in diagnostic strings.
  * A provider call can resolve only the currently active route, preventing an old runtime generation
- * from accidentally using a newly selected provider's credential.
+ * from accidentally using a newly selected provider's credential. Manual secrets are bound to an
+ * exact {@link CredentialScope} (provider + api + normalizedOrigin + credentialId); any scope
+ * change drops the old secret unless a replacement key is supplied in the same request.
  *
  * @author kongweiguang
  */
 public final class DemoCredentialResolver implements CredentialResolver {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final long MAX_LOCAL_AUTH_BYTES = 1_000_000L;
-    private static final Set<String> GENERIC_ENVIRONMENT_KEYS =
-            Set.of("JA_LLM_API_KEY", "MAGPIE_API_KEY", "OPENAI_API_KEY");
-    private static final Set<String> LOOPBACK_HOSTS =
-            Set.of("127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1");
+
+    /** Exact trusted canonical origins allowed to receive automatic environment secrets. */
+    private static final String OPENAI_ORIGIN = "https://api.openai.com:443";
+    private static final String ANTHROPIC_ORIGIN = "https://api.anthropic.com:443";
+    private static final String DEEPSEEK_ORIGIN = "https://api.deepseek.com:443";
+    private static final String DEFAULT_MAGPIE_ORIGIN = "http://127.0.0.1:3425";
 
     private final DemoProperties properties;
     private final Environment environment;
@@ -73,7 +78,32 @@ public final class DemoCredentialResolver implements CredentialResolver {
     public void configure(String credentialId, String apiKey, boolean clearApiKey) {
         synchronized (stateLock) {
             State current = state;
-            Secret next = nextExplicit(current.explicit(), credentialId, apiKey, clearApiKey);
+            CredentialScope scope = current.route() == null
+                    ? null
+                    : scopeOf(current.route());
+            Secret next = nextExplicit(
+                    current.explicit(), scope, credentialId, apiKey, clearApiKey);
+            state = new State(next, current.route());
+        }
+    }
+
+    /**
+     * Applies a manual credential change bound to an explicit destination origin.
+     *
+     * <p>The origin is the normalized {@code scheme://host:port} of the resolved endpoint, so a
+     * credential stored for one host is never silently reused when the endpoint moves to another
+     * host even if provider and api stay identical.
+     */
+    public void configure(
+            String credentialId, String apiKey, boolean clearApiKey, String normalizedOrigin) {
+        synchronized (stateLock) {
+            State current = state;
+            RuntimeConfig route = current.route();
+            CredentialScope scope = route == null
+                    ? null
+                    : CredentialScope.of(route, normalizedOrigin);
+            Secret next = nextExplicit(
+                    current.explicit(), scope, credentialId, apiKey, clearApiKey);
             state = new State(next, current.route());
         }
     }
@@ -90,10 +120,11 @@ public final class DemoCredentialResolver implements CredentialResolver {
         RuntimeConfig boundRoute = Objects.requireNonNull(route, "route");
         synchronized (stateLock) {
             State current = state;
+            CredentialScope scope = scopeOf(boundRoute);
             Secret next = nextExplicit(
-                    current.explicit(), boundRoute.credentialId(), apiKey, clearApiKey);
+                    current.explicit(), scope, boundRoute.credentialId(), apiKey, clearApiKey);
             return new RouteScopedCredentials(
-                    environment, boundRoute, next, properties.isReadLocalPiAuth());
+                    environment, boundRoute, scope, next, properties.isReadLocalPiAuth());
         }
     }
 
@@ -125,19 +156,22 @@ public final class DemoCredentialResolver implements CredentialResolver {
             Secret explicit,
             boolean readLocalPiAuth,
             Environment environment) {
-        if (explicit != Secret.EMPTY && Objects.equals(explicit.credentialId(), config.credentialId())) {
+        CredentialScope routeScope = scopeOf(config);
+        if (explicit != Secret.EMPTY && explicit.scope().matches(routeScope)) {
             return new Resolution(explicit.value(), Source.MANUAL);
         }
-        for (String name : environmentCandidates(config)) {
-            String value = environment.getProperty(name);
-            if (value != null && !value.isBlank()) {
-                return new Resolution(value, Source.ENV);
+        if (isTrustedEnvOrigin(config)) {
+            for (String name : environmentCandidates(config)) {
+                String value = environment.getProperty(name);
+                if (value != null && !value.isBlank()) {
+                    return new Resolution(value, Source.ENV);
+                }
             }
         }
         if (readLocalPiAuth
                 && "magpie".equals(config.provider())
-                && isLoopbackEndpoint(config.endpoint())) {
-            String value = readLocalPiCredential();
+                && isTrustedMagpieOrigin(config)) {
+            String value = readLocalPiCredential(config);
             if (value != null) {
                 return new Resolution(value, Source.LOCAL_PI);
             }
@@ -170,16 +204,39 @@ public final class DemoCredentialResolver implements CredentialResolver {
         return value == null || value.isBlank() ? Optional.empty() : Optional.of(value);
     }
 
-    /** Computes the next explicit secret while preserving the route-bound clearing rule. */
+    /**
+     * Computes the next explicit secret bound to an exact credential scope.
+     *
+     * <p>When the caller supplies no new key and the target scope differs from the scope the
+     * current secret was stored under (provider OR api OR normalizedOrigin OR credentialId
+     * changed), the old secret is cleared rather than silently forwarded. Supplying an explicit
+     * key always re-binds it to the new scope.
+     */
     private static Secret nextExplicit(
-            Secret current, String credentialId, String apiKey, boolean clearApiKey) {
+            Secret current,
+            CredentialScope targetScope,
+            String credentialId,
+            String apiKey,
+            boolean clearApiKey) {
         if (clearApiKey) {
             return Secret.EMPTY;
         }
         if (apiKey != null) {
-            return apiKey.isBlank() ? Secret.EMPTY : new Secret(credentialId, apiKey);
+            if (apiKey.isBlank()) {
+                return Secret.EMPTY;
+            }
+            if (targetScope != null && credentialId != null
+                    && !targetScope.credentialId().equals(credentialId.trim())) {
+                throw new IllegalArgumentException(
+                        "Supplied credentialId does not match the target route scope's credentialId");
+            }
+            CredentialScope scope = targetScope != null
+                    ? targetScope
+                    : new CredentialScope("", "", null, credentialId);
+            return new Secret(scope, apiKey);
         }
-        if (current != Secret.EMPTY && !Objects.equals(current.credentialId(), credentialId)) {
+        if (current != Secret.EMPTY && targetScope != null
+                && !current.scope().matches(targetScope)) {
             return Secret.EMPTY;
         }
         return current;
@@ -188,42 +245,133 @@ public final class DemoCredentialResolver implements CredentialResolver {
     /**
      * Builds a route-aware environment priority list so one vendor's key is not sent to another.
      *
-     * <p>For the default Magpie route the order is exactly JA_LLM_API_KEY, MAGPIE_API_KEY, then
-     * OPENAI_API_KEY. Provider-specific keys precede the generic OpenAI fallback on other routes.
+     * <p>The universal {@code JA_LLM_API_KEY} and the route's own credential id are always
+     * considered. For the exact configured Magpie origin the conventional {@code MAGPIE_API_KEY}
+     * and {@code OPENAI_API_KEY} fallbacks are also allowed because the destination is a trusted
+     * local OpenAI-compatible runtime. Vendor-specific keys are never added for a different
+     * provider's canonical or custom remote route, preventing cross-provider secret leakage.
      */
     private static Set<String> environmentCandidates(RuntimeConfig config) {
         Set<String> names = new LinkedHashSet<>();
         names.add("JA_LLM_API_KEY");
-        if ("magpie".equals(config.provider())) {
+        names.add(config.credentialId());
+        if ("magpie".equals(config.provider()) && isTrustedMagpieOrigin(config)) {
             names.add("MAGPIE_API_KEY");
-        }
-        if (!GENERIC_ENVIRONMENT_KEYS.contains(config.credentialId())) {
-            names.add(config.credentialId());
-        }
-        if (isOpenAiFamily(config)) {
             names.add("OPENAI_API_KEY");
         }
-        names.add(config.credentialId());
         return names;
     }
 
-    /** Returns whether the route uses an OpenAI-compatible authorization convention. */
-    private static boolean isOpenAiFamily(RuntimeConfig config) {
-        return config.api().startsWith("openai-")
-                || "magpie".equals(config.provider())
-                || "deepseek".equals(config.provider())
-                || "openai".equals(config.provider());
+    /**
+     * Returns whether the resolved endpoint origin is an exact trusted canonical provider origin.
+     *
+     * <p>Environment secrets are only auto-sent to well-known vendor hosts with their exact
+     * effective port, or the exact configured Magpie origin. Arbitrary ports and custom gateways
+     * never receive an environment credential.
+     */
+    private static boolean isTrustedEnvOrigin(RuntimeConfig config) {
+        String origin = normalizedOrigin(config);
+        if (origin == null) {
+            return false;
+        }
+        return switch (config.provider()) {
+            case "openai" -> OPENAI_ORIGIN.equals(origin);
+            case "anthropic" -> ANTHROPIC_ORIGIN.equals(origin);
+            case "deepseek" -> DEEPSEEK_ORIGIN.equals(origin);
+            case "magpie" -> isTrustedMagpieOrigin(config);
+            default -> false;
+        };
+    }
+
+    /**
+     * Returns whether the route targets the exact configured Magpie origin (host + port).
+     *
+     * <p>Only the exact normalized origin configured for Magpie is trusted for local env/Pi
+     * fallback. There is deliberately NO implicit {@code localhost} <-> {@code 127.0.0.1}
+     * hostname alias: {@code http://localhost:3425} and {@code http://127.0.0.1:3425} are
+     * distinct normalized origins, and a route targeting one must never receive credentials
+     * intended for the other.
+     */
+    private static boolean isTrustedMagpieOrigin(RuntimeConfig config) {
+        String origin = normalizedOrigin(config);
+        return origin != null && origin.equals(configuredMagpieOrigin());
+    }
+
+    /** Returns the configured Magpie origin, defaulting to {@code http://127.0.0.1:3425}. */
+    private static String configuredMagpieOrigin() {
+        String endpoint = RuntimeConfig.DEFAULT_MAGPIE_ENDPOINT;
+        try {
+            URI uri = URI.create(endpoint);
+            String scheme = uri.getScheme() == null ? "http" : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost() == null ? "127.0.0.1" : uri.getHost().toLowerCase(Locale.ROOT);
+            int port = uri.getPort();
+            if (port < 0) {
+                port = "https".equals(scheme) ? 443 : 80;
+            }
+            return scheme + "://" + host + ":" + port;
+        } catch (IllegalArgumentException ignored) {
+            return DEFAULT_MAGPIE_ORIGIN;
+        }
+    }
+
+    /**
+     * Computes the normalized {@code scheme://host:port} origin of a route's resolved endpoint.
+     *
+     * <p>The origin is lowercased, strips path/query/fragment, and always includes the effective
+     * port (defaulting to 80 for http and 443 for https). Returns null for demo or unparseable
+     * endpoints.
+     */
+    static String normalizedOrigin(RuntimeConfig config) {
+        if (config == null || config.isDemo()) {
+            return null;
+        }
+        String endpoint = config.endpoint();
+        if (endpoint == null || endpoint.isBlank()) {
+            endpoint = RuntimeConfig.defaultEndpoint(config.provider(), config.api());
+        }
+        try {
+            URI uri = URI.create(endpoint.trim());
+            String scheme = uri.getScheme() == null
+                    ? ""
+                    : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                return null;
+            }
+            host = host.toLowerCase(Locale.ROOT);
+            int port = uri.getPort();
+            if (port < 0) {
+                port = "https".equals(scheme) ? 443 : 80;
+            }
+            return scheme + "://" + host + ":" + port;
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    /** Builds the exact credential scope for a route using its normalized origin. */
+    private static CredentialScope scopeOf(RuntimeConfig config) {
+        if (config == null || config.isDemo()) {
+            return null;
+        }
+        return CredentialScope.of(config, normalizedOrigin(config));
     }
 
     /**
      * Reads the local Magpie key on demand, with a hard file-size bound and no failure-details log.
      *
-     * <p>The caller has already enforced the feature flag, provider, and loopback endpoint. The
-     * provider's own baseUrl, when present, must also be loopback before its key can be used.
+     * <p>The caller has already enforced the feature flag, provider, and exact trusted Magpie
+     * origin on the requested route. The provider's own {@code baseUrl} must be present,
+     * textual, non-blank, and normalize to the exact same origin as the requested route — no
+     * hostname aliasing — before its key can be used.
      */
-    private static String readLocalPiCredential() {
+    private static String readLocalPiCredential(RuntimeConfig config) {
         String userHome = System.getProperty("user.home");
         if (userHome == null || userHome.isBlank()) {
+            return null;
+        }
+        String routeOrigin = normalizedOrigin(config);
+        if (routeOrigin == null) {
             return null;
         }
         Path path = Path.of(userHome, ".pi", "agent", "models.json");
@@ -237,8 +385,11 @@ public final class DemoCredentialResolver implements CredentialResolver {
                     return null;
                 }
                 JsonNode baseUrl = magpie.path("baseUrl");
-                if (!baseUrl.isMissingNode()
-                        && (!baseUrl.isTextual() || !isLoopbackEndpoint(baseUrl.textValue()))) {
+                if (!baseUrl.isTextual() || baseUrl.textValue().isBlank()) {
+                    return null;
+                }
+                String baseUrlOrigin = normalizedOriginFromUrl(baseUrl.asText());
+                if (baseUrlOrigin == null || !baseUrlOrigin.equals(routeOrigin)) {
                     return null;
                 }
                 JsonNode apiKey = magpie.path("apiKey");
@@ -253,20 +404,28 @@ public final class DemoCredentialResolver implements CredentialResolver {
         }
     }
 
-    /** Restricts local file fallback to literal loopback hosts without performing DNS lookups. */
-    private static boolean isLoopbackEndpoint(String endpoint) {
-        if (endpoint == null || endpoint.isBlank()) {
-            return false;
+    /** Normalizes an arbitrary URL to its {@code scheme://host:port} origin, or null. */
+    private static String normalizedOriginFromUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return null;
         }
         try {
-            String host = URI.create(endpoint.trim()).getHost();
-            if (host == null) {
-                return false;
+            URI uri = URI.create(url.trim());
+            String scheme = uri.getScheme() == null
+                    ? ""
+                    : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                return null;
             }
-            String normalized = host.replace("[", "").replace("]", "").toLowerCase(Locale.ROOT);
-            return LOOPBACK_HOSTS.contains(normalized);
+            host = host.toLowerCase(Locale.ROOT);
+            int port = uri.getPort();
+            if (port < 0) {
+                port = "https".equals(scheme) ? 443 : 80;
+            }
+            return scheme + "://" + host + ":" + port;
         } catch (IllegalArgumentException ignored) {
-            return false;
+            return null;
         }
     }
 
@@ -311,13 +470,15 @@ public final class DemoCredentialResolver implements CredentialResolver {
     /**
      * Immutable route-scoped credential view safe to bind into one provider registry generation.
      *
-     * <p>It captures the route, manual secret, and local-Pi policy at prepare time so a later hot
-     * swap cannot resolve a new route's manual key against an older model request. Environment and
-     * local-Pi fallbacks are still read lazily for the captured route only.
+     * <p>It captures the route, exact credential scope, manual secret, and local-Pi policy at
+     * prepare time so a later hot swap cannot resolve a new route's manual key against an older
+     * model request. Environment and local-Pi fallbacks are still read lazily for the captured
+     * route only.
      */
     public static final class RouteScopedCredentials implements CredentialResolver {
         private final Environment environment;
         private final RuntimeConfig route;
+        private final CredentialScope scope;
         private final Secret explicit;
         private final boolean readLocalPiAuth;
 
@@ -325,10 +486,12 @@ public final class DemoCredentialResolver implements CredentialResolver {
         private RouteScopedCredentials(
                 Environment environment,
                 RuntimeConfig route,
+                CredentialScope scope,
                 Secret explicit,
                 boolean readLocalPiAuth) {
             this.environment = environment;
             this.route = route;
+            this.scope = scope;
             this.explicit = explicit;
             this.readLocalPiAuth = readLocalPiAuth;
         }
@@ -356,12 +519,11 @@ public final class DemoCredentialResolver implements CredentialResolver {
         }
     }
 
-    /** Redacted secret holder; its diagnostic form is safe even if accidentally logged. */
-    private record Secret(String credentialId, String value) {
-        private static final Secret EMPTY = new Secret("", "");
+    /** Redacted secret holder bound to an exact credential scope; diagnostics stay safe. */
+    private record Secret(CredentialScope scope, String value) {
+        private static final Secret EMPTY = new Secret(null, "");
 
         private Secret {
-            Objects.requireNonNull(credentialId, "credentialId");
             Objects.requireNonNull(value, "value");
         }
 

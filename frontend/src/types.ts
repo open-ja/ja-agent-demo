@@ -280,6 +280,20 @@ export interface SessionDetail {
   streamEpoch?: string | null;
   /** Operation key of the currently accepted submission, used to confirm ambiguous retries. */
   activeOperationKey?: string | null;
+  /** Total number of nodes in the session tree (messages + tool calls + branches). */
+  nodeCount?: number;
+  /**
+   * Backend-provided eligible parent run ID for manual delegation: the active/suspended/latest
+   * non-cancelled run ID in the session. `null` only when the session has zero runs. Never
+   * infer this from `children[last]` — that can attach to a stale historical parent (P1-04).
+   */
+  eligibleParentRunId?: string | null;
+  /**
+   * Authoritative flag: true when the session has at least one run (any state, including
+   * cancelled). Used to distinguish "all runs cancelled" from "never started a conversation"
+   * in the delegation-disabled tooltip (DEMO-FRONTEND-R3 Fix 1).
+   */
+  hasRuns?: boolean;
 }
 
 /** Response from GET /sessions/{sessionId}/operations/{operationKey}. */
@@ -310,6 +324,14 @@ export interface SessionTree {
 export type ConfigMode = 'live' | 'demo';
 export type ConfigApi = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'demo-sim';
 
+/** Strict tool-execution mode union — invalid/unknown API values normalize safely to PARALLEL. */
+export type ToolExecutionMode = 'PARALLEL' | 'SEQUENTIAL';
+
+/** Normalizes an arbitrary API value into the strict ToolExecutionMode union (default PARALLEL). */
+export function normalizeToolExecutionMode(value: unknown): ToolExecutionMode {
+  return typeof value === 'string' && value.trim().toUpperCase() === 'SEQUENTIAL' ? 'SEQUENTIAL' : 'PARALLEL';
+}
+
 export interface AgentConfig {
   mode: ConfigMode;
   provider: string;
@@ -321,7 +343,7 @@ export interface AgentConfig {
   apiKeyMask: string;
   thinkingLevel: string;
   systemPrompt: string;
-  toolExecutionMode: string;
+  toolExecutionMode: ToolExecutionMode;
   maxTurns: number;
 }
 
@@ -333,7 +355,7 @@ export interface ConfigUpdate {
   endpoint: string;
   thinkingLevel: string;
   systemPrompt: string;
-  toolExecutionMode: string;
+  toolExecutionMode: ToolExecutionMode;
   maxTurns: number;
   apiKey?: string;
   clearApiKey?: boolean;

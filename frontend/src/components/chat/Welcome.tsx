@@ -17,6 +17,8 @@ export interface WelcomePromptOptions {
   outputContractId?: string | null;
   outputStrategy?: string;
   files?: File[];
+  /** P1-04: Welcome quick cards are always shortcut submissions. */
+  source?: 'composer' | 'shortcut';
 }
 
 interface WelcomeProps {
@@ -41,10 +43,10 @@ const ACCEPTED_ATTACHMENTS = 'image/png,image/jpeg,image/webp,image/gif,applicat
 const promptCards: PromptCard[] = [
   {
     id: 'hitl',
-    eyebrow: 'HITL 人工审批',
+    eyebrow: '人工审批',
     title: '单笔退款审批',
     description: '工具在人工批准前保持零副作用；批准或拒绝后查看真实执行结果。',
-    prompt: '演示一笔退款审批，核对订单 ORD-20261221-1024 并申请退款',
+    prompt: '演示一笔退款审批：核对订单 ORD-20261221-1024 库存，并按金额 128 元、原因「商品运输破损」提交退款审批',
     icon: ShieldCheck,
     tone: 'bg-warning/10 text-warning',
   },
@@ -52,8 +54,8 @@ const promptCards: PromptCard[] = [
     id: 'batch',
     eyebrow: '混合批量审批',
     title: '多工具批量审批',
-    description: '库存查询与两笔退款同批冻结，逐项决策后按原始顺序落盘。',
-    prompt: '批量处理两笔退款：检查库存并对 ORD-1024 与 ORD-1025 分别提交退款审批',
+    description: '库存查询与两笔退款同批提交，逐项决策后按原始顺序执行。',
+    prompt: '批量处理两笔退款：先核对 ORD-1024（金额 128 元，原因「商品运输破损」）与 ORD-1025（金额 68 元，原因「重复下单」）的库存，再分别提交退款审批',
     icon: Layers3,
     tone: 'bg-amber-500/10 text-warning',
   },
@@ -61,7 +63,7 @@ const promptCards: PromptCard[] = [
     id: 'structured',
     eyebrow: '强类型结构化输出',
     title: '事件分析报告',
-    description: '选择 incident_report_v1 合同，经 JSON Schema 与 Java Record 双重校验。',
+    description: '选择结构化输出模板，自动完成格式与字段校验，结果可直接用于下游系统。',
     prompt: '分析订单系统近期偶发超时并输出事件分析报告',
     icon: Braces,
     tone: 'bg-success/10 text-success',
@@ -93,7 +95,6 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
     selectedSessionId,
     attachments,
     outputContracts,
-    setSelectedOutputContract,
     isRunning,
     isWaitingApproval,
   } = useStudio();
@@ -111,12 +112,15 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
 
   function handleCardClick(card: PromptCard): void {
     if (locked) return;
+    // P1-04: ALL Welcome quick cards are shortcut submissions — they never consume the
+    // composer's staged attachments, never clear the unsent draft, and never overwrite the
+    // user's session contract selection. Contract overrides are passed per-submission only.
     if (card.id === 'multimodal') {
       if (staged.length > 0) {
-        setSelectedOutputContract(null);
         onPrompt(card.prompt, {
           files: staged.map((item) => item.file),
           outputContractId: null,
+          source: 'shortcut',
         });
       } else {
         fileInputRef.current?.click();
@@ -124,15 +128,14 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
       return;
     }
     if (card.id === 'structured') {
-      setSelectedOutputContract(structuredContractId, 'AUTO');
       onPrompt(card.prompt, {
         outputContractId: structuredContractId,
         outputStrategy: 'AUTO',
+        source: 'shortcut',
       });
       return;
     }
-    setSelectedOutputContract(null);
-    onPrompt(card.prompt, { outputContractId: null });
+    onPrompt(card.prompt, { outputContractId: null, source: 'shortcut' });
   }
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>): void {
@@ -151,7 +154,7 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
           <BrandMark className="h-12 w-12 rounded-2xl shadow-soft [&>svg]:h-8 [&>svg]:w-8" />
           <div>
             <div className="mb-2 inline-flex items-center rounded-full border border-line bg-surface/80 px-2.5 py-1 font-mono text-[10px] tracking-wide text-muted shadow-sm">
-              JAVA 21 · AGENT RUNTIME · PHASE 8
+              JAVA 21 · AGENT RUNTIME
             </div>
             <h1 className="text-balance text-[28px] font-semibold leading-tight tracking-[-0.035em] text-ink sm:text-[34px]">从一个问题，开始探索。</h1>
             <p className="text-pretty mt-2 max-w-xl text-sm leading-6 text-muted">

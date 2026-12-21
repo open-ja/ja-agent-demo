@@ -15,7 +15,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.env.MockEnvironment;
 
 /**
- * Offline security tests for route-bound manual, environment, and local-Pi credential priority.
+ * Offline security tests for route-bound manual, environment, and exact-origin Pi fallbacks.
  *
  * @author kongweiguang
  */
@@ -116,7 +116,7 @@ class DemoCredentialResolverTest {
         assertThat(prepared.status().toString()).doesNotContain(MANUAL_KEY, secondKey);
     }
 
-    /** Verifies feature-flag, loopback, provider-baseUrl, and remote-endpoint restrictions. */
+    /** Verifies feature-flag, exact-origin, provider-baseUrl, and remote-endpoint restrictions. */
     @Test
     void localPiFallbackRejectsRemoteRoutesAndRemoteProviderDefinitions() throws IOException {
         writeModelsJson(LOCAL_ENDPOINT);
@@ -140,12 +140,352 @@ class DemoCredentialResolverTest {
         assertThat(resolver.status(local).hasApiKey()).isFalse();
     }
 
+    /**
+     * Verifies that changing the endpoint origin without supplying a new explicit API key
+     * invalidates the previous origin's manual credential instead of silently forwarding it.
+     */
+    @Test
+    void changingEndpointOriginInvalidatesOldManualCredential() {
+        MockEnvironment environment = new MockEnvironment();
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig originA = config("http://127.0.0.1:3425/v1");
+        RuntimeConfig originB = config("http://127.0.0.1:4525/v1");
+
+        // Store a manual credential bound to origin A.
+        resolver.bind(originA, MANUAL_KEY, false);
+        assertThat(resolver.resolve(originA.credentialId())).contains(MANUAL_KEY);
+
+        // Switch to origin B without supplying a new key: the old credential must NOT be reused.
+        DemoCredentialResolver.RouteScopedCredentials prepared =
+                resolver.prepare(originB, null, false);
+        resolver.commit(prepared);
+
+        assertThat(resolver.resolve(originB.credentialId())).isEmpty();
+        assertThat(resolver.status(originB).apiKeySource()).isEqualTo("none");
+
+        // Supplying an explicit key for origin B works and is bound to origin B.
+        String newKey = "sk-test-new-origin-not-real-0007";
+        resolver.bind(originB, newKey, false);
+        assertThat(resolver.resolve(originB.credentialId())).contains(newKey);
+
+        // Switching back to origin A without a key must not resurrect origin A's old credential.
+        DemoCredentialResolver.RouteScopedCredentials backToA =
+                resolver.prepare(originA, null, false);
+        resolver.commit(backToA);
+        assertThat(resolver.resolve(originA.credentialId())).isEmpty();
+    }
+
+    /**
+     * Verifies that environment-variable fallback never leaks a vendor secret (for example
+     * OPENAI_API_KEY) to an arbitrary custom OpenAI-compatible gateway origin.
+     */
+    @Test
+    void envFallbackRefusesToLeakSecretsToArbitraryCustomEndpoints() {
+        MockEnvironment environment = new MockEnvironment();
+        environment.setProperty("OPENAI_API_KEY", OPENAI_KEY);
+        environment.setProperty("DEEPSEEK_API_KEY", "sk-test-deepseek-not-real-0008");
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        // Arbitrary custom gateway: no env secret may be sent.
+        RuntimeConfig customGateway = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "openai",
+                "openai-completions",
+                "gpt-4.1-mini",
+                "https://evil-gateway.example.com/v1/chat/completions",
+                ThinkingLevel.HIGH,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "OPENAI_API_KEY");
+        resolver.useRoute(customGateway);
+        assertThat(resolver.resolve(customGateway.credentialId())).isEmpty();
+        assertThat(resolver.status(customGateway).hasApiKey()).isFalse();
+
+        // Trusted canonical OpenAI origin: env fallback is allowed.
+        RuntimeConfig officialOpenAi = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "openai",
+                "openai-completions",
+                "gpt-4.1-mini",
+                "https://api.openai.com/v1/chat/completions",
+                ThinkingLevel.HIGH,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "OPENAI_API_KEY");
+        resolver.useRoute(officialOpenAi);
+        assertThat(resolver.resolve(officialOpenAi.credentialId())).contains(OPENAI_KEY);
+
+        // Trusted canonical DeepSeek origin: DeepSeek key is allowed, OpenAI key is not leaked.
+        RuntimeConfig officialDeepSeek = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "deepseek",
+                "openai-completions",
+                "deepseek-chat",
+                "https://api.deepseek.com/chat/completions",
+                ThinkingLevel.HIGH,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "DEEPSEEK_API_KEY");
+        resolver.useRoute(officialDeepSeek);
+        assertThat(resolver.resolve(officialDeepSeek.credentialId()))
+                .contains("sk-test-deepseek-not-real-0008");
+
+        // A custom DeepSeek-compatible gateway on a non-canonical host gets nothing.
+        RuntimeConfig customDeepSeekGateway = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "deepseek",
+                "openai-completions",
+                "deepseek-chat",
+                "https://my-proxy.example.com/chat/completions",
+                ThinkingLevel.HIGH,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "DEEPSEEK_API_KEY");
+        resolver.useRoute(customDeepSeekGateway);
+        assertThat(resolver.resolve(customDeepSeekGateway.credentialId())).isEmpty();
+    }
+
+    /**
+     * P1-02A: Same origin + different API (openai-completions -> openai-responses) drops the
+     * previous manual key because the CredentialScope changed.
+     */
+    @Test
+    void sameOriginDifferentApiDropsPreviousManualKey() {
+        MockEnvironment environment = new MockEnvironment();
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig completions = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE, "openai", "openai-completions", "gpt-4.1-mini",
+                "https://api.openai.com/v1/chat/completions",
+                ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
+                12, "OPENAI_API_KEY");
+        RuntimeConfig responses = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE, "openai", "openai-responses", "gpt-4.1-mini",
+                "https://api.openai.com/v1/responses",
+                ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
+                12, "OPENAI_API_KEY");
+
+        resolver.bind(completions, MANUAL_KEY, false);
+        assertThat(resolver.resolve(completions.credentialId())).contains(MANUAL_KEY);
+
+        // Switch API on the same origin without a new key: the old manual key must be dropped.
+        DemoCredentialResolver.RouteScopedCredentials prepared =
+                resolver.prepare(responses, null, false);
+        resolver.commit(prepared);
+        assertThat(prepared.status().apiKeySource()).isNotEqualTo("manual");
+        assertThat(resolver.resolve(responses.credentialId())).isEmpty();
+    }
+
+    /**
+     * P1-02A: Same origin + different provider drops the previous manual key because the
+     * CredentialScope changed.
+     */
+    @Test
+    void sameOriginDifferentProviderDropsPreviousManualKey() {
+        MockEnvironment environment = new MockEnvironment();
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig openai = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE, "openai", "openai-completions", "gpt-4.1-mini",
+                "https://api.openai.com/v1/chat/completions",
+                ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
+                12, "OPENAI_API_KEY");
+        RuntimeConfig customProvider = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE, "my-custom-provider", "openai-completions", "gpt-4.1-mini",
+                "https://api.openai.com/v1/chat/completions",
+                ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
+                12, "OPENAI_API_KEY");
+
+        resolver.bind(openai, MANUAL_KEY, false);
+        assertThat(resolver.resolve(openai.credentialId())).contains(MANUAL_KEY);
+
+        DemoCredentialResolver.RouteScopedCredentials prepared =
+                resolver.prepare(customProvider, null, false);
+        resolver.commit(prepared);
+        assertThat(prepared.status().apiKeySource()).isNotEqualTo("manual");
+    }
+
+    /**
+     * P1-02B: Arbitrary loopback port (http://127.0.0.1:9999/v1) NEVER receives env fallback OR
+     * local Pi credentials.
+     */
+    @Test
+    void arbitraryLoopbackPortNeverReceivesEnvOrLocalPiCredentials() throws IOException {
+        writeModelsJson(LOCAL_ENDPOINT);
+        MockEnvironment environment = new MockEnvironment();
+        environment.setProperty("OPENAI_API_KEY", OPENAI_KEY);
+        environment.setProperty("MAGPIE_API_KEY", MAGPIE_KEY);
+        environment.setProperty("JA_LLM_API_KEY", UNIVERSAL_KEY);
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig arbitraryPort = config("http://127.0.0.1:9999/v1");
+        resolver.useRoute(arbitraryPort);
+
+        assertThat(resolver.resolve(arbitraryPort.credentialId())).isEmpty();
+        assertThat(resolver.status(arbitraryPort).hasApiKey()).isFalse();
+        assertThat(resolver.status(arbitraryPort).apiKeySource()).isEqualTo("none");
+    }
+
+    /**
+     * P1-02B: Arbitrary port on the OpenAI host (https://api.openai.com:8443/v1) NEVER receives
+     * env fallback credentials.
+     */
+    @Test
+    void arbitraryPortOnOpenAiHostNeverReceivesEnvCredentials() {
+        MockEnvironment environment = new MockEnvironment();
+        environment.setProperty("OPENAI_API_KEY", OPENAI_KEY);
+        environment.setProperty("JA_LLM_API_KEY", UNIVERSAL_KEY);
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig arbitraryPort = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE, "openai", "openai-completions", "gpt-4.1-mini",
+                "https://api.openai.com:8443/v1/chat/completions",
+                ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
+                12, "OPENAI_API_KEY");
+        resolver.useRoute(arbitraryPort);
+
+        assertThat(resolver.resolve(arbitraryPort.credentialId())).isEmpty();
+        assertThat(resolver.status(arbitraryPort).hasApiKey()).isFalse();
+    }
+
+    /**
+     * Fix #6: {@code credentialId} case is preserved exactly in {@link CredentialScope}; a
+     * manual secret stored under {@code MAGPIE_API_KEY} must NOT match a route whose
+     * credential id differs only by case (for example {@code magpie_api_key}).
+     */
+    @Test
+    void credentialIdCaseIsPreservedAndMismatchedCaseFailsMatch() {
+        MockEnvironment environment = new MockEnvironment();
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig upperRoute = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE, "magpie", "openai-completions",
+                RuntimeConfig.DEFAULT_MAGPIE_MODEL, LOCAL_ENDPOINT,
+                ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
+                12, "MAGPIE_API_KEY");
+        resolver.bind(upperRoute, MANUAL_KEY, false);
+        assertThat(resolver.resolve("MAGPIE_API_KEY")).contains(MANUAL_KEY);
+
+        // Same route but credential id in a different case: the manual secret must NOT match.
+        RuntimeConfig lowerRoute = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE, "magpie", "openai-completions",
+                RuntimeConfig.DEFAULT_MAGPIE_MODEL, LOCAL_ENDPOINT,
+                ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
+                12, "magpie_api_key");
+        resolver.useRoute(lowerRoute);
+        assertThat(resolver.resolve("magpie_api_key")).isEmpty();
+        assertThat(resolver.status(lowerRoute).apiKeySource()).isNotEqualTo("manual");
+
+        // CredentialScope itself preserves case.
+        CredentialScope upper = CredentialScope.of(upperRoute, "http://127.0.0.1:3425");
+        CredentialScope lower = CredentialScope.of(lowerRoute, "http://127.0.0.1:3425");
+        assertThat(upper.credentialId()).isEqualTo("MAGPIE_API_KEY");
+        assertThat(lower.credentialId()).isEqualTo("magpie_api_key");
+        assertThat(upper.matches(lower)).isFalse();
+    }
+
+    /**
+     * Fix #6: {@code http://localhost:3425/v1} does NOT equal the configured
+     * {@code http://127.0.0.1:3425/v1}. There is no implicit hostname alias, so the localhost
+     * route receives zero env fallback and zero local Pi fallback.
+     */
+    @Test
+    void localhostOriginDoesNotMatchConfiguredLoopbackOrigin() throws IOException {
+        writeModelsJson(LOCAL_ENDPOINT);
+        MockEnvironment environment = new MockEnvironment();
+        environment.setProperty("OPENAI_API_KEY", OPENAI_KEY);
+        environment.setProperty("MAGPIE_API_KEY", MAGPIE_KEY);
+        environment.setProperty("JA_LLM_API_KEY", UNIVERSAL_KEY);
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig localhostRoute = config("http://localhost:3425/v1");
+        resolver.useRoute(localhostRoute);
+
+        assertThat(resolver.resolve(localhostRoute.credentialId())).isEmpty();
+        assertThat(resolver.status(localhostRoute).hasApiKey()).isFalse();
+        assertThat(resolver.status(localhostRoute).apiKeySource()).isEqualTo("none");
+
+        // The exact configured origin still works.
+        RuntimeConfig exactRoute = config(LOCAL_ENDPOINT);
+        resolver.useRoute(exactRoute);
+        assertThat(resolver.resolve(exactRoute.credentialId())).isNotEmpty();
+    }
+
+    /**
+     * Fix #6: a local Pi {@code baseUrl} whose normalized origin differs from the requested
+     * route's origin is rejected — the Pi credential must only be used when the Pi provider
+     * entry's origin exactly equals the requested route origin.
+     */
+    @Test
+    void localPiBaseUrlWithDifferentOriginThanRouteIsRejected() throws IOException {
+        // Pi config points at a DIFFERENT origin than the route the caller requested.
+        writeModelsJson("http://127.0.0.1:9999/v1");
+        MockEnvironment environment = new MockEnvironment();
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig route = config(LOCAL_ENDPOINT);
+        resolver.useRoute(route);
+
+        assertThat(resolver.resolve(route.credentialId())).isEmpty();
+        assertThat(resolver.status(route).hasApiKey()).isFalse();
+        assertThat(resolver.status(route).apiKeySource()).isEqualTo("none");
+    }
+
+    /**
+     * Fix #6: an apiKey without a usable provider baseUrl must never leak through local Pi
+     * fallback, even when the requested route itself has a trusted local origin.
+     */
+    @Test
+    void localPiFallbackRejectsMissingOrBlankBaseUrl() throws IOException {
+        MockEnvironment environment = new MockEnvironment();
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+        RuntimeConfig route = config(LOCAL_ENDPOINT);
+        resolver.useRoute(route);
+
+        writeModelsJsonDocument("{\"providers\":{\"magpie\":{\"apiKey\":\""
+                + LOCAL_KEY + "\"}}}");
+        assertThat(resolver.resolve(route.credentialId())).isEmpty();
+        assertThat(resolver.status(route).hasApiKey()).isFalse();
+
+        writeModelsJson("   ");
+        assertThat(resolver.resolve(route.credentialId())).isEmpty();
+        assertThat(resolver.status(route).apiKeySource()).isEqualTo("none");
+    }
+
+    /**
+     * Fix #6: supplying a manual key under a {@code credentialId} that does not match the
+     * target route scope's credential id is rejected instead of silently binding under the
+     * wrong id.
+     */
+    @Test
+    void explicitCredentialIdMismatchWithRouteScopeIsRejected() {
+        MockEnvironment environment = new MockEnvironment();
+        DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
+
+        RuntimeConfig route = config(LOCAL_ENDPOINT);
+        resolver.useRoute(route);
+
+        // route.credentialId() is "MAGPIE_API_KEY"; supplying a key under a different id must fail.
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> resolver.configure("WRONG_CREDENTIAL_ID", MANUAL_KEY, false))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     /** Writes only a fictitious credential fixture beneath the isolated temporary home. */
     private void writeModelsJson(String baseUrl) throws IOException {
+        writeModelsJsonDocument("{\"providers\":{\"magpie\":{\"baseUrl\":\"" + baseUrl
+                + "\",\"apiKey\":\"" + LOCAL_KEY + "\"}}}");
+    }
+
+    /** Writes a raw fictitious Pi document for malformed or incomplete provider fixtures. */
+    private void writeModelsJsonDocument(String json) throws IOException {
         Path directory = temporaryHome.resolve(".pi").resolve("agent");
         Files.createDirectories(directory);
-        String json = "{\"providers\":{\"magpie\":{\"baseUrl\":\"" + baseUrl
-                + "\",\"apiKey\":\"" + LOCAL_KEY + "\"}}}";
         Files.writeString(directory.resolve("models.json"), json);
     }
 

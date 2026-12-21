@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import type { SetStateAction } from 'react';
 import { api, errorMessage, errorTitle } from '../lib/api';
 import { storageGet, storageSet } from '../lib/utils';
-import type { ApprovalBatch, SessionDetail, SessionSummary, SessionTree } from '../types';
+import type { SessionDetail, SessionSummary, SessionTree } from '../types';
 import { useToast } from '../components/ui/ToastProvider';
+import { GenerationGuard, mergeDetailIntoSummary } from './catalogGuards.ts';
 
 interface CatalogOptions {
   /** streamEpoch is forwarded so recovery never drops the authoritative SSE epoch (P1-03). */
@@ -11,12 +12,6 @@ interface CatalogOptions {
   getActiveRun: (sessionId: string) => string | null;
   onClearStream: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
-}
-
-/** Counts unresolved items so a batch with already-resolved cards stops blocking the composer. */
-function pendingApprovalCount(batch: ApprovalBatch | null | undefined): number {
-  if (!batch || !Array.isArray(batch.approvals)) return 0;
-  return batch.approvals.filter((item) => item.status === 'PENDING').length;
 }
 
 function normalizeSummary(summary: SessionSummary): SessionSummary {
@@ -37,31 +32,11 @@ function normalizeDetail(detail: SessionDetail): SessionDetail {
     runState: detail.runState ?? null,
     pendingApproval: detail.pendingApproval ?? null,
     streamEpoch: detail.streamEpoch ?? null,
+    eligibleParentRunId: detail.eligibleParentRunId ?? null,
+    hasRuns: detail.hasRuns ?? false,
     messages: Array.isArray(detail.messages) ? detail.messages : [],
     children: Array.isArray(detail.children) ? detail.children : [],
   };
-}
-
-/**
- * Keeps the sidebar summary in lockstep with authoritative session detail:
- * active/suspended run slots, version guard and pending approval count.
- */
-function mergeDetailIntoSummary(summary: SessionSummary, detail: SessionDetail): SessionSummary {
-  const next: SessionSummary = {
-    ...summary,
-    title: detail.title ?? summary.title,
-    version: typeof detail.version === 'number' ? detail.version : summary.version,
-    tipEntryId: detail.tipEntryId ?? summary.tipEntryId,
-    activeRunId: detail.activeRunId ?? null,
-    // P2-02: explicit `suspendedRunId: null` in detail is a CLEARING instruction, not a
-    // "fall back to summary" hint. Use `'suspendedRunId' in detail` to distinguish.
-    suspendedRunId: 'suspendedRunId' in detail ? detail.suspendedRunId ?? null : summary.suspendedRunId ?? null,
-    runState: detail.runState ?? summary.runState ?? null,
-  };
-  if (detail.pendingApproval !== undefined) {
-    next.pendingApprovalCount = pendingApprovalCount(detail.pendingApproval);
-  }
-  return next;
 }
 
 /** Session catalog owns history, selection and branch/compact commands, not ephemeral SSE frames. */
@@ -85,7 +60,7 @@ export function useSessionCatalog(options: CatalogOptions) {
   const loadSequenceRef = useRef<Record<string, number>>({});
   const appliedSequenceRef = useRef<Record<string, number>>({});
   /** Monotonic generation for catalog-wide loads; stale responses are dropped (P1-06). */
-  const catalogSeqRef = useRef(0);
+  const catalogGuardRef = useRef(new GenerationGuard());
   optionsRef.current = options;
   selectedSessionIdRef.current = selectedSessionId;
 
@@ -120,17 +95,17 @@ export function useSessionCatalog(options: CatalogOptions) {
 
   /** Invalidates any in-flight catalog load so a stale response cannot overwrite newer state. */
   function invalidateCatalog(): void {
-    catalogSeqRef.current += 1;
+    catalogGuardRef.current.invalidate();
   }
 
   async function loadSessions(notify = false, background = false): Promise<SessionSummary[] | undefined> {
-    const seq = ++catalogSeqRef.current;
+    const seq = catalogGuardRef.current.begin();
     if (!background) setSessionsLoading(true);
     try {
       const result = await api.getSessions();
       if (!mountedRef.current) return result;
       // Drop stale responses: a newer loadSessions or a mutation has already been applied.
-      if (seq !== catalogSeqRef.current) return undefined;
+      if (catalogGuardRef.current.isStale(seq)) return undefined;
       const normalized = (Array.isArray(result) ? result : []).map(normalizeSummary);
       setSessions(() => normalized);
       setSessionsError(null);
@@ -140,13 +115,13 @@ export function useSessionCatalog(options: CatalogOptions) {
       }
       return normalized;
     } catch (error) {
-      if (mountedRef.current && seq === catalogSeqRef.current) {
+      if (mountedRef.current && !catalogGuardRef.current.isStale(seq)) {
         if (!background) setSessionsError(errorMessage(error));
         if (notify) notifyError(error);
       }
       return undefined;
     } finally {
-      if (mountedRef.current && !background && seq === catalogSeqRef.current) setSessionsLoading(false);
+      if (mountedRef.current && !background && !catalogGuardRef.current.isStale(seq)) setSessionsLoading(false);
     }
   }
 

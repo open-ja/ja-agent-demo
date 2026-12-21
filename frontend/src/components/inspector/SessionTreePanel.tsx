@@ -50,7 +50,7 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
           'group relative flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-wait disabled:opacity-60',
           isTip ? 'border-accent/25 bg-accent/[0.08]' : node.onActivePath ? 'border-transparent bg-accent/[0.035] hover:bg-accent/[0.07]' : 'border-transparent opacity-60 hover:bg-surface hover:opacity-100',
         )}
-        title={node.onActivePath ? '点击从此节点创建/切换分支' : '此节点不在当前活跃路径，点击切换分支'}
+        title={node.onActivePath ? '点击从此节点分叉继续探索' : '此节点不在当前活跃路径，点击切换到此分支'}
       >
         <span className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full ring-2 ring-surface', roleColors[node.role] ?? 'bg-faint', isTip && 'animate-soft-pulse')} />
         <span className="min-w-0 flex-1">
@@ -58,7 +58,7 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
             <RoleIcon className="h-3.5 w-3.5 shrink-0 text-faint" />
             <span className="text-[11px] font-medium text-muted">{roleLabel(node.role)}</span>
             <span className="font-mono text-[9px] text-faint">r{node.revision}</span>
-            {isTip && <span className="rounded bg-accent px-1.5 py-0.5 font-mono text-[9px] font-semibold text-white">tip</span>}
+            {isTip && <span className="rounded bg-accent px-1.5 py-0.5 font-mono text-[9px] font-semibold text-white">当前</span>}
             {branchingId === node.id && <LoaderCircle className="h-3 w-3 animate-spin text-accent" />}
           </span>
           <span className="mt-1 line-clamp-2 block text-[11px] leading-[1.55] text-muted group-hover:text-ink">{truncate(node.preview, 120) || '（空消息）'}</span>
@@ -96,7 +96,7 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
 
 /** Tree actions use the same branch/compact commands as the message canvas and header. */
 export function SessionTreePanel() {
-  const { tree, treeLoading, treeError, detail, isRunning, refreshTree, branchTo, compactSession, selectedSessionId } = useStudio();
+  const { tree, treeLoading, treeError, detail, isRunning, isWaitingApproval, refreshTree, branchTo, compactSession, selectedSessionId } = useStudio();
   const [branchingId, setBranchingId] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
   const childrenMap = useMemo(() => {
@@ -113,6 +113,12 @@ export function SessionTreePanel() {
   }, [tree]);
   const roots = childrenMap.get('__root__') ?? [];
   const tipEntryId = detail?.tipEntryId ?? tree?.tipEntryId ?? null;
+  /**
+   * P2: ONE shared eligibility check matching useSessionCatalog's `blockingRunForSession` —
+   * branch switching and manual compaction are both blocked while a run is executing OR
+   * suspended waiting for approval (WAITING_APPROVAL).
+   */
+  const actionsBlocked = isRunning || isWaitingApproval;
 
   async function handleSelect(entryId: string): Promise<void> {
     if (entryId === tipEntryId) return;
@@ -133,16 +139,16 @@ export function SessionTreePanel() {
         <div className="flex items-start gap-3">
           <div className="min-w-0 flex-1">
             <h3 className="text-xs font-semibold text-ink">分支与记忆路径</h3>
-            <p className="mt-1 text-[11px] leading-5 text-faint">点击历史节点调用 <code className="font-mono text-accent">/branch</code>，当前 tip 会高亮显示。</p>
+            <p className="mt-1 text-[11px] leading-5 text-faint">点击任意历史节点即可从该处分叉继续探索，当前活跃节点已高亮标记。</p>
           </div>
           <IconButton label="刷新会话树" onClick={() => void refreshTree()} disabled={!selectedSessionId || treeLoading}>
             <RefreshCw className={cn('h-4 w-4', treeLoading && 'animate-spin')} />
           </IconButton>
         </div>
-        <Button variant="soft" size="sm" className="mt-3 w-full" onClick={() => void handleCompact()} loading={compacting} disabled={!selectedSessionId || isRunning || compacting}>
+        <Button variant="soft" size="sm" className="mt-3 w-full" onClick={() => void handleCompact()} loading={compacting} disabled={!selectedSessionId || actionsBlocked || compacting}>
           {!compacting && <Archive className="h-3.5 w-3.5" />} 手动压缩上下文
         </Button>
-        {isRunning && <p className="mt-2 text-center text-[10px] text-warning">运行结束后可切换分支或压缩</p>}
+        {actionsBlocked && <p className="mt-2 text-center text-[10px] text-warning">{isWaitingApproval ? '等待审批决策完成后可切换分支或压缩' : '运行结束后可切换分支或压缩'}</p>}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
@@ -156,7 +162,7 @@ export function SessionTreePanel() {
         ) : roots.length ? (
           <div className="space-y-1.5">
             {roots.map((node) => (
-              <TreeBranch key={node.id} node={node} depth={0} childrenMap={childrenMap} tipEntryId={tipEntryId} branchingId={branchingId} disabled={isRunning} onSelect={(id) => void handleSelect(id)} />
+              <TreeBranch key={node.id} node={node} depth={0} childrenMap={childrenMap} tipEntryId={tipEntryId} branchingId={branchingId} disabled={actionsBlocked} onSelect={(id) => void handleSelect(id)} />
             ))}
           </div>
         ) : (

@@ -130,7 +130,7 @@ class DemoSimulatedProviderTest {
         assertThat(refund.name()).isEqualTo("refund_order");
         assertThat(refund.arguments().getString("orderId")).isEqualTo("ORD-20261221-1024");
         assertThat(refund.arguments().get("amount").toString()).contains("128");
-        assertThat(refund.arguments().getString("reason")).isEqualTo("Duplicate charge");
+        assertThat(refund.arguments().getString("reason")).isEqualTo("商品运输破损");
 
         List<Message> secondMessages = List.of(
                 UserMessage.text(prompt),
@@ -173,9 +173,9 @@ class DemoSimulatedProviderTest {
                 .containsExactly("check_inventory", "refund_order", "refund_order");
         assertThat(calls.get(0).arguments().getString("orderId")).isEqualTo("ORD-1024");
         assertThat(calls.get(1).arguments().getString("orderId")).isEqualTo("ORD-1024");
-        assertThat(calls.get(1).arguments().getString("reason")).isEqualTo("Duplicate charge");
+        assertThat(calls.get(1).arguments().getString("reason")).isEqualTo("商品运输破损");
         assertThat(calls.get(2).arguments().getString("orderId")).isEqualTo("ORD-1025");
-        assertThat(calls.get(2).arguments().getString("reason")).isEqualTo("Damaged package");
+        assertThat(calls.get(2).arguments().getString("reason")).isEqualTo("重复下单");
 
         List<Message> secondMessages = List.of(
                 UserMessage.text(prompt),

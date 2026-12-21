@@ -218,6 +218,51 @@ final class DemoViewMapper {
             Map<String, StructuredOutputView> structuredOutputs,
             String streamEpoch,
             String activeOperationKey) {
+        return detail(
+                session, activeRunId, suspendedRunId, runState, pendingApproval, children,
+                structuredOutputs, streamEpoch, activeOperationKey, null);
+    }
+
+    /**
+     * Maps one recovery-complete detail including the explicit eligible parent run for delegation.
+     *
+     * <p>The {@code eligibleParentRunId} is resolved atomically from the session run snapshot:
+     * active run first, then suspended run, then the latest non-cancelled durable run. It is null
+     * only when the session has never had any run, so manual child delegation always has a truthful
+     * parent target after any completed chat.
+     */
+    static SessionDetail detail(
+            AgentSession session,
+            String activeRunId,
+            String suspendedRunId,
+            String runState,
+            ApprovalBatchView pendingApproval,
+            List<ChildRunView> children,
+            Map<String, StructuredOutputView> structuredOutputs,
+            String streamEpoch,
+            String activeOperationKey,
+            String eligibleParentRunId) {
+        return detail(
+                session, activeRunId, suspendedRunId, runState, pendingApproval, children,
+                structuredOutputs, streamEpoch, activeOperationKey, eligibleParentRunId, false);
+    }
+
+    /**
+     * Maps one recovery-complete detail including eligible parent run and the {@code hasRuns}
+     * flag indicating whether the session has any live or durable run at all.
+     */
+    static SessionDetail detail(
+            AgentSession session,
+            String activeRunId,
+            String suspendedRunId,
+            String runState,
+            ApprovalBatchView pendingApproval,
+            List<ChildRunView> children,
+            Map<String, StructuredOutputView> structuredOutputs,
+            String streamEpoch,
+            String activeOperationKey,
+            String eligibleParentRunId,
+            boolean hasRuns) {
         SessionTree tree = session.tree();
         SessionSnapshot snapshot = tree.snapshot();
         Map<String, StructuredOutputView> outputs = structuredOutputs == null
@@ -237,7 +282,9 @@ final class DemoViewMapper {
                         .toList(),
                 children == null ? List.of() : List.copyOf(children),
                 streamEpoch,
-                activeOperationKey);
+                activeOperationKey,
+                eligibleParentRunId,
+                hasRuns);
     }
 
     /** Maps every appended node and marks exactly the current active path. */
@@ -442,7 +489,9 @@ final class DemoViewMapper {
             calls.add(new ToolCallView(
                     textField(block.get("id")),
                     textField(block.get("name")),
-                    arguments == null ? null : JsonViews.toJava(arguments)));
+                    arguments == null
+                            ? null
+                            : toPlainStringValue(JsonViews.toJava(arguments))));
         }
         return calls;
     }
@@ -625,14 +674,45 @@ final class DemoViewMapper {
         }
         if (converted instanceof Map<?, ?> map) {
             Map<String, Object> result = new LinkedHashMap<>();
-            map.forEach((key, item) -> result.put(String.valueOf(key), item));
+            map.forEach((key, item) -> result.put(String.valueOf(key), toPlainStringValue(item)));
             return result;
         }
         if (value instanceof String || value instanceof Number || value instanceof Boolean) {
             return null;
         }
-        return VALUE_MAPPER.convertValue(value, new TypeReference<LinkedHashMap<String, Object>>() {
-        });
+        Map<String, Object> mapped = VALUE_MAPPER.convertValue(
+                value, new TypeReference<LinkedHashMap<String, Object>>() {
+                });
+        if (mapped == null) {
+            return null;
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        mapped.forEach((key, item) -> result.put(key, toPlainStringValue(item)));
+        return result;
+    }
+
+    /**
+     * Recursively converts {@link BigDecimal} values to plain decimal strings.
+     *
+     * <p>Monetary fields must never cross the API boundary as JSON numbers because JavaScript
+     * {@code JSON.parse()} loses precision on large decimals. Nested maps and lists are processed
+     * recursively so every {@code BigDecimal} at any depth becomes a {@code toPlainString()} value.
+     */
+    private static Object toPlainStringValue(Object value) {
+        if (value instanceof java.math.BigDecimal decimal) {
+            return decimal.toPlainString();
+        }
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> result = new LinkedHashMap<>();
+            map.forEach((key, item) -> result.put(String.valueOf(key), toPlainStringValue(item)));
+            return result;
+        }
+        if (value instanceof List<?> list) {
+            List<Object> result = new ArrayList<>(list.size());
+            list.forEach(item -> result.add(toPlainStringValue(item)));
+            return result;
+        }
+        return value;
     }
 
     /** Encodes one URL path segment without changing ordinary identifiers. */

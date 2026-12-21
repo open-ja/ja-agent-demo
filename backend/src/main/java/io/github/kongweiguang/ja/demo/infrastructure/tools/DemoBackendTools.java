@@ -328,6 +328,11 @@ public class DemoBackendTools {
      * <p>The tool is declared non-read-only and non-concurrency-safe with {@code requiresApproval},
      * so the framework's preflight suspends the batch before this method can run. Only an approved
      * resume invokes the method; denied or expired approvals leave the ledger untouched.
+     *
+     * <p>Amounts are validated by the single authoritative {@link
+     * DemoRefundLedger#validateAndNormalizeAmount(BigDecimal)} both by the pre-approval guardrail
+     * and again here at the execution boundary. The persisted {@code refundId} is always returned
+     * so idempotent replays and concurrent calls observe the same stable identifier.
      */
     @JaTool(
             name = "refund_order",
@@ -337,22 +342,20 @@ public class DemoBackendTools {
             requiresApproval = true)
     public Map<String, Object> refundOrder(
             @JaParam(description = "Order identifier such as ORD-20261221-1024") String orderId,
-            @JaParam(description = "Refund amount in CNY") BigDecimal amount,
+            @JaParam(description = "Refund amount in CNY, at most 2 decimal places") BigDecimal amount,
             @JaParam(description = "Refund reason") String reason,
             ToolCallContext context) {
         if (orderId == null || orderId.isBlank()) {
             throw JaException.invalidArgument("orderId must not be blank");
         }
-        if (amount == null || amount.signum() <= 0) {
-            throw JaException.invalidArgument("amount must be positive");
-        }
+        BigDecimal normalizedAmount = DemoRefundLedger.validateAndNormalizeAmount(amount);
         if (reason == null || reason.isBlank()) {
             throw JaException.invalidArgument("reason must not be blank");
         }
         DemoRefundLedger.RefundRecord record = context == null
-                ? refundLedger.record(orderId, amount, reason)
+                ? refundLedger.record(orderId, normalizedAmount, reason)
                 : refundLedger.record(
-                        context.sessionId(), context.toolCallId(), orderId, amount, reason);
+                        context.sessionId(), context.toolCallId(), orderId, normalizedAmount, reason);
         int orderCount = refundLedger.countForOrder(record.orderId());
         int totalCount = refundLedger.totalCount();
         Map<String, Object> result = new LinkedHashMap<>();
@@ -360,13 +363,46 @@ public class DemoBackendTools {
         result.put("orderId", record.orderId());
         result.put("amount", record.amount());
         result.put("reason", record.reason());
-        result.put("refundId", "RF-" + record.orderId() + "-" + orderCount);
+        result.put("refundId", record.refundId());
         result.put("timestamp", record.timestamp().toString());
         result.put("ledgerCountForOrder", orderCount);
         result.put("totalLedgerCount", totalCount);
         result.put("message", "Refund recorded for order " + record.orderId()
                 + " (CNY " + record.amount().toPlainString() + ")");
         return result;
+    }
+
+    /**
+     * Parses an exact CNY refund amount from a raw tool-argument JSON value.
+     *
+     * <p>The raw text is preserved so {@code 12.340} keeps {@code scale == 3} and is rejected by
+     * {@link DemoRefundLedger#validateAndNormalizeAmount(BigDecimal)} before any approval batch is
+     * created. Both JSON numbers and JSON strings are accepted; parsing never goes through {@code
+     * double}.
+     *
+     * @param value raw JSON value from the tool arguments
+     * @return the exact BigDecimal, or null when the value is absent or not numeric
+     * @throws JaException when the text is present but not parseable as a decimal
+     */
+    public static BigDecimal parseExactAmount(io.github.kongweiguang.ja.ai.domain.json.JsonValue value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof io.github.kongweiguang.ja.ai.domain.json.JsonNumber number) {
+            return number.value();
+        }
+        if (value instanceof io.github.kongweiguang.ja.ai.domain.json.JsonString string) {
+            String text = string.value();
+            if (text == null || text.isBlank()) {
+                return null;
+            }
+            try {
+                return new BigDecimal(text.trim());
+            } catch (NumberFormatException error) {
+                throw JaException.invalidArgument("amount must be a numeric CNY value");
+            }
+        }
+        return null;
     }
 
     /**

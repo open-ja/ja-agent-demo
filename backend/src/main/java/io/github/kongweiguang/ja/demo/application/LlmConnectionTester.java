@@ -5,6 +5,7 @@ import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
+import io.github.kongweiguang.ja.ai.domain.model.StopReason;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
@@ -30,6 +31,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class LlmConnectionTester {
     private static final int MAX_REPLY_CODE_POINTS = 500;
+    private static final int PROBE_MAX_TOKENS = 64;
 
     private final DemoRuntimeManager manager;
     private final DemoProperties properties;
@@ -69,14 +71,14 @@ public class LlmConnectionTester {
         if (configuredTimeout == null || configuredTimeout.isZero() || configuredTimeout.isNegative()) {
             throw new IllegalArgumentException("ja.demo.connection-test-timeout must be positive");
         }
-        ModelRef model = RuntimeRouteFactory.modelRef(config);
+        ModelRef model = RuntimeRouteFactory.modelRef(config, properties);
         CompletionRequest request = CompletionRequest.builder()
                 .model(model)
                 .systemPrompt("Connectivity probe only. Reply with exactly OK.")
                 .addMessage(UserMessage.text("Reply with exactly OK."))
                 .thinkingLevel(ThinkingLevel.OFF)
                 .temperature(0.0)
-                .maxTokens(32)
+                .maxTokens(PROBE_MAX_TOKENS)
                 .metadata("purpose", "connection-test")
                 .build();
 
@@ -88,13 +90,7 @@ public class LlmConnectionTester {
                 AssistantMessage response = stream.result()
                         .toCompletableFuture()
                         .get(configuredTimeout.toMillis(), TimeUnit.MILLISECONDS);
-                String text = response.text();
-                return new Result(
-                        true,
-                        elapsedMillis(started),
-                        config.model(),
-                        clip(text == null || text.isBlank() ? "(empty response)" : text),
-                        null);
+                return evaluateResponse(started, config, response);
             }
         } catch (TimeoutException error) {
             return failure(started, config, "Connection probe timed out");
@@ -106,6 +102,42 @@ public class LlmConnectionTester {
         } catch (RuntimeException error) {
             return failure(started, config, safeError(error));
         }
+    }
+
+    /**
+     * Evaluates a probe response for truthful success: visible text must be non-blank and the stop
+     * reason must be a normal completion.
+     *
+     * <p>A reasoning-only, truncated, or empty completion is reported as a failure with a diagnostic
+     * that names the tested capability ({@code chat-completion}) and the observed stop reason, so
+     * the UI never shows a misleading green check for an unusable model response.
+     */
+    private static Result evaluateResponse(
+            long started, RuntimeConfig config, AssistantMessage response) {
+        String text = response.text();
+        StopReason stopReason = response.stopReason();
+        boolean hasVisibleText = text != null && !text.isBlank();
+        boolean normalStop = stopReason == StopReason.STOP;
+
+        if (hasVisibleText && normalStop) {
+            return new Result(
+                    true,
+                    elapsedMillis(started),
+                    config.model(),
+                    clip(text),
+                    null);
+        }
+
+        String diagnostic = "chat-completion probe returned no usable visible text"
+                + " (stopReason=" + stopReason
+                + ", visibleText=" + (hasVisibleText ? "present" : "empty")
+                + ")";
+        return new Result(
+                false,
+                elapsedMillis(started),
+                config.model(),
+                hasVisibleText ? clip(text) : null,
+                diagnostic);
     }
 
     /** Converts a failure to a result while preserving the actual elapsed observation window. */

@@ -277,6 +277,9 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                             onChange={(event) => setRenameValue(event.target.value)}
                             onBlur={() => { if (!cancelRenameRef.current) void commitRename(); else cancelRenameRef.current = false; }}
                             onKeyDown={(event) => {
+                              // P2: guard IME composition so confirming Chinese pinyin via Enter
+                              // never prematurely commits the rename (matches Composer/ApprovalCard).
+                              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                               if (event.key === 'Enter') { event.preventDefault(); void commitRename(); }
                               if (event.key === 'Escape') { event.preventDefault(); cancelRenameRef.current = true; setRenamingId(null); }
                             }}

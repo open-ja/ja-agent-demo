@@ -224,6 +224,125 @@ class DemoBackendToolsTest {
         assertThat(ledger.totalCount()).isZero();
     }
 
+    /**
+     * Verifies CNY monetary precision: sub-cent and over-precision amounts are rejected before
+     * any ledger write, while whole and one-decimal amounts normalize to exact 2-decimal values.
+     */
+    @Test
+    void refundOrderEnforcesCnyTwoDecimalPrecision() {
+        DemoRefundLedger ledger = new DemoRefundLedger();
+        DemoBackendTools tools = new DemoBackendTools(null, ledger);
+
+        // Sub-cent and over-precision amounts are rejected with zero ledger writes.
+        assertThatThrownBy(() -> tools.refundOrder("ORD-1", new BigDecimal("12.345"), "reason"))
+                .hasMessageContaining("2 decimal places");
+        assertThatThrownBy(() -> tools.refundOrder("ORD-1", new BigDecimal("0.001"), "reason"))
+                .hasMessageContaining("2 decimal places");
+        assertThatThrownBy(() -> tools.refundOrder("ORD-1", new BigDecimal("1000001.00"), "reason"))
+                .hasMessageContaining("must not exceed");
+        assertThatThrownBy(() -> tools.refundOrder("ORD-1", new BigDecimal("-5.00"), "reason"))
+                .hasMessageContaining("positive");
+        assertThat(ledger.totalCount()).isZero();
+
+        // Valid amounts normalize to exact 2-decimal values.
+        Map<String, Object> whole = tools.refundOrder("ORD-2", new BigDecimal("128"), "reason");
+        assertThat(whole.get("amount")).isEqualTo(new BigDecimal("128.00"));
+        assertThat(ledger.records().get(0).amount()).isEqualTo(new BigDecimal("128.00"));
+        assertThat(ledger.records().get(0).amount().scale()).isEqualTo(2);
+
+        Map<String, Object> oneDecimal = tools.refundOrder("ORD-3", new BigDecimal("128.5"), "reason");
+        assertThat(oneDecimal.get("amount")).isEqualTo(new BigDecimal("128.50"));
+        assertThat(ledger.records().get(1).amount()).isEqualTo(new BigDecimal("128.50"));
+        assertThat(ledger.records().get(1).amount().scale()).isEqualTo(2);
+
+        Map<String, Object> twoDecimal = tools.refundOrder("ORD-4", new BigDecimal("128.50"), "reason");
+        assertThat(twoDecimal.get("amount")).isEqualTo(new BigDecimal("128.50"));
+        assertThat(ledger.records().get(2).amount()).isEqualTo(new BigDecimal("128.50"));
+        assertThat(ledger.totalCount()).isEqualTo(3);
+    }
+
+    /**
+     * Verifies stable persisted refund identifiers: replaying an earlier refund after another
+     * refund occurred returns the original refundId, and concurrent distinct refunds on the same
+     * order receive distinct refundIds.
+     */
+    @Test
+    void refundIdIsStableAcrossReplayAndConcurrentCalls() throws Exception {
+        DemoRefundLedger ledger = new DemoRefundLedger();
+        DemoBackendTools tools = new DemoBackendTools(null, ledger);
+
+        // Record refund 1 then refund 2 on the same order via distinct tool-call identities.
+        DemoRefundLedger.RefundRecord first = ledger.record(
+                "session-1", "call-1", "ORD-STABLE", new BigDecimal("10.00"), "first");
+        DemoRefundLedger.RefundRecord second = ledger.record(
+                "session-1", "call-2", "ORD-STABLE", new BigDecimal("20.00"), "second");
+
+        assertThat(first.refundId()).isNotBlank();
+        assertThat(second.refundId()).isNotBlank();
+        assertThat(first.refundId()).isNotEqualTo(second.refundId());
+
+        // Replaying refund 1 returns its original persisted refundId, not a count-derived one.
+        DemoRefundLedger.RefundRecord replayed = ledger.record(
+                "session-1", "call-1", "ORD-STABLE", new BigDecimal("10.00"), "first");
+        assertThat(replayed.refundId()).isEqualTo(first.refundId());
+        assertThat(replayed).isSameAs(first);
+        assertThat(ledger.totalCount()).isEqualTo(2);
+
+        // Concurrent distinct refunds on the same order get distinct refundIds.
+        DemoRefundLedger concurrentLedger = new DemoRefundLedger();
+        int threads = 8;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(threads);
+        List<DemoRefundLedger.RefundRecord> results = new CopyOnWriteArrayList<>();
+        try {
+            for (int index = 0; index < threads; index++) {
+                int callIndex = index;
+                executor.submit(() -> {
+                    try {
+                        start.await(5, TimeUnit.SECONDS);
+                        results.add(concurrentLedger.record(
+                                "session-c", "call-" + callIndex, "ORD-CONCURRENT",
+                                new BigDecimal("5.00"), "concurrent-" + callIndex));
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            start.countDown();
+            assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(concurrentLedger.totalCount()).isEqualTo(threads);
+        assertThat(results).hasSize(threads);
+        java.util.Set<String> distinctIds = results.stream()
+                .map(DemoRefundLedger.RefundRecord::refundId)
+                .collect(java.util.stream.Collectors.toSet());
+        assertThat(distinctIds).hasSize(threads);
+    }
+
+    /** Verifies the tool always returns the persisted refundId from the ledger record. */
+    @Test
+    void refundOrderReturnsPersistedRefundId() {
+        DemoRefundLedger ledger = new DemoRefundLedger();
+        DemoBackendTools tools = new DemoBackendTools(null, ledger);
+
+        Map<String, Object> result = tools.refundOrder(
+                "ORD-20261221-1024", new BigDecimal("128.00"), "Duplicate charge");
+
+        String refundId = (String) result.get("refundId");
+        assertThat(refundId).isNotBlank();
+        assertThat(refundId).startsWith("RF-");
+        assertThat(ledger.records().getFirst().refundId()).isEqualTo(refundId);
+        // ledgerCountForOrder is informational metadata only, not the refundId source.
+        assertThat(result.get("ledgerCountForOrder")).isEqualTo(1);
+        assertThat(refundId).isNotEqualTo("RF-ORD-20261221-1024-1");
+    }
+
     /** Verifies inventory results are deterministic functions of the order identifier. */
     @Test
     void checkInventoryReturnsDeterministicStatus() {

@@ -196,7 +196,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                             + "账本也不会产生记录。",
                     cancellation);
             emitToolCall(accumulator, script, "refund_order",
-                    refundArgs("ORD-20261221-1024", "128.00", "Duplicate charge"), cancellation);
+                    refundArgs("ORD-20261221-1024", "128.00", "商品运输破损"), cancellation);
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
         }
@@ -218,9 +218,9 @@ public final class DemoSimulatedProvider implements ModelProvider {
             emitToolCall(accumulator, script, "check_inventory",
                     JsonObject.builder().put("orderId", "ORD-1024").build(), cancellation);
             emitToolCall(accumulator, script, "refund_order",
-                    refundArgs("ORD-1024", "128.00", "Duplicate charge"), cancellation);
+                    refundArgs("ORD-1024", "128.00", "商品运输破损"), cancellation);
             emitToolCall(accumulator, script, "refund_order",
-                    refundArgs("ORD-1025", "520.00", "Damaged package"), cancellation);
+                    refundArgs("ORD-1025", "68.00", "重复下单"), cancellation);
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
         }
@@ -333,7 +333,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             }
             if (hasTool(request, "refund_order")) {
                 emitToolCall(accumulator, script, "refund_order",
-                        refundArgs("ORD-20261221-1024", "128.00", "Duplicate charge"), cancellation);
+                        refundArgs("ORD-20261221-1024", "128.00", "商品运输破损"), cancellation);
             }
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;

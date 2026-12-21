@@ -13,6 +13,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import type { ApprovalDecision, ApprovalItem, ApprovalStatus } from '../../types';
 import { cn, prettyValue } from '../../lib/utils';
+import { formatMoneyExact } from '../../lib/moneyFormat.ts';
 import { Button } from '../ui/Button';
 import { ApprovalCountdown } from './ApprovalCountdown';
 
@@ -94,7 +95,10 @@ function argumentLabel(key: string, toolName: string): string {
   return ARGUMENT_LABELS[normalized] ?? key;
 }
 
+/** Legacy numeric path — only used when the value is already a JS number (no string source). */
 function formatMoney(value: number): string {
+  const exact = formatMoneyExact(value);
+  if (exact !== null) return exact;
   return `¥${value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
@@ -125,9 +129,9 @@ function formatSummaryValue(key: string, value: unknown): Omit<SummaryRow, 'key'
     const trimmed = value.trim();
     if (!trimmed) return { display: '—', full: '', mono: false };
     if (moneyKey) {
-      const numeric = Number(trimmed);
-      if (Number.isFinite(numeric)) {
-        const formatted = formatMoney(numeric);
+      // P1-03: format the decimal STRING directly — never via Number() which loses precision.
+      const formatted = formatMoneyExact(trimmed);
+      if (formatted !== null) {
         return { display: formatted, full: formatted, mono: true };
       }
     }

@@ -20,6 +20,7 @@ import { useStudio } from '../../store/StudioProvider';
 import type { AttachmentMeta, ChildRun, ComposerMode, InspectorTab } from '../../types';
 import { cn } from '../../lib/utils';
 import { hasNonTerminalChildRuns, selectActiveParentRunId } from '../../lib/childRuns.ts';
+import { delegationDisabledReason, resolveDelegationParentRunId } from '../../lib/eligibleParentRun.ts';
 import { useTheme } from '../ui/ThemeProvider';
 import { Button, IconButton } from '../ui/Button';
 import { Welcome } from './Welcome';
@@ -43,6 +44,7 @@ interface WorkspaceSubmitOptions {
   files?: File[];
   outputContractId?: string | null;
   outputStrategy?: string;
+  source?: 'composer' | 'shortcut';
 }
 
 const inspectorTabs = [
@@ -171,6 +173,9 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   refreshChildrenRef.current = refreshChildren;
   const hasNonTerminalChildren = hasNonTerminalChildRuns(children);
   const activeParentRunId = selectActiveParentRunId(children, activeRunId, suspendedRunId);
+  // 10.5/P1-04: delegation eligibility + tooltip come from the shared production helper.
+  const delegationParentRunId = resolveDelegationParentRunId(detail);
+  const delegationReason = delegationDisabledReason(detail);
 
   useEffect(() => {
     if (!selectedSessionId || !hasNonTerminalChildren || !activeParentRunId) return;
@@ -274,18 +279,18 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
           size="sm"
           className="hidden h-8 px-2.5 sm:inline-flex"
           onClick={() => setSpawnOpen(true)}
-          disabled={!selectedSessionId}
-          title="委派子任务"
+          disabled={!selectedSessionId || !delegationParentRunId}
+          title={delegationReason ?? '委派子任务'}
           aria-label="委派子任务"
         >
           <GitBranch className="h-3.5 w-3.5" />
           <span className="hidden lg:inline">委派子任务</span>
         </Button>
         <IconButton
-          label="委派子任务"
+          label={delegationReason ?? '委派子任务'}
           className="sm:hidden"
           onClick={() => setSpawnOpen(true)}
-          disabled={!selectedSessionId}
+          disabled={!selectedSessionId || !delegationParentRunId}
         >
           <GitBranch className="h-4 w-4" />
         </IconButton>

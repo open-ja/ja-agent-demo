@@ -18,6 +18,7 @@ import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
 import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
 import io.github.kongweiguang.ja.agent.domain.output.OutputStrategyMode;
@@ -41,6 +42,7 @@ import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunRequest;
 import io.github.kongweiguang.ja.agent.domain.subrun.ChildRunResult;
 import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.ai.application.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.application.media.AttachmentReader;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
@@ -133,6 +135,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final ObjectProvider<ModelProvider> modelProviders;
     private final DemoCredentialResolver credentialResolver;
     private final JaAgentProperties properties;
+    private final DemoProperties demoProperties;
     private final JaToolBeanScanner toolScanner;
     private final ConfigurableApplicationContext applicationContext;
     private final ObjectProvider<AgentTool> agentTools;
@@ -176,6 +179,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
         this.modelProviders = Objects.requireNonNull(modelProviders, "modelProviders");
         this.credentialResolver = Objects.requireNonNull(credentialResolver, "credentialResolver");
         this.properties = Objects.requireNonNull(properties, "properties");
+        this.demoProperties = Objects.requireNonNull(demoProperties, "demoProperties");
         this.toolScanner = Objects.requireNonNull(toolScanner, "toolScanner");
         this.applicationContext = Objects.requireNonNull(applicationContext, "applicationContext");
         this.agentTools = Objects.requireNonNull(agentTools, "agentTools");
@@ -411,7 +415,13 @@ public final class DemoRuntimeManager implements AutoCloseable {
         deleteSession(sessionId, DemoOperatorContext.defaultOperator());
     }
 
-    /** Deletes an idle session only inside the resolved operator's durable partition. */
+    /**
+     * Deletes an idle session only inside the resolved operator's durable partition.
+     *
+     * <p>Beyond removing the durable tree, this clears every cached live handle, run-registry
+     * entry, stream epoch, operation key, and approval snapshot tied to the session so no stale
+     * steering, follow-up, or recovery state can leak into a future session reusing the identity.
+     */
     public void deleteSession(String sessionId, DemoOperatorContext operator) {
         Objects.requireNonNull(operator, "operator");
         synchronized (lifecycleLock) {
@@ -421,8 +431,20 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 throw new DemoNotFoundException("Session not found: " + key.sessionId());
             }
             ensureSessionIdle(key);
+            // Capture session run ids before removing them from the live registry so every
+            // per-run cache (epochs, operation keys, approval snapshots) can be purged exactly.
+            Set<String> sessionRunIds = new LinkedHashSet<>();
+            for (SessionEntry entry : sessionStore.loadEntries(key)) {
+                if (entry.payload() instanceof JsonObject object
+                        && object.get("runId") instanceof JsonString runId) {
+                    sessionRunIds.add(runId.value());
+                }
+            }
             currentRuntime().deleteSession(key);
             runRegistry.removeSession(key.sessionId());
+            for (String runId : sessionRunIds) {
+                streamEpochs.removeIf((id, ignored) -> id.equals(runId));
+            }
             operationKeysByRun.removeIf((identity, ignored) -> identity.sessionKey().equals(key));
             approvalBatchesByRun.removeIf((identity, ignored) -> identity.sessionKey().equals(key));
         }
@@ -620,13 +642,71 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String operationKey = recoveryRunId == null
                     ? null
                     : operationKeyForRun(key, recoveryRunId);
+            String eligibleParentRunId = resolveEligibleParentRunId(key, activeId, suspendedId);
+            boolean hasRuns = !sessionStore.listRuns(key).isEmpty();
             return new SessionRunSnapshot(
                     activeId,
                     suspendedId,
                     runState(activeId, suspendedId),
                     recoveryRunId,
-                    operationKey);
+                    operationKey,
+                    eligibleParentRunId,
+                    hasRuns);
         }
+    }
+
+    /**
+     * Resolves the explicit eligible parent run for manual child delegation.
+     *
+     * <p>Priority order: live active/suspended run in the registry (when its state is eligible),
+     * then the chronologically newest durable {@link StoredRun} from {@link
+     * SessionStore#listRuns(SessionKey)} whose effective state is eligible. The durable list is
+     * already ordered {@code createdAt ASC, runId ASC}, so iterating from the end yields the
+     * newest first. A live handle's state takes precedence over the stored state so an in-flight
+     * {@code CANCEL_REQUESTED} is excluded immediately. Returns null when no eligible run exists.
+     */
+    private String resolveEligibleParentRunId(
+            SessionKey key, String activeId, String suspendedId) {
+        // First check live active / suspended runs in the registry.
+        if (activeId != null) {
+            Optional<AgentRun> live = runRegistry.find(activeId);
+            if (live.isPresent() && isEligibleParentState(live.get().state())) {
+                return activeId;
+            }
+        }
+        if (suspendedId != null) {
+            Optional<AgentRun> live = runRegistry.find(suspendedId);
+            if (live.isPresent() && isEligibleParentState(live.get().state())) {
+                return suspendedId;
+            }
+        }
+        // Fall back to the durable store, iterating newest-first from the chronologically ordered list.
+        List<StoredRun> durableRuns = sessionStore.listRuns(key);
+        for (int index = durableRuns.size() - 1; index >= 0; index--) {
+            StoredRun stored = durableRuns.get(index);
+            RunState effectiveState = stored.state();
+            Optional<AgentRun> liveHandle = runRegistry.find(stored.runId());
+            if (liveHandle.isPresent()) {
+                effectiveState = liveHandle.get().state();
+            }
+            if (isEligibleParentState(effectiveState)) {
+                return stored.runId();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns whether a run state is eligible as a parent for manual child delegation.
+     *
+     * <p>{@code CANCEL_REQUESTED} and {@code CANCELLED} are excluded because the sub-run executor
+     * rejects spawning from those states; every other non-null state (including terminal COMPLETED
+     * and FAILED) is eligible.
+     */
+    private static boolean isEligibleParentState(RunState state) {
+        return state != null
+                && state != RunState.CANCEL_REQUESTED
+                && state != RunState.CANCELLED;
     }
 
     /** Derives one run-state label from the captured active and suspended run identities. */
@@ -1211,7 +1291,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
             ensureNoOpenRunsForConfigSwitch();
             RuntimeConfig candidate = RuntimeRouteFactory.mergedConfig(currentConfig(), update);
             // Validate the complete internal endpoint while preserving the public base URL.
-            RuntimeRouteFactory.modelRef(candidate);
+            RuntimeRouteFactory.modelRef(candidate, demoProperties);
             boolean clear = Boolean.TRUE.equals(update.clearApiKey());
             DemoCredentialResolver.RouteScopedCredentials candidateCredentials =
                     credentialResolver.prepare(candidate, update.apiKey(), clear);
@@ -1268,7 +1348,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
         toolScanner.scan(applicationContext);
         JaAgentProperties.ApprovalProperties approval = properties.getApproval();
         AgentRuntime.Builder builder = AgentRuntime.builder()
-                .model(RuntimeRouteFactory.modelRef(config))
+                .model(RuntimeRouteFactory.modelRef(config, demoProperties))
                 .providerRegistry(providerRegistry)
                 .credentialResolver(credentials)
                 .sessionStore(sessionStore)
@@ -1300,8 +1380,58 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .filter(seenMiddlewares::add)
                 .forEach(builder::middleware);
         guardrails.orderedStream().forEach(builder::guardrail);
+        builder.guardrail(new RefundAmountGuardrail());
         promptSections.orderedStream().forEach(builder::promptSection);
         return builder.build();
+    }
+
+    /**
+     * Pre-approval guardrail rejecting invalid CNY refund amounts before an approval batch exists.
+     *
+     * <p>The guardrail runs during tool-call preflight, before the framework freezes an approval
+     * request. This guarantees the amount a human sees in the approval UI is exactly the amount
+     * that will execute: values like {@code 12.345} or {@code 12.340} (raw scale > 2) are rejected
+     * with a clear error and zero ledger writes, while {@code 128}, {@code 128.5}, and {@code
+     * 128.50} are normalized to the same exact 2-decimal value. Validation is delegated to the
+     * single authoritative {@link DemoRefundLedger#validateAndNormalizeAmount(BigDecimal)} so no
+     * rule is duplicated.
+     *
+     * @author kongweiguang
+     */
+    private static final class RefundAmountGuardrail implements ToolGuardrail {
+        private static final String REFUND_TOOL = "refund_order";
+
+        /** Validates the refund amount argument and denies invalid values before approval. */
+        @Override
+        public GuardrailDecision evaluate(
+                ToolCallContext context, AgentTool tool, JsonObject arguments) {
+            if (tool == null || !REFUND_TOOL.equals(tool.definition().name()) || arguments == null) {
+                return new GuardrailDecision.Allow();
+            }
+            io.github.kongweiguang.ja.ai.domain.json.JsonValue amountValue = arguments.get("amount");
+            if (amountValue == null) {
+                // No amount argument supplied; the tool's own boundary validation will reject it.
+                return new GuardrailDecision.Allow();
+            }
+            java.math.BigDecimal amount;
+            try {
+                amount = io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools
+                        .parseExactAmount(amountValue);
+            } catch (RuntimeException error) {
+                return new GuardrailDecision.Deny(error.getMessage(), false);
+            }
+            if (amount == null) {
+                return new GuardrailDecision.Deny(
+                        "refund_order amount must be a numeric CNY value", false);
+            }
+            try {
+                io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger
+                        .validateAndNormalizeAmount(amount);
+            } catch (RuntimeException error) {
+                return new GuardrailDecision.Deny(error.getMessage(), false);
+            }
+            return new GuardrailDecision.Allow();
+        }
     }
 
     /** Registers one discovered tool while rejecting accidental duplicate contracts. */
@@ -1735,13 +1865,41 @@ public final class DemoRuntimeManager implements AutoCloseable {
      * @param runState derived public run state label
      * @param recoveryRunId single captured active-or-suspended run identity for epoch and key
      * @param activeOperationKey operation key belonging to the exact recalled recovery run
+     * @param eligibleParentRunId explicit parent run eligible for manual child delegation, nullable
+     *     only when the session has zero runs at all
+     * @param hasRuns true iff the session has at least one live or durable run in
+     *     {@code sessionStore.listRuns(key)} — even if all runs are cancelled and even if zero
+     *     messages were appended
      */
     public record SessionRunSnapshot(
             String activeRunId,
             String suspendedRunId,
             String runState,
             String recoveryRunId,
-            String activeOperationKey) {
+            String activeOperationKey,
+            String eligibleParentRunId,
+            boolean hasRuns) {
+        /** Backward-compatible snapshot without the explicit eligible parent run. */
+        public SessionRunSnapshot(
+                String activeRunId,
+                String suspendedRunId,
+                String runState,
+                String recoveryRunId,
+                String activeOperationKey) {
+            this(activeRunId, suspendedRunId, runState, recoveryRunId, activeOperationKey, null, false);
+        }
+
+        /** Backward-compatible snapshot with eligible parent but without hasRuns. */
+        public SessionRunSnapshot(
+                String activeRunId,
+                String suspendedRunId,
+                String runState,
+                String recoveryRunId,
+                String activeOperationKey,
+                String eligibleParentRunId) {
+            this(activeRunId, suspendedRunId, runState, recoveryRunId, activeOperationKey,
+                    eligibleParentRunId, false);
+        }
     }
 
     /**

@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, errorMessage, errorTitle } from '../lib/api';
 import type { AgentConfig, ConfigTestResult, ConfigUpdate } from '../types';
+import { normalizeToolExecutionMode } from '../types';
 import { useToast } from '../components/ui/ToastProvider';
+
+/** Normalizes an API config payload — strict ToolExecutionMode, safe defaults for missing fields. */
+function normalizeAgentConfig(raw: AgentConfig): AgentConfig {
+  return { ...raw, toolExecutionMode: normalizeToolExecutionMode(raw.toolExecutionMode) };
+}
 
 /** Configuration and health polling have a separate lifecycle from session streaming. */
 export function useConfigController() {
@@ -19,7 +25,7 @@ export function useConfigController() {
     setConfigLoading(true);
     try {
       const result = await api.getConfig();
-      if (mountedRef.current) setConfig(result);
+      if (mountedRef.current) setConfig(normalizeAgentConfig(result));
     } catch (error) {
       if (notify && mountedRef.current) notifyError(error);
     } finally {
@@ -41,7 +47,7 @@ export function useConfigController() {
   async function saveConfig(update: ConfigUpdate): Promise<boolean> {
     try {
       const saved = await api.updateConfig(update);
-      setConfig(saved);
+      setConfig(normalizeAgentConfig(saved));
       pushToast({ variant: 'success', title: '配置已保存', description: `${saved.provider} · ${saved.model}` });
       return true;
     } catch (error) {
@@ -50,19 +56,13 @@ export function useConfigController() {
     }
   }
 
-  async function testConfig(): Promise<ConfigTestResult | undefined> {
-    try {
-      const result = await api.testConfig();
-      pushToast({
-        variant: result.ok ? 'success' : 'error',
-        title: result.ok ? '连接测试通过' : '连接测试失败',
-        description: result.ok ? `${result.model} · ${result.latencyMs} ms` : result.error,
-      });
-      return result;
-    } catch (error) {
-      notifyError(error);
-      return undefined;
-    }
+  /**
+   * 10.5: Pure async connection probe — returns the result (or throws) WITHOUT toasting.
+   * The CALLER owns toast + inline-result display under a revision guard, so a stale probe
+   * that completes after the form changed can be silently discarded (no stale toast popups).
+   */
+  async function testConfig(): Promise<ConfigTestResult> {
+    return api.testConfig();
   }
 
   useEffect(() => {

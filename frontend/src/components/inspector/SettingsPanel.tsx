@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
@@ -14,7 +14,12 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
 import type { AgentConfig, ConfigApi, ConfigTestResult, ConfigUpdate } from '../../types';
+import { normalizeToolExecutionMode } from '../../types';
 import { cn } from '../../lib/utils';
+import { buildCredentialScopeKey, shouldClearUnsavedApiKey } from '../../lib/credentialScope.ts';
+import { resolveProbeResult } from '../../lib/probeGuard.ts';
+import { errorMessage, errorTitle } from '../../lib/api';
+import { useToast } from '../ui/ToastProvider';
 import { Button } from '../ui/Button';
 import { MarkdownView } from '../chat/MarkdownView';
 
@@ -26,7 +31,7 @@ const DEFAULT_FORM: ConfigUpdate = {
   endpoint: '',
   thinkingLevel: 'medium',
   systemPrompt: '',
-  toolExecutionMode: 'sequential',
+  toolExecutionMode: 'SEQUENTIAL',
   maxTurns: 20,
 };
 
@@ -58,7 +63,7 @@ function configToForm(config: AgentConfig): ConfigUpdate {
     endpoint: config.endpoint,
     thinkingLevel: config.thinkingLevel,
     systemPrompt: config.systemPrompt,
-    toolExecutionMode: config.toolExecutionMode,
+    toolExecutionMode: normalizeToolExecutionMode(config.toolExecutionMode),
     maxTurns: config.maxTurns,
   };
 }
@@ -66,6 +71,7 @@ function configToForm(config: AgentConfig): ConfigUpdate {
 /** Settings never persists credentials locally; only non-secret form fields are sent on explicit save. */
 export function SettingsPanel() {
   const { config, configLoading, health, refreshConfig, saveConfig, testConfig } = useStudio();
+  const { pushToast } = useToast();
   const [form, setForm] = useState<ConfigUpdate>(DEFAULT_FORM);
   const [apiKey, setApiKey] = useState('');
   const [clearApiKey, setClearApiKey] = useState(false);
@@ -73,11 +79,24 @@ export function SettingsPanel() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConfigTestResult | null>(null);
+  /**
+   * P2 + 10.5: monotonic form revision. Every field change bumps it; a connection-test response
+   * is only applied when the revision captured at probe start still matches — stale results
+   * from an older form state are silently discarded (both inline result AND toast).
+   */
+  const configRevisionRef = useRef(0);
+  /** P1-02C: the credential-scope key the current unsaved apiKey was entered under. */
+  const apiKeyScopeRef = useRef('');
 
+  // 10.5: when the saved config syncs in, bump the revision AND clear any displayed probe
+  // result — the old result describes a previous config and must not linger.
   useEffect(() => {
     if (config) setForm(configToForm(config));
     setApiKey('');
     setClearApiKey(false);
+    apiKeyScopeRef.current = '';
+    configRevisionRef.current += 1;
+    setTestResult(null);
   }, [config]);
 
   const dirty = useMemo(() => {
@@ -85,29 +104,67 @@ export function SettingsPanel() {
     return JSON.stringify(form) !== JSON.stringify(saved) || Boolean(apiKey) || clearApiKey;
   }, [form, config, apiKey, clearApiKey]);
 
+  /** P1-02C: clears the unsaved secret whenever the credential destination identity changes. */
+  function clearUnsavedCredential(): void {
+    setApiKey('');
+    setClearApiKey(false);
+    apiKeyScopeRef.current = '';
+  }
+
+  /**
+   * P1-02C: applies a form-field update, clearing the unsaved API key whenever the credential
+   * scope (provider / api / effective normalized origin) changes. Same-scope edits (model,
+   * maxTurns, toolExecutionMode, thinkingLevel, systemPrompt) preserve the unsaved key.
+   */
   function update<K extends keyof ConfigUpdate>(key: K, value: ConfigUpdate[K]): void {
-    setForm((current) => ({ ...current, [key]: value }));
+    configRevisionRef.current += 1;
+    setForm((current) => {
+      const next = { ...current, [key]: value };
+      // P1-02C: compare the FULL credential scope (provider + api + effective origin), not
+      // just the endpoint — editing provider or api directly must also clear the unsaved key.
+      if (apiKey && shouldClearUnsavedApiKey(current, next)) {
+        clearUnsavedCredential();
+      }
+      return next;
+    });
+    // 10.5: any relevant connection-field change invalidates a displayed probe result.
     setTestResult(null);
   }
 
   function applyPreset(preset: Preset): void {
-    setForm((current) => ({
-      ...current,
-      mode: 'live',
-      provider: preset.provider,
-      api: preset.api,
-      model: preset.model,
-      endpoint: preset.endpoint,
-    }));
+    configRevisionRef.current += 1;
+    setForm((current) => {
+      const next: ConfigUpdate = {
+        ...current,
+        mode: 'live',
+        provider: preset.provider,
+        api: preset.api,
+        model: preset.model,
+        endpoint: preset.endpoint,
+      };
+      // P1-02C: switching presets changes the destination identity — drop any unsaved secret.
+      if (apiKey && shouldClearUnsavedApiKey(current, next)) {
+        clearUnsavedCredential();
+      }
+      return next;
+    });
     setTestResult(null);
   }
 
   function changeMode(mode: ConfigUpdate['mode']): void {
-    if (mode === 'demo') {
-      setForm((current) => ({ ...current, mode, provider: 'demo', api: 'demo-sim', model: 'demo-sim', endpoint: '' }));
-    } else {
-      setForm((current) => ({ ...DEFAULT_FORM, systemPrompt: current.systemPrompt, thinkingLevel: current.thinkingLevel, toolExecutionMode: current.toolExecutionMode, maxTurns: current.maxTurns }));
-    }
+    // P2: clicking the already-selected mode card is a strict no-op — never reset the user's
+    // custom provider/model/endpoint back to defaults.
+    if (mode === form.mode) return;
+    configRevisionRef.current += 1;
+    setForm((current) => {
+      const next: ConfigUpdate = mode === 'demo'
+        ? { ...current, mode, provider: 'demo', api: 'demo-sim', model: 'demo-sim', endpoint: '' }
+        : { ...DEFAULT_FORM, systemPrompt: current.systemPrompt, thinkingLevel: current.thinkingLevel, toolExecutionMode: current.toolExecutionMode, maxTurns: current.maxTurns };
+      if (apiKey && shouldClearUnsavedApiKey(current, next)) {
+        clearUnsavedCredential();
+      }
+      return next;
+    });
     setTestResult(null);
   }
 
@@ -121,16 +178,41 @@ export function SettingsPanel() {
     if (success) {
       setApiKey('');
       setClearApiKey(false);
+      apiKeyScopeRef.current = '';
     }
     setSaving(false);
   }
 
+  /**
+   * 10.5: runs the connection probe under the revision guard. The probe itself is pure (no
+   * toast inside useConfigController.testConfig); THIS caller owns both the inline result and
+   * the toast, and discards BOTH when the form revision advanced while the probe was in flight.
+   */
   async function handleTest(): Promise<void> {
     if (dirty || testing) return;
     setTesting(true);
-    const result = await testConfig();
-    setTestResult(result ?? null);
-    setTesting(false);
+    const reqRevision = configRevisionRef.current;
+    try {
+      const result = await testConfig();
+      // 10.5: discard BOTH inline result AND toast when the revision advanced mid-flight.
+      const applied = resolveProbeResult(reqRevision, configRevisionRef.current, result);
+      if (applied !== undefined) {
+        setTestResult(applied);
+        pushToast({
+          variant: applied.ok ? 'success' : 'error',
+          title: applied.ok ? '连接测试通过' : '连接测试失败',
+          description: applied.ok ? `${applied.model} · ${applied.latencyMs} ms` : applied.error,
+        });
+      }
+    } catch (error) {
+      const applied = resolveProbeResult(reqRevision, configRevisionRef.current, error);
+      if (applied !== undefined) {
+        setTestResult(null);
+        pushToast({ variant: 'error', title: errorTitle(error), description: errorMessage(error) });
+      }
+    } finally {
+      setTesting(false);
+    }
   }
 
   if (configLoading && !config) {
@@ -156,7 +238,7 @@ export function SettingsPanel() {
         <div className="flex items-center gap-2 rounded-xl border border-line/80 bg-surface/60 px-3 py-2.5">
           <span className={cn('h-2 w-2 rounded-full', health === 'online' ? 'bg-success' : health === 'offline' ? 'bg-danger' : 'bg-warning')} />
           <span className="flex-1 text-[11px] text-muted">后端 {health === 'online' ? '在线' : health === 'offline' ? '离线' : '状态检查中'}</span>
-          <span className="font-mono text-[9px] text-faint">127.0.0.1:8088</span>
+          <span className="font-mono text-[9px] text-faint">{health === 'online' ? '同源代理 · 已连接' : health === 'offline' ? '连接异常' : '检测中…'}</span>
         </div>
 
         <section>
@@ -223,7 +305,14 @@ export function SettingsPanel() {
                 id="agent-api-key"
                 type={showApiKey ? 'text' : 'password'}
                 value={apiKey}
-                onChange={(event) => { setApiKey(event.target.value); setClearApiKey(false); setTestResult(null); }}
+                onChange={(event) => {
+                  configRevisionRef.current += 1;
+                  setApiKey(event.target.value);
+                  // P1-02C: record the full credential-scope key this secret was entered under.
+                  apiKeyScopeRef.current = buildCredentialScopeKey(form);
+                  setClearApiKey(false);
+                  setTestResult(null);
+                }}
                 className={cn(inputClass, 'pl-9 pr-10 font-mono')}
                 placeholder={config.hasApiKey ? '留空则保持服务端已有 Key' : '输入新的 API Key'}
                 autoComplete="new-password"
@@ -240,7 +329,7 @@ export function SettingsPanel() {
             </div>
             {config.hasApiKey && (
               <label className="mt-2 flex cursor-pointer items-center gap-2 text-[11px] text-muted">
-                <input type="checkbox" checked={clearApiKey} onChange={(event) => { setClearApiKey(event.target.checked); if (event.target.checked) setApiKey(''); }} className="h-3.5 w-3.5 rounded border-line accent-[rgb(var(--accent))]" />
+                <input type="checkbox" checked={clearApiKey} onChange={(event) => { configRevisionRef.current += 1; setClearApiKey(event.target.checked); if (event.target.checked) { setApiKey(''); apiKeyScopeRef.current = ''; } setTestResult(null); }} className="h-3.5 w-3.5 rounded border-line accent-[rgb(var(--accent))]" />
                 保存时清除服务端已有 Key
               </label>
             )}
@@ -255,11 +344,16 @@ export function SettingsPanel() {
             </label>
             <label>
               <span className={labelClass}>Tool Execution Mode</span>
-              <input list="tool-execution-modes" value={form.toolExecutionMode} onChange={(event) => update('toolExecutionMode', event.target.value)} className={cn(inputClass, 'font-mono text-[10px]')} placeholder="sequential" />
-              <datalist id="tool-execution-modes"><option value="sequential" /><option value="parallel" /><option value="auto" /><option value="approval" /></datalist>
+              <select
+                value={form.toolExecutionMode}
+                onChange={(event) => update('toolExecutionMode', normalizeToolExecutionMode(event.target.value))}
+                className={inputClass}
+              >
+                <option value="PARALLEL">并行执行（推荐）</option>
+                <option value="SEQUENTIAL">顺序执行</option>
+              </select>
             </label>
           </div>
-          <p className="-mt-2 text-[10px] leading-4 text-faint">以上枚举允许直接输入，以匹配服务端实际支持的值。</p>
           <label className="block">
             <span className={labelClass}>Max Turns</span>
             <input type="number" min={1} max={100} value={form.maxTurns} onChange={(event) => update('maxTurns', Number(event.target.value))} className={cn(inputClass, 'font-mono tabular-nums')} />

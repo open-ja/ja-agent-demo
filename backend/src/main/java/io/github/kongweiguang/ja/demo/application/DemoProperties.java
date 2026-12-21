@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -28,6 +29,7 @@ public class DemoProperties {
     private List<String> allowedOrigins = new ArrayList<>(
             List.of("http://localhost:5173", "http://127.0.0.1:5173"));
     private List<McpServerProperties> mcpServers = new ArrayList<>();
+    private List<CapabilityOverride> capabilityOverrides = new ArrayList<>();
 
     /** Returns the requested public runtime mode. */
     public String getMode() {
@@ -107,6 +109,234 @@ public class DemoProperties {
     /** Sets optional MCP server definitions. */
     public void setMcpServers(List<McpServerProperties> mcpServers) {
         this.mcpServers = mcpServers == null ? new ArrayList<>() : mcpServers;
+    }
+
+    /** Returns optional per-route capability overrides keyed by provider and model prefix. */
+    public List<CapabilityOverride> getCapabilityOverrides() {
+        return capabilityOverrides;
+    }
+
+    /** Sets optional per-route capability overrides; null clears all overrides. */
+    public void setCapabilityOverrides(List<CapabilityOverride> capabilityOverrides) {
+        this.capabilityOverrides = capabilityOverrides == null
+                ? new ArrayList<>()
+                : new ArrayList<>(capabilityOverrides);
+    }
+
+    /**
+     * Finds the first capability override matching the exact route scope.
+     *
+     * <p>Every specified matcher field (provider, api, origin, modelPrefix) must match; unset
+     * fields are wildcards. The origin matcher prevents capability bleeding across distinct
+     * gateways that share a provider or model name.
+     *
+     * @param provider normalized lowercase provider, or null to skip provider matching
+     * @param api normalized lowercase API protocol, or null to skip API matching
+     * @param normalizedOrigin exact normalized origin (scheme://host:port), or null to skip
+     * @param model model name for prefix matching
+     * @return the first matching override, or null when none matches
+     */
+    public CapabilityOverride findCapabilityOverride(
+            String provider, String api, String normalizedOrigin, String model) {
+        if (capabilityOverrides.isEmpty()) {
+            return null;
+        }
+        String normalizedProvider = provider == null ? null : provider.toLowerCase(Locale.ROOT);
+        String normalizedApi = api == null ? null : api.toLowerCase(Locale.ROOT);
+        String normalizedOriginValue = normalizedOrigin == null
+                ? null
+                : normalizedOrigin.toLowerCase(Locale.ROOT);
+        String normalizedModel = model == null ? "" : model.toLowerCase(Locale.ROOT);
+        for (CapabilityOverride override : capabilityOverrides) {
+            if (override != null && override.matches(
+                    normalizedProvider, normalizedApi, normalizedOriginValue, normalizedModel)) {
+                return override;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Explicit per-route capability override for custom gateways with known behavior.
+     *
+     * <p>Overrides are matched by exact route scope: every specified field (provider, api, origin,
+     * modelPrefix) must match. Unset boolean fields fall back to conservative defaults rather than
+     * silently widening capabilities. The unused {@code streaming} field is intentionally absent;
+     * streaming support is a transport property, not a model capability.
+     *
+     * @author kongweiguang
+     */
+    public static class CapabilityOverride {
+        private String provider;
+        private String api;
+        private String origin;
+        private String modelPrefix;
+        private Boolean tools;
+        private Boolean structuredOutput;
+        private Boolean image;
+        private Boolean pdf;
+        private Boolean textDocument;
+        private Boolean toolChoice;
+
+        /** Returns the provider this override applies to. */
+        public String getProvider() {
+            return provider;
+        }
+
+        /** Sets the provider this override applies to. */
+        public void setProvider(String provider) {
+            this.provider = provider;
+        }
+
+        /** Returns the API protocol this override applies to. */
+        public String getApi() {
+            return api;
+        }
+
+        /** Sets the API protocol this override applies to. */
+        public void setApi(String api) {
+            this.api = api;
+        }
+
+        /** Returns the exact normalized origin this override applies to. */
+        public String getOrigin() {
+            return origin;
+        }
+
+        /** Sets the exact normalized origin this override applies to. */
+        public void setOrigin(String origin) {
+            this.origin = origin;
+        }
+
+        /** Returns the optional model-name prefix this override applies to. */
+        public String getModelPrefix() {
+            return modelPrefix;
+        }
+
+        /** Sets the optional model-name prefix this override applies to. */
+        public void setModelPrefix(String modelPrefix) {
+            this.modelPrefix = modelPrefix;
+        }
+
+        public Boolean getTools() {
+            return tools;
+        }
+
+        public void setTools(Boolean tools) {
+            this.tools = tools;
+        }
+
+        public Boolean getStructuredOutput() {
+            return structuredOutput;
+        }
+
+        public void setStructuredOutput(Boolean structuredOutput) {
+            this.structuredOutput = structuredOutput;
+        }
+
+        public Boolean getImage() {
+            return image;
+        }
+
+        public void setImage(Boolean image) {
+            this.image = image;
+        }
+
+        public Boolean getPdf() {
+            return pdf;
+        }
+
+        public void setPdf(Boolean pdf) {
+            this.pdf = pdf;
+        }
+
+        public Boolean getTextDocument() {
+            return textDocument;
+        }
+
+        public void setTextDocument(Boolean textDocument) {
+            this.textDocument = textDocument;
+        }
+
+        public Boolean getToolChoice() {
+            return toolChoice;
+        }
+
+        public void setToolChoice(Boolean toolChoice) {
+            this.toolChoice = toolChoice;
+        }
+
+        /**
+         * Returns whether this override matches every specified route-scope field.
+         *
+         * <p>Null matcher fields on the override are wildcards; null route values never match a
+         * non-null override field.
+         */
+        boolean matches(String routeProvider, String routeApi, String routeOrigin, String routeModel) {
+            if (provider != null && !provider.trim().toLowerCase(Locale.ROOT).equals(routeProvider)) {
+                return false;
+            }
+            if (api != null && !api.trim().toLowerCase(Locale.ROOT).equals(routeApi)) {
+                return false;
+            }
+            if (origin != null && !origin.trim().toLowerCase(Locale.ROOT).equals(routeOrigin)) {
+                return false;
+            }
+            if (modelPrefix != null
+                    && !routeModel.startsWith(modelPrefix.trim().toLowerCase(Locale.ROOT))) {
+                return false;
+            }
+            return true;
+        }
+
+        /**
+         * Builds a truthful capability descriptor from this override.
+         *
+         * <p>Unset boolean fields default to conservative values: tools and text documents on,
+         * everything else off. This prevents an incomplete override from accidentally advertising
+         * capabilities the gateway does not actually support.
+         */
+        io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities toCapabilities() {
+            boolean toolsValue = tools == null || tools;
+            boolean structuredValue = structuredOutput != null && structuredOutput;
+            boolean imageValue = image != null && image;
+            boolean pdfValue = pdf != null && pdf;
+            boolean textDocValue = textDocument == null || textDocument;
+            boolean toolChoiceValue = toolChoice != null && toolChoice;
+
+            java.util.Set<io.github.kongweiguang.ja.ai.domain.model.MediaModality> modalities =
+                    new java.util.LinkedHashSet<>();
+            modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.TEXT);
+            if (imageValue) {
+                modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.IMAGE);
+            }
+            if (pdfValue) {
+                modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.PDF);
+            }
+            if (textDocValue) {
+                modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.TEXT_DOCUMENT);
+            }
+
+            java.util.Set<String> mimeTypes = new java.util.LinkedHashSet<>();
+            if (imageValue) {
+                mimeTypes.addAll(io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits.DEFAULT_IMAGE_MIME_TYPES);
+            }
+            if (pdfValue) {
+                mimeTypes.add("application/pdf");
+            }
+            if (textDocValue) {
+                mimeTypes.addAll(io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits.DEFAULT_DOCUMENT_MIME_TYPES);
+            }
+
+            return new io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities(
+                    toolsValue,
+                    structuredValue,
+                    structuredValue,
+                    toolChoiceValue,
+                    modalities,
+                    mimeTypes.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(mimeTypes),
+                    io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits.defaults());
+        }
     }
 
     /**

@@ -12,7 +12,9 @@ import {
 import { emptyStream, mergeMessages, reduceStreamEvent } from '../lib/stream';
 import { lockBatchOutcomeUnknown, shouldApplyApprovalBatch } from '../lib/approvalBatchGuard.ts';
 import { matchOperationKey } from '../lib/operationRecovery.ts';
-import { createOperationKey, sessionStorageGet, sessionStorageRemove, sessionStorageSet, titleFromText } from '../lib/utils';
+import { submissionFingerprint } from '../lib/attachmentFingerprint.ts';
+import { resolveDelegationParentRunId, resolveOptimisticEligibleParentRunId } from '../lib/eligibleParentRun.ts';
+import { createOperationKey, sessionStorageRemove, sessionStorageSet, titleFromText } from '../lib/utils';
 import type {
   AgentStreamEvent,
   ApprovalBatch,
@@ -44,12 +46,40 @@ import {
   shouldClearDraftText,
   transferDraftRevision,
 } from './draftRevisions.ts';
+import {
+  PENDING_SUBMISSIONS_KEY,
+  clearPendingSubmissionsForSession,
+  computeUsedStagedAttachments,
+  getPendingSubmission,
+  initialDraftTexts,
+  readPendingSubmissions,
+  selectSubmissionFiles,
+  setPendingSubmission as setPendingSubmissionSlot,
+  settleableAttachmentIds,
+  shouldSettleDraftText,
+} from './submissionOwnership.ts';
+import type { PendingSubmission, PendingSubmissions, SubmissionSource } from './submissionOwnership.ts';
+import {
+  getSessionOutputSelection,
+  removeSessionOutputSelection,
+  setSessionOutputSelection,
+  transferSessionOutputSelection,
+} from './sessionOutputContract.ts';
+import type { SessionOutputSelection, SessionOutputSelections } from './sessionOutputContract.ts';
+import { planOptimisticTitleChange, resolveRollbackTitle } from './sessionTitle.ts';
+import { SessionGenerationGuard } from './catalogGuards.ts';
 
 /** Optional per-submission overrides accepted by the composer; all fields fall back to store state. */
 export interface StudioSubmitOptions {
   files?: File[];
   outputContractId?: string | null;
   outputStrategy?: string;
+  /**
+   * P1-04: explicit submission ownership. `'shortcut'` (Welcome quick cards) never consumes
+   * the composer's staged attachments, never clears the unsent draft, and never overwrites
+   * the user's session contract selection. `'composer'` (or absent) is the normal path.
+   */
+  source?: 'composer' | 'shortcut';
 }
 
 export interface StudioContextValue {
@@ -109,62 +139,12 @@ export interface StudioContextValue {
   compactSession: () => Promise<boolean>;
   refreshConfig: () => Promise<void>;
   saveConfig: (config: ConfigUpdate) => Promise<boolean>;
-  testConfig: () => Promise<ConfigTestResult | undefined>;
+  testConfig: () => Promise<ConfigTestResult>;
 }
-
-interface PendingSubmission {
-  operationKey: string;
-  text: string;
-  fingerprint?: string;
-  /** IDs of the staged attachments captured at submission time (P1-05). */
-  submittedAttachmentIds?: string[];
-}
-
-type PendingSubmissions = Record<string, PendingSubmission>;
 
 interface SessionRunIds {
   active: string | null;
   suspended: string | null;
-}
-
-const PENDING_SUBMISSIONS_KEY = 'ja-studio-pending-submits';
-
-/** Persist only the idempotency key and draft text; never store credentials or server responses. */
-function readPendingSubmissions(): PendingSubmissions {
-  const raw = sessionStorageGet(PENDING_SUBMISSIONS_KEY);
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object') return {};
-    const next: PendingSubmissions = {};
-    for (const [sessionId, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!value || typeof value !== 'object') continue;
-      const candidate = value as { operationKey?: unknown; text?: unknown; fingerprint?: unknown };
-      if (typeof candidate.operationKey === 'string' && candidate.operationKey && typeof candidate.text === 'string') {
-        next[sessionId] = {
-          operationKey: candidate.operationKey,
-          text: candidate.text,
-          ...(typeof candidate.fingerprint === 'string' ? { fingerprint: candidate.fingerprint } : {}),
-        };
-      }
-    }
-    return next;
-  } catch {
-    return {};
-  }
-}
-
-/**
- * P1-05: restores session-scoped draft text from persisted pending submissions ONCE at mount
- * (reload recovery). Seeding reactively on every pendingDraft change would race the revision
- * guard and resurrect already-submitted text, so recovery is initialization-only.
- */
-function initialDraftTexts(): Record<string, string> {
-  const initial: Record<string, string> = {};
-  for (const [sessionId, submission] of Object.entries(readPendingSubmissions())) {
-    initial[draftStorageKey(sessionId)] = submission.text;
-  }
-  return initial;
 }
 
 function countPendingApprovals(batch: ApprovalBatch | null | undefined): number {
@@ -181,20 +161,11 @@ function normalizeSessionDetail(detail: SessionDetail): SessionDetail {
     pendingApproval: detail.pendingApproval ?? null,
     streamEpoch: detail.streamEpoch ?? null,
     activeOperationKey: detail.activeOperationKey ?? null,
+    eligibleParentRunId: detail.eligibleParentRunId ?? null,
+    hasRuns: detail.hasRuns ?? false,
     messages: Array.isArray(detail.messages) ? detail.messages : [],
     children: Array.isArray(detail.children) ? detail.children : [],
   };
-}
-
-/** Identical text/file/contract retries reuse the persisted operation key; edited drafts get a new one. */
-function submissionFingerprint(
-  text: string,
-  files: File[],
-  contractId: string | null,
-  strategy: string | undefined,
-): string {
-  const filePart = files.map((file) => `${file.name}:${file.size}:${file.lastModified}`).join(',');
-  return `${text}|${contractId ?? ''}|${strategy ?? ''}|${filePart}`;
 }
 
 function isApprovalConflictOrExpired(error: unknown): boolean {
@@ -209,29 +180,42 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [streams, setStreamsState] = useState<Record<string, StreamState>>({});
   const streamsRef = useRef(streams);
   const [drafts, setDrafts] = useState<Record<string, ChatMessage[]>>({});
+  // P1-04: pending submissions are keyed by `${sessionId}:${channel}` (composer|shortcut) so a
+  // shortcut never overwrites an unresolved composer pending operation (and its operationKey).
   const [pendingSubmits, setPendingSubmits] = useState<PendingSubmissions>(readPendingSubmissions);
   const pendingSubmitsRef = useRef(pendingSubmits);
   const mountedRef = useRef(true);
   const managerRef = useRef<RunStreamManager | null>(null);
   const runContractsRef = useRef<Record<string, string>>({});
   /** Per-session approval fetch generations; stale responses are dropped (P1-06). */
-  const approvalSeqRef = useRef<Record<string, number>>({});
+  const approvalGuardRef = useRef(new SessionGenerationGuard());
+  /** Per-session title revision counter; guards optimistic title rollback against manual renames (Fix 2). */
+  const titleRevisionRef = useRef<Map<string, number>>(new Map());
   /** Per-batch decision submission locks; serializes rapid multi-click approvals (P1-06). */
   const batchDecisionLocksRef = useRef<BatchDecisionLocks>(new BatchDecisionLocks());
   /** Monotonic per-session draft revisions; guards text settlement against newer edits (P1-05). */
   const draftRevisionsRef = useRef<Record<string, number>>({});
-  /** Session-scoped composer text drafts keyed by sessionId (P1-05). */
-  const [sessionDraftTexts, setSessionDraftTexts] = useState<Record<string, string>>(initialDraftTexts);
-  const sessionDraftTextsRef = useRef<Record<string, string>>(initialDraftTexts());
+  /**
+   * Session-scoped composer text drafts keyed by sessionId (P1-05).
+   * P1-04: initialDraftTexts ONLY restores `source === 'composer'` pendings — a pending
+   * shortcut must NEVER resurrect shortcut text as the user's composer draft after reload.
+   */
+  const [sessionDraftTexts, setSessionDraftTexts] = useState<Record<string, string>>(
+    () => initialDraftTexts(readPendingSubmissions(), draftStorageKey),
+  );
+  const sessionDraftTextsRef = useRef<Record<string, string>>(
+    initialDraftTexts(readPendingSubmissions(), draftStorageKey),
+  );
   // Keep the state variable referenced so React re-renders consumers when drafts change.
   void sessionDraftTexts;
   const [outputContracts, setOutputContracts] = useState<OutputContract[]>([]);
-  const [selectedOutputContractId, setSelectedOutputContractId] = useState<string | null>(null);
-  const [selectedOutputStrategy, setSelectedOutputStrategy] = useState('AUTO');
-  const selectedOutputContractIdRef = useRef(selectedOutputContractId);
-  const selectedOutputStrategyRef = useRef(selectedOutputStrategy);
-  selectedOutputContractIdRef.current = selectedOutputContractId;
-  selectedOutputStrategyRef.current = selectedOutputStrategy;
+  /**
+   * P2: output contract selection is session-scoped (keyed by sessionId, `__new__` for the
+   * empty pre-session state) so switching sessions never leaks templates across sessions.
+   */
+  const [sessionOutputSelections, setSessionOutputSelections] = useState<SessionOutputSelections>({});
+  const sessionOutputSelectionsRef = useRef<SessionOutputSelections>({});
+  sessionOutputSelectionsRef.current = sessionOutputSelections;
 
   const catalog = useSessionCatalog({
     // P1-03: forward the authoritative detail epoch into the stream manager on recovery.
@@ -243,6 +227,44 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const configController = useConfigController();
   const { sessions, sessionsRef, selectedSessionId, selectedSessionIdRef, detailsRef, setDetails } = catalog;
   const attachmentsController = useAttachments(selectedSessionId);
+  // P2: derived active output-contract selection for the currently selected session.
+  const activeOutputSelection = getSessionOutputSelection(sessionOutputSelections, selectedSessionId);
+  const selectedOutputContractId = activeOutputSelection.contractId;
+  const selectedOutputStrategy = activeOutputSelection.strategy;
+
+  /** Bumps the title revision for a session (manual rename or optimistic title application). */
+  function bumpTitleRevision(sessionId: string): number {
+    const next = (titleRevisionRef.current.get(sessionId) ?? 0) + 1;
+    titleRevisionRef.current.set(sessionId, next);
+    return next;
+  }
+
+  /** Reads the current title revision for a session (0 when never bumped). */
+  function currentTitleRevision(sessionId: string): number {
+    return titleRevisionRef.current.get(sessionId) ?? 0;
+  }
+
+  /**
+   * 10.4 + Fix 2: restores a session's previous title on submission failure, but ONLY when the
+   * title revision and current title still match the optimistic assignment — a manual rename
+   * during flight must never be clobbered by rollback.
+   */
+  function restoreSessionTitle(
+    sessionId: string,
+    planned: { previousTitle: string; optimisticTitle: string; appliedRevision: number },
+  ): void {
+    const currentDetail = detailsRef.current[sessionId];
+    const currentSummary = sessionsRef.current.find((s) => s.sessionId === sessionId);
+    const currentTitle = currentDetail?.title ?? currentSummary?.title ?? null;
+    const rollbackTitle = resolveRollbackTitle(currentTitle, currentTitleRevision(sessionId), planned);
+    if (rollbackTitle === null) return; // user renamed or title changed externally — do NOT overwrite
+    catalog.setSessions((current) => current.map((session) =>
+      session.sessionId === sessionId ? { ...session, title: rollbackTitle } : session));
+    catalog.setDetails((current) => {
+      const detail = current[sessionId];
+      return detail ? { ...current, [sessionId]: { ...detail, title: rollbackTitle } } : current;
+    });
+  }
 
   function setSessionDraftText(sessionId: string | null, text: string): void {
     const key = draftStorageKey(sessionId);
@@ -324,10 +346,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     });
   }
 
-  function setPendingSubmission(sessionId: string, submission: PendingSubmission | null): void {
-    const next = { ...pendingSubmitsRef.current };
-    if (submission) next[sessionId] = submission;
-    else delete next[sessionId];
+  /**
+   * P1-04: sets (or clears) the pending submission for one (sessionId, channel) slot without
+   * touching the other channel. A shortcut submission can never overwrite a composer pending.
+   */
+  function setPendingSubmission(sessionId: string, channel: SubmissionSource, submission: PendingSubmission | null): void {
+    const next = setPendingSubmissionSlot(pendingSubmitsRef.current, sessionId, channel, submission);
     pendingSubmitsRef.current = next;
     setPendingSubmits(next);
     if (Object.keys(next).length > 0) sessionStorageSet(PENDING_SUBMISSIONS_KEY, JSON.stringify(next));
@@ -337,8 +361,19 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   function handleDeletedSession(sessionId: string): void {
     managerRef.current?.abortSession(sessionId);
     clearSessionStream(sessionId);
-    setPendingSubmission(sessionId, null);
+    // P1-04: clear BOTH composer and shortcut pending slots for the deleted session.
+    const nextPending = clearPendingSubmissionsForSession(pendingSubmitsRef.current, sessionId);
+    pendingSubmitsRef.current = nextPending;
+    setPendingSubmits(nextPending);
+    if (Object.keys(nextPending).length > 0) sessionStorageSet(PENDING_SUBMISSIONS_KEY, JSON.stringify(nextPending));
+    else sessionStorageRemove(PENDING_SUBMISSIONS_KEY);
     attachmentsController.clearSession(sessionId);
+    // P2: clean up the session-scoped output-contract selection on deletion.
+    const nextOutput = removeSessionOutputSelection(sessionOutputSelectionsRef.current, sessionId);
+    if (nextOutput !== sessionOutputSelectionsRef.current) {
+      sessionOutputSelectionsRef.current = nextOutput;
+      setSessionOutputSelections(nextOutput);
+    }
     setDrafts((current) => {
       if (!(sessionId in current)) return current;
       const next = { ...current };
@@ -462,23 +497,22 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   async function refreshSessionApprovals(sessionId: string, notify = false): Promise<void> {
     // Per-session generation guard: drop stale responses that arrive after a newer fetch (P1-06).
-    const seq = (approvalSeqRef.current[sessionId] ?? 0) + 1;
-    approvalSeqRef.current[sessionId] = seq;
+    const seq = approvalGuardRef.current.begin(sessionId);
     try {
       const status = await api.getPendingApprovals(sessionId);
       if (!mountedRef.current) return;
-      if (seq !== approvalSeqRef.current[sessionId]) return; // stale
+      if (approvalGuardRef.current.isStale(sessionId, seq)) return; // stale
       const batch = status && typeof status === 'object' ? status.batch ?? null : null;
       applyAuthoritativeApproval(sessionId, batch, true);
     } catch (error) {
-      if (seq !== approvalSeqRef.current[sessionId]) return; // stale
+      if (approvalGuardRef.current.isStale(sessionId, seq)) return; // stale
       if (notify) notifyError(error);
     }
   }
 
   /** Invalidates outstanding approval reads for a session before applying a mutation (P1-06). */
   function invalidateApprovalReads(sessionId: string): void {
-    approvalSeqRef.current[sessionId] = (approvalSeqRef.current[sessionId] ?? 0) + 1;
+    approvalGuardRef.current.invalidate(sessionId);
   }
 
   /** Detach a stale suspended stream once authoritative detail says the wait ended. */
@@ -830,23 +864,39 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     });
   }
 
+  /**
+   * P2: updates the output-contract selection for the CURRENT session bucket only. Switching
+   * sessions preserves each session's own template without leaking across sessions.
+   */
   function selectOutputContract(contractId: string | null, strategy?: string): void {
-    const normalizedId = contractId && contractId.trim() ? contractId.trim() : null;
-    selectedOutputContractIdRef.current = normalizedId;
-    setSelectedOutputContractId(normalizedId);
-    if (strategy !== undefined) {
-      const normalizedStrategy = strategy.trim() ? strategy.trim().toUpperCase() : 'AUTO';
-      selectedOutputStrategyRef.current = normalizedStrategy;
-      setSelectedOutputStrategy(normalizedStrategy);
-    } else if (normalizedId === null) {
-      selectedOutputStrategyRef.current = 'AUTO';
-      setSelectedOutputStrategy('AUTO');
-    }
+    const next = setSessionOutputSelection(sessionOutputSelectionsRef.current, selectedSessionIdRef.current, contractId, strategy);
+    sessionOutputSelectionsRef.current = next;
+    setSessionOutputSelections(next);
+  }
+
+  /**
+   * P2: moves the output-contract selection when the first submission creates its session
+   * (mirrors transferSessionDraftText / attachmentsController.transferDrafts).
+   */
+  function moveSessionOutputSelection(fromSessionId: string | null, toSessionId: string): void {
+    const next = transferSessionOutputSelection(sessionOutputSelectionsRef.current, fromSessionId, toSessionId);
+    if (next === sessionOutputSelectionsRef.current) return;
+    sessionOutputSelectionsRef.current = next;
+    setSessionOutputSelections(next);
+  }
+
+  /** Reads the output-contract selection for a specific session bucket (used by submit). */
+  function readSessionOutputSelection(sessionId: string | null): SessionOutputSelection {
+    return getSessionOutputSelection(sessionOutputSelectionsRef.current, sessionId);
   }
 
   async function submit(text: string, mode: ComposerMode = 'steer', options: StudioSubmitOptions = {}): Promise<boolean> {
     const normalized = text.trim();
     const sessionIdBefore = selectedSessionIdRef.current;
+    // P1-04: explicit submission ownership. Shortcut submissions (Welcome quick cards) never
+    // consume the composer's staged attachments, never clear the unsent draft, and never
+    // overwrite the user's session contract selection.
+    const source: SubmissionSource = options.source ?? 'composer';
     // P1-05: capture BEFORE the first await in submit — including await createSession() for a
     // new session. If createSession maps the draft to a new bucket, any edit made during that
     // await carries a newer mapped revision and is preserved by the settlement guard.
@@ -854,8 +904,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     const selectedRuns = sessionIdBefore ? currentRunIdsForSession(sessionIdBefore) : { active: null, suspended: null };
     const staged = attachmentsController.getAttachments(sessionIdBefore);
     const explicitFiles = options.files;
-    // Steer/follow-up endpoints are text-only, so staged drafts stay parked for the next new run.
-    const files = explicitFiles ?? (selectedRuns.active ? [] : staged.map((item) => item.file));
+    // P1-04: file selection is delegated to the production helper — shortcuts ONLY send
+    // explicitly-passed files, never the composer's staged drafts.
+    const files = selectSubmissionFiles(source, explicitFiles, staged.map((item) => item.file), Boolean(selectedRuns.active));
     const hasFiles = files.length > 0;
     if (!normalized && !hasFiles) return false;
 
@@ -884,7 +935,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         ensureStream(runningSessionId, runningRunId);
         if (mode === 'steer') await api.steerRun(runningRunId, normalized);
         else await api.followUpRun(runningRunId, normalized);
-        if (shouldClearDraftText(draftRevisionsRef.current, runningSessionId, submittedRevision)) {
+        // P1-04: shortcut submissions never clear the composer's unsent draft text.
+        if (shouldSettleDraftText(source, shouldClearDraftText(draftRevisionsRef.current, runningSessionId, submittedRevision))) {
           clearSessionDraftText(runningSessionId);
         }
         const optimistic: ChatMessage = {
@@ -915,6 +967,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
 
     let targetSessionId = sessionIdBefore;
+    // 10.4 + Fix 2: track the previous title, optimistic title, and applied revision so a
+    // failed submission can restore the previous title ONLY when nothing has changed since.
+    let previousTitle: string | null = null;
+    let optimisticTitle: string | null = null;
+    let optimisticTitleAppliedRevision = 0;
+    let optimisticTitleApplied = false;
     if (!targetSessionId) {
       const fallbackTitle = normalized
         ? titleFromText(normalized)
@@ -924,41 +982,89 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const created = await catalog.createSession(fallbackTitle);
       if (!created) return false;
       targetSessionId = created.sessionId;
-      attachmentsController.transferDrafts(sessionIdBefore, targetSessionId);
+      const newSessionId = created.sessionId;
+      attachmentsController.transferDrafts(sessionIdBefore, newSessionId);
       // P1-05: move the text draft into the new session bucket as well, so revision-guarded
       // settlement targets the same draft the composer reads (and __new__ never resurrects it).
-      transferSessionDraftText(sessionIdBefore, targetSessionId);
+      transferSessionDraftText(sessionIdBefore, newSessionId);
+      // P2: move the output-contract selection into the new session bucket too.
+      moveSessionOutputSelection(sessionIdBefore, newSessionId);
     }
     const effectiveTarget = targetSessionId;
 
+    // 10.4: optimistic title replacement applies to BOTH newly-created sessions AND
+    // pre-existing "New session" sessions (e.g. user clicked sidebar "新建会话" first).
+    // NEVER overwrite a manually-renamed title. Uses the production sessionTitle helper.
+    if (normalized) {
+      const currentTitle = detailsRef.current[effectiveTarget]?.title
+        ?? sessionsRef.current.find((s) => s.sessionId === effectiveTarget)?.title
+        ?? '';
+      const titleChange = planOptimisticTitleChange(currentTitle, normalized);
+      if (titleChange) {
+        previousTitle = titleChange.previousTitle;
+        optimisticTitle = titleChange.nextTitle;
+        optimisticTitleApplied = true;
+        // Fix 2: bump the title revision when applying the optimistic title so a later manual
+        // rename (which also bumps) will cause rollback to be refused.
+        optimisticTitleAppliedRevision = bumpTitleRevision(effectiveTarget);
+        catalog.setSessions((current) => current.map((session) =>
+          session.sessionId === effectiveTarget ? { ...session, title: titleChange.nextTitle } : session));
+        catalog.setDetails((current) => {
+          const detail = current[effectiveTarget];
+          return detail ? { ...current, [effectiveTarget]: { ...detail, title: titleChange.nextTitle } } : current;
+        });
+      }
+    }
+
+    // P2: read the output-contract selection from the TARGET session's bucket (session-scoped,
+    // no cross-session leakage). Shortcut options override explicitly but never persist.
+    const sessionSelection = readSessionOutputSelection(effectiveTarget);
     const contractInput = options.outputContractId !== undefined
       ? options.outputContractId
-      : selectedOutputContractIdRef.current;
+      : sessionSelection.contractId;
     const contractId = contractInput && contractInput.trim() ? contractInput.trim() : null;
-    const rawStrategy = options.outputStrategy ?? selectedOutputStrategyRef.current;
+    const rawStrategy = options.outputStrategy ?? sessionSelection.strategy;
     const strategy = contractId
       ? rawStrategy && rawStrategy.trim() ? rawStrategy.trim().toUpperCase() : 'AUTO'
       : undefined;
-    const fingerprint = submissionFingerprint(normalized, files, contractId, strategy);
+    // 10.6: content-based fingerprint. Returns null when any file is unreadable — in that case
+    // we MUST NOT reuse a retry operationKey (no metadata-only fallback).
+    const fingerprint = await submissionFingerprint(normalized, files, contractId, strategy);
+    if (files.length > 0 && fingerprint === null) {
+      // 10.4 + Fix 2: roll back the optimistic title — the submission never reached the backend.
+      // Revision-guarded: a manual rename during flight is never clobbered.
+      if (optimisticTitleApplied && previousTitle !== null && optimisticTitle !== null) {
+        restoreSessionTitle(effectiveTarget, {
+          previousTitle,
+          optimisticTitle,
+          appliedRevision: optimisticTitleAppliedRevision,
+        });
+      }
+      pushToast({
+        variant: 'error',
+        title: '附件无法读取',
+        description: '无法计算附件内容指纹，已取消本次提交以避免误复用操作键。请重新选择文件后重试。',
+      });
+      return false;
+    }
 
-    const usedStagedAttachments = explicitFiles === undefined
-      || (
-        staged.length > 0
-        && explicitFiles.length === staged.length
-        && explicitFiles.every((file, index) => file === staged[index].file)
-      );
+    // P1-04: shortcuts never settle the composer's staged attachments — submittedAttachmentIds
+    // stays empty so acceptance cannot remove files the user staged for a different message.
+    const usedStagedAttachments = computeUsedStagedAttachments(source, explicitFiles, staged.map((item) => item.file));
     // P1-05: capture the exact staged attachment IDs at submission time so the provider can
     // remove ONLY those IDs on success, preserving files added while the request was in flight.
     const submittedAttachmentIds = usedStagedAttachments ? staged.map((item) => item.id) : [];
 
-    const existingPending = pendingSubmitsRef.current[effectiveTarget];
+    // P1-04: pending submissions are tracked per (sessionId, channel) — a shortcut submission
+    // NEVER overwrites an unresolved composer pending submission (and its operationKey).
+    const existingPending = getPendingSubmission(pendingSubmitsRef.current, effectiveTarget, source);
     // Reuse the persisted key only for an identical retry so an ambiguous POST stays idempotent.
     const operationKey = existingPending
       && existingPending.text === normalized
       && (!existingPending.fingerprint || existingPending.fingerprint === fingerprint)
       ? existingPending.operationKey
       : createOperationKey();
-    setPendingSubmission(effectiveTarget, { operationKey, text: normalized, fingerprint, submittedAttachmentIds });
+    setPendingSubmission(effectiveTarget, source, { operationKey, text: normalized, ...(fingerprint ? { fingerprint } : {}), submittedAttachmentIds, source });
     const optimistic: ChatMessage = {
       entryId: `local-${operationKey}`,
       parentId: null,
@@ -975,6 +1081,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         [effectiveTarget]: (current[effectiveTarget] ?? []).filter((message) => message.entryId !== optimistic.entryId),
       }));
     };
+    /** 10.4 + Fix 2: restores the previous default title when the submission fails before a run is adopted. */
+    const rollbackOptimisticTitle = (): void => {
+      if (optimisticTitleApplied && previousTitle !== null && optimisticTitle !== null) {
+        restoreSessionTitle(effectiveTarget, {
+          previousTitle,
+          optimisticTitle,
+          appliedRevision: optimisticTitleAppliedRevision,
+        });
+      }
+    };
     try {
       const accepted = await api.startRun(effectiveTarget, {
         ...(normalized ? { text: normalized } : {}),
@@ -982,7 +1098,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         ...(contractId ? { outputContractId: contractId, outputStrategy: strategy } : {}),
         ...(hasFiles ? { files } : {}),
       });
-      setPendingSubmission(effectiveTarget, null);
+      setPendingSubmission(effectiveTarget, source, null);
       setDrafts((current) => {
         if (!(effectiveTarget in current)) return current;
         const next = { ...current };
@@ -991,12 +1107,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       });
       // P1-05: StudioProvider is the SOLE owner of attachment settlement. Remove ONLY the
       // submitted IDs from the effectiveTarget session, preserving files added mid-flight.
-      if (submittedAttachmentIds.length > 0) {
-        attachmentsController.removeAttachmentsByIds(effectiveTarget, submittedAttachmentIds);
+      // P1-04: shortcut submissions never remove the composer's staged attachments.
+      const removableIds = settleableAttachmentIds(source, submittedAttachmentIds);
+      if (removableIds.length > 0) {
+        attachmentsController.removeAttachmentsByIds(effectiveTarget, removableIds);
       }
       // P1-05: clear the session-scoped text draft on confirmed acceptance ONLY when no newer
       // text was typed while the request was in flight.
-      if (shouldClearDraftText(draftRevisionsRef.current, effectiveTarget, submittedRevision)) {
+      // P1-04: shortcut submissions never clear the composer's unsent draft text.
+      if (shouldSettleDraftText(source, shouldClearDraftText(draftRevisionsRef.current, effectiveTarget, submittedRevision))) {
         clearSessionDraftText(effectiveTarget);
       }
       if (contractId) runContractsRef.current[accepted.runId] = contractId;
@@ -1010,6 +1129,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           updatedAt: new Date().toISOString(),
         }
         : session));
+      // 10.5: optimistically sync eligibleParentRunId to the accepted runId so manual
+      // delegation is immediately available; reconciled against the backend on refresh.
+      // DEMO-FRONTEND-R3 Fix 1: only adopt when the accepted state is strictly active/suspended;
+      // a CANCEL_REQUESTED/CANCELLED/terminal accepted run must NOT clobber authoritative state.
       catalog.setDetails((current) => {
         const detail = current[effectiveTarget];
         return detail
@@ -1021,6 +1144,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               suspendedRunId: null,
               runState: acceptedState,
               pendingApproval: null,
+              eligibleParentRunId: resolveOptimisticEligibleParentRunId(
+                detail.eligibleParentRunId,
+                accepted.runId,
+                acceptedState,
+              ),
             },
           }
           : current;
@@ -1040,12 +1168,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       // confirm the side effect. Show the dedicated warning and preserve the draft for manual
       // reconciliation. NEVER auto-retry.
       if (isOutcomeUnknownError(error)) {
+        rollbackOptimisticTitle();
         notifyError(error);
         return false;
       }
       const ambiguous = error instanceof ApiError && (error.status === 0 || error.status >= 500);
       if (!ambiguous) {
-        setPendingSubmission(effectiveTarget, null);
+        setPendingSubmission(effectiveTarget, source, null);
+        rollbackOptimisticTitle();
         notifyError(error);
         return false;
       }
@@ -1091,7 +1221,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const adoptedRunId = confirmedOperation.runId;
         const adoptedState = confirmedOperation.state ?? 'RUNNING';
         const adoptedSuspended = adoptedState === 'WAITING_APPROVAL' || adoptedState === 'SUSPENDED';
-        setPendingSubmission(effectiveTarget, null);
+        setPendingSubmission(effectiveTarget, source, null);
         setDrafts((current) => {
           if (!(effectiveTarget in current)) return current;
           const next = { ...current };
@@ -1099,11 +1229,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           return next;
         });
         // P1-05: remove only the submitted attachment IDs, preserving files added mid-flight.
-        if (submittedAttachmentIds.length > 0) {
-          attachmentsController.removeAttachmentsByIds(effectiveTarget, submittedAttachmentIds);
+        // P1-04: shortcut submissions never remove the composer's staged attachments.
+        const removableIds = settleableAttachmentIds(source, submittedAttachmentIds);
+        if (removableIds.length > 0) {
+          attachmentsController.removeAttachmentsByIds(effectiveTarget, removableIds);
         }
         // P1-05: same revision guard as the direct-acceptance path.
-        if (shouldClearDraftText(draftRevisionsRef.current, effectiveTarget, submittedRevision)) {
+        // P1-04: shortcut submissions never clear the composer's unsent draft text.
+        if (shouldSettleDraftText(source, shouldClearDraftText(draftRevisionsRef.current, effectiveTarget, submittedRevision))) {
           clearSessionDraftText(effectiveTarget);
         }
         if (contractId) runContractsRef.current[adoptedRunId] = contractId;
@@ -1116,6 +1249,26 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             updatedAt: new Date().toISOString(),
           }
           : session));
+        // 10.5: optimistically sync eligibleParentRunId to the adopted run.
+        // DEMO-FRONTEND-R3 Fix 1: the operation lookup returns the DURABLE run state, which can
+        // already be CANCEL_REQUESTED/CANCELLED — never overwrite authoritative eligibleParentRunId
+        // (including an older eligible parent or null) with a non-eligible adopted run.
+        catalog.setDetails((current) => {
+          const detail = current[effectiveTarget];
+          return detail
+            ? {
+              ...current,
+              [effectiveTarget]: {
+                ...detail,
+                eligibleParentRunId: resolveOptimisticEligibleParentRunId(
+                  detail.eligibleParentRunId,
+                  adoptedRunId,
+                  adoptedState,
+                ),
+              },
+            }
+            : current;
+        });
         if (adoptedSuspended) {
           const currentStream = streamsRef.current[effectiveTarget];
           const base = currentStream?.runId === adoptedRunId ? currentStream : emptyStream(effectiveTarget, adoptedRunId, 'closed');
@@ -1147,6 +1300,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         return true;
       }
       // Not confirmed: preserve the draft & operationKey so the user can safely retry idempotently.
+      rollbackOptimisticTitle();
       pushToast({
         variant: 'error',
         title: errorTitle(error),
@@ -1279,6 +1433,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             suspendedRunId: null,
             pendingApproval: null,
             runState: state,
+            // 10.5: a resumed (non-cancelled) run is immediately eligible as a delegation parent.
+            // DEMO-FRONTEND-R3 Fix 1: guard with resolveOptimisticEligibleParentRunId so a
+            // resumed run already in a terminal/cancelled state never clobbers authoritative state.
+            eligibleParentRunId: resolveOptimisticEligibleParentRunId(
+              detail.eligibleParentRunId,
+              runId,
+              state,
+            ),
           },
         }
         : current;
@@ -1368,17 +1530,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       return undefined;
     }
     if (!trimmedTask) return undefined;
-    const runs = currentRunIdsForSession(sessionId);
     const detail = detailsRef.current[sessionId];
-    const lastChild = detail?.children?.[(detail.children?.length ?? 0) - 1];
-    const parentRunId = runs.active
-      ?? runs.suspended
-      ?? detail?.activeRunId
-      ?? detail?.suspendedRunId
-      ?? lastChild?.parentRunId
-      ?? null;
+    // P1-04/10.5: use the shared production helper — NEVER infer the parent from children[last].
+    const parentRunId = resolveDelegationParentRunId(detail);
     if (!parentRunId) {
-      pushToast({ variant: 'info', title: '暂无可派生子任务的运行', description: '请先发送消息或等待审批运行启动后再创建子任务' });
+      pushToast({ variant: 'info', title: '暂无可派生子任务的运行', description: '请先完成至少一次对话后再委派子任务' });
       return undefined;
     }
     try {
@@ -1415,16 +1571,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     if (!sessionId) return;
     await catalog.loadSession(sessionId, false, true);
     const detail = detailsRef.current[sessionId];
-    const runs = currentRunIdsForSession(sessionId);
-    const lastChild = detail?.children?.[(detail.children?.length ?? 0) - 1];
-    // P2-06: keep explicit parent-run selection — prefer the caller-provided parentRunId,
-    // then the active/suspended run, then the last child's parent (never a historical fallback).
+    // P1-04/P2-06: prefer the caller-provided parentRunId, then the backend-provided
+    // eligibleParentRunId via the shared helper. Never infer from children[last].
     const parentRunId = parentRunIdParam
-      ?? runs.active
-      ?? runs.suspended
-      ?? detail?.activeRunId
-      ?? detail?.suspendedRunId
-      ?? lastChild?.parentRunId
+      ?? resolveDelegationParentRunId(detail)
       ?? null;
     if (parentRunId) {
       try {
@@ -1454,9 +1604,19 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     managerRef.current?.markAbortRequested(runId);
     try {
       await api.abortRun(runId, '用户在 Agent Studio 中主动停止');
+      // 10.5: immediately clear the optimistic eligibleParentRunId if it pointed to the
+      // cancelled run, then refresh authoritative SessionDetail so it falls back to any prior
+      // non-cancelled run or null.
+      catalog.setDetails((current) => {
+        const detail = current[sessionId];
+        if (!detail || detail.eligibleParentRunId !== runId) return current;
+        return { ...current, [sessionId]: { ...detail, eligibleParentRunId: null } };
+      });
       if (wasSuspended) {
         // Suspended runs intentionally have no live SSE; refresh so abort settlement converges.
         await refreshSessionSnapshot(sessionId);
+      } else {
+        void catalog.loadSession(sessionId, false, true);
       }
       pushToast({ variant: 'info', title: '停止请求已发送', description: '正在等待运行进入终态' });
     } catch (error) {
@@ -1538,7 +1698,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     connection: stream?.connection ?? (activeRunId ? 'connecting' : 'idle'),
     streamError: stream?.error ?? null,
     correctionStatus: liveStream?.correctionStatus ?? null,
-    pendingDraft: selectedSessionId ? pendingSubmits[selectedSessionId]?.text ?? null : null,
+    pendingDraft: selectedSessionId
+      ? getPendingSubmission(pendingSubmits, selectedSessionId, 'composer')?.text ?? null
+      : null,
     draftText: getSessionDraftText(selectedSessionId),
     setDraftText: (text: string) => setSessionDraftText(selectedSessionId, text),
     outputContracts,
@@ -1549,7 +1711,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     children: detail?.children ?? [],
     selectSession: catalog.setSelectedSessionId,
     createSession: catalog.createSession,
-    renameSession: catalog.renameSession,
+    renameSession: async (sessionId: string, title: string) => {
+      const result = await catalog.renameSession(sessionId, title);
+      // Fix 2: bump the title revision on successful manual rename so an in-flight optimistic
+      // title rollback is refused (the user's manual rename must never be clobbered).
+      if (result) bumpTitleRevision(sessionId);
+      return result;
+    },
     deleteSession: catalog.deleteSession,
     refreshSessions: async () => {
       await catalog.loadSessions(true);

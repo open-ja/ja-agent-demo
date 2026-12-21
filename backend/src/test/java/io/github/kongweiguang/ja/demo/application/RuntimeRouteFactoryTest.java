@@ -10,11 +10,13 @@ import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 /**
- * Verifies demo and live routes declare explicit multimodal and structured-output capabilities.
+ * Verifies the explicit route+model capability matrix across demo, verified official origins,
+ * unknown models, arbitrary gateways, and route-scoped overrides.
  *
  * @author kongweiguang
  */
@@ -41,64 +43,364 @@ class RuntimeRouteFactoryTest {
         assertThat(capabilities.attachmentLimits()).isEqualTo(AttachmentLimits.defaults());
     }
 
-    /** Local OpenAI-compatible gateways keep tools but leave native JSON Schema off for tool fallback. */
+    /**
+     * DeepSeek official origin and configured Magpie origin receive conservative truthful defaults:
+     * tools and text documents only, no image, no PDF, no native schema, no forced tool choice.
+     */
     @Test
-    void openAiCompatibleGatewayUsesToolFallbackCapabilities() {
-        ModelRef model = RuntimeRouteFactory.modelRef(live(
+    void deepSeekAndMagpieUseConservativeCapabilities() {
+        ModelRef deepseek = RuntimeRouteFactory.modelRef(live(
+                "deepseek",
+                ModelApi.OPENAI_COMPLETIONS,
+                "deepseek-chat",
+                "https://api.deepseek.com/chat/completions"));
+        ModelCapabilities deepseekCaps = deepseek.capabilities();
+
+        assertThat(deepseekCaps.tools()).isTrue();
+        assertThat(deepseekCaps.namedToolChoice()).isFalse();
+        assertThat(deepseekCaps.nativeJsonSchema()).isFalse();
+        assertThat(deepseekCaps.nativeJsonSchemaWithTools()).isFalse();
+        assertThat(deepseekCaps.inputModalities()).containsExactlyInAnyOrder(
+                MediaModality.TEXT,
+                MediaModality.TEXT_DOCUMENT);
+        assertThat(deepseekCaps.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(deepseekCaps.supportsModality(MediaModality.PDF)).isFalse();
+
+        ModelRef magpie = RuntimeRouteFactory.modelRef(live(
                 "magpie",
                 ModelApi.OPENAI_COMPLETIONS,
                 "auto/deepseek-v4.1-flash",
                 "http://127.0.0.1:3425/v1"));
-        ModelCapabilities capabilities = model.capabilities();
+        ModelCapabilities magpieCaps = magpie.capabilities();
 
-        assertThat(model.endpoint().toString())
+        assertThat(magpie.endpoint().toString())
                 .isEqualTo("http://127.0.0.1:3425/v1/chat/completions");
-        assertThat(capabilities.tools()).isTrue();
-        assertThat(capabilities.namedToolChoice()).isTrue();
-        assertThat(capabilities.nativeJsonSchema()).isFalse();
-        assertThat(capabilities.nativeJsonSchemaWithTools()).isFalse();
-        assertThat(capabilities.inputModalities()).containsExactlyInAnyOrder(
+        assertThat(magpieCaps.tools()).isTrue();
+        assertThat(magpieCaps.namedToolChoice()).isFalse();
+        assertThat(magpieCaps.nativeJsonSchema()).isFalse();
+        assertThat(magpieCaps.inputModalities()).containsExactlyInAnyOrder(
+                MediaModality.TEXT,
+                MediaModality.TEXT_DOCUMENT);
+        assertThat(magpieCaps.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(magpieCaps.supportsModality(MediaModality.PDF)).isFalse();
+    }
+
+    /** Verified OpenAI multimodal models on the official origin advertise full capabilities. */
+    @Test
+    void verifiedOpenAiMultimodalModelsAdvertiseFullCapabilities() {
+        // gpt-4o on official origin: image + PDF + native schema + named tool choice.
+        ModelCapabilities openAiGpt4o = RuntimeRouteFactory.modelRef(live(
+                "openai",
+                ModelApi.OPENAI_RESPONSES,
+                "gpt-4o",
+                "https://api.openai.com/v1/responses")).capabilities();
+        assertThat(openAiGpt4o.tools()).isTrue();
+        assertThat(openAiGpt4o.namedToolChoice()).isTrue();
+        assertThat(openAiGpt4o.nativeJsonSchema()).isTrue();
+        assertThat(openAiGpt4o.nativeJsonSchemaWithTools()).isTrue();
+        assertThat(openAiGpt4o.inputModalities()).containsExactlyInAnyOrder(
                 MediaModality.TEXT,
                 MediaModality.IMAGE,
                 MediaModality.PDF,
                 MediaModality.TEXT_DOCUMENT);
-        assertThat(capabilities.allowedMimeTypes())
-                .containsAll(AttachmentLimits.defaults().allowedMimeTypes());
-    }
 
-    /** Official OpenAI routes keep native strict schema while other live routes remain conservative. */
-    @Test
-    void officialOpenAiRouteEnablesNativeSchemaAndAnthropicKeepsFallback() {
-        ModelCapabilities openAi = RuntimeRouteFactory.modelRef(live(
+        // gpt-4.1-mini on official origin: image + schema + namedToolChoice true (P1-07 regression).
+        ModelCapabilities gpt41Mini = RuntimeRouteFactory.modelRef(live(
                 "openai",
                 ModelApi.OPENAI_RESPONSES,
                 "gpt-4.1-mini",
                 "https://api.openai.com/v1/responses")).capabilities();
-        assertThat(openAi.tools()).isTrue();
-        assertThat(openAi.namedToolChoice()).isTrue();
-        assertThat(openAi.nativeJsonSchema()).isTrue();
-        assertThat(openAi.nativeJsonSchemaWithTools()).isTrue();
-        assertThat(openAi.inputModalities()).containsExactlyInAnyOrder(
-                MediaModality.TEXT,
-                MediaModality.IMAGE,
-                MediaModality.PDF,
-                MediaModality.TEXT_DOCUMENT);
+        assertThat(gpt41Mini.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(gpt41Mini.nativeJsonSchema()).isTrue();
+        assertThat(gpt41Mini.namedToolChoice()).isTrue();
+    }
 
+    /** Verified Anthropic Claude multimodal models on the official origin advertise image+PDF. */
+    @Test
+    void verifiedAnthropicMultimodalModelsAdvertiseImageAndPdf() {
+        // claude-3-5-sonnet on official origin: image + PDF + namedToolChoice, no native schema.
         ModelCapabilities anthropic = RuntimeRouteFactory.modelRef(live(
                 "anthropic",
                 ModelApi.ANTHROPIC_MESSAGES,
                 "claude-3-5-sonnet-latest",
                 "https://api.anthropic.com/v1/messages")).capabilities();
         assertThat(anthropic.tools()).isTrue();
-        assertThat(anthropic.namedToolChoice()).isTrue();
         assertThat(anthropic.nativeJsonSchema()).isFalse();
-        assertThat(anthropic.inputModalities()).isEqualTo(Set.of(
+        assertThat(anthropic.namedToolChoice()).isTrue();
+        assertThat(anthropic.inputModalities()).containsExactlyInAnyOrder(
                 MediaModality.TEXT,
                 MediaModality.IMAGE,
                 MediaModality.PDF,
-                MediaModality.TEXT_DOCUMENT));
-        assertThat(anthropic.allowedMimeTypes())
-                .containsAll(AttachmentLimits.defaults().allowedMimeTypes());
+                MediaModality.TEXT_DOCUMENT);
+
+        // claude-sonnet-4-5 on official origin: image + PDF + namedToolChoice true (P1-07 regression).
+        ModelCapabilities sonnet45 = RuntimeRouteFactory.modelRef(live(
+                "anthropic",
+                ModelApi.ANTHROPIC_MESSAGES,
+                "claude-sonnet-4-5",
+                "https://api.anthropic.com/v1/messages")).capabilities();
+        assertThat(sonnet45.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(sonnet45.supportsModality(MediaModality.PDF)).isTrue();
+        assertThat(sonnet45.namedToolChoice()).isTrue();
+    }
+
+    /** Unknown model on the official OpenAI origin stays strictly conservative (P1-07). */
+    @Test
+    void unknownModelOnOfficialOpenAiOriginStaysConservative() {
+        ModelCapabilities unknown = RuntimeRouteFactory.modelRef(live(
+                "openai",
+                ModelApi.OPENAI_RESPONSES,
+                "unknown-model-x",
+                "https://api.openai.com/v1/responses")).capabilities();
+
+        assertThat(unknown.tools()).isTrue();
+        assertThat(unknown.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(unknown.supportsModality(MediaModality.PDF)).isFalse();
+        assertThat(unknown.nativeJsonSchema()).isFalse();
+        assertThat(unknown.nativeJsonSchemaWithTools()).isFalse();
+        assertThat(unknown.namedToolChoice()).isFalse();
+        assertThat(unknown.inputModalities()).containsExactlyInAnyOrder(
+                MediaModality.TEXT,
+                MediaModality.TEXT_DOCUMENT);
+    }
+
+    /** Unknown model on the official Anthropic origin stays strictly conservative. */
+    @Test
+    void unknownModelOnOfficialAnthropicOriginStaysConservative() {
+        ModelCapabilities unknown = RuntimeRouteFactory.modelRef(live(
+                "anthropic",
+                ModelApi.ANTHROPIC_MESSAGES,
+                "unknown-claude-x",
+                "https://api.anthropic.com/v1/messages")).capabilities();
+
+        assertThat(unknown.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(unknown.supportsModality(MediaModality.PDF)).isFalse();
+        assertThat(unknown.nativeJsonSchema()).isFalse();
+        assertThat(unknown.namedToolChoice()).isFalse();
+    }
+
+    /**
+     * Arbitrary custom gateways never inherit multimodal or native-schema capabilities, even when
+     * the model is named like a known multimodal family (P1-07).
+     */
+    @Test
+    void unknownCustomGatewayStaysConservative() {
+        ModelCapabilities custom = RuntimeRouteFactory.modelRef(live(
+                "custom-provider",
+                ModelApi.OPENAI_COMPLETIONS,
+                "some-random-model",
+                "https://gateway.example.com/v1/chat/completions")).capabilities();
+
+        assertThat(custom.tools()).isTrue();
+        assertThat(custom.namedToolChoice()).isFalse();
+        assertThat(custom.nativeJsonSchema()).isFalse();
+        assertThat(custom.nativeJsonSchemaWithTools()).isFalse();
+        assertThat(custom.inputModalities()).containsExactlyInAnyOrder(
+                MediaModality.TEXT,
+                MediaModality.TEXT_DOCUMENT);
+        assertThat(custom.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(custom.supportsModality(MediaModality.PDF)).isFalse();
+    }
+
+    /** A gateway named gpt-4o on an untrusted origin still gets conservative defaults (P1-07). */
+    @Test
+    void gpt4oOnUntrustedGatewayStaysConservative() {
+        ModelCapabilities untrusted = RuntimeRouteFactory.modelRef(live(
+                "openai",
+                ModelApi.OPENAI_COMPLETIONS,
+                "gpt-4o",
+                "https://untrusted-gateway.example/v1/chat/completions")).capabilities();
+
+        assertThat(untrusted.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(untrusted.supportsModality(MediaModality.PDF)).isFalse();
+        assertThat(untrusted.nativeJsonSchema()).isFalse();
+        assertThat(untrusted.namedToolChoice()).isFalse();
+    }
+
+    /** Explicit capability overrides in DemoProperties take precedence over defaults. */
+    @Test
+    void explicitCapabilityOverridesTakePrecedence() {
+        DemoProperties properties = new DemoProperties();
+        DemoProperties.CapabilityOverride override = new DemoProperties.CapabilityOverride();
+        override.setProvider("custom-provider");
+        override.setModelPrefix("some-random");
+        override.setImage(true);
+        override.setPdf(true);
+        override.setToolChoice(true);
+        properties.setCapabilityOverrides(List.of(override));
+
+        ModelCapabilities custom = RuntimeRouteFactory.modelRef(live(
+                "custom-provider",
+                ModelApi.OPENAI_COMPLETIONS,
+                "some-random-model",
+                "https://gateway.example.com/v1/chat/completions"), properties).capabilities();
+
+        assertThat(custom.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(custom.supportsModality(MediaModality.PDF)).isTrue();
+        assertThat(custom.namedToolChoice()).isTrue();
+    }
+
+    /**
+     * Route-scoped CapabilityOverride matches ONLY its specified origin/provider/api (P1-07).
+     * An override scoped to one gateway must not bleed onto a different gateway with the same
+     * provider and model prefix.
+     */
+    @Test
+    void routeScopedOverrideMatchesOnlyExactOrigin() {
+        DemoProperties properties = new DemoProperties();
+        DemoProperties.CapabilityOverride override = new DemoProperties.CapabilityOverride();
+        override.setProvider("custom-provider");
+        override.setApi(ModelApi.OPENAI_COMPLETIONS);
+        override.setOrigin("https://gateway-a.example.com:443");
+        override.setModelPrefix("some-random");
+        override.setImage(true);
+        override.setPdf(true);
+        override.setToolChoice(true);
+        properties.setCapabilityOverrides(List.of(override));
+
+        // Matching origin: override applies.
+        ModelCapabilities matching = RuntimeRouteFactory.modelRef(live(
+                "custom-provider",
+                ModelApi.OPENAI_COMPLETIONS,
+                "some-random-model",
+                "https://gateway-a.example.com/v1/chat/completions"), properties).capabilities();
+        assertThat(matching.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(matching.namedToolChoice()).isTrue();
+
+        // Different origin, same provider+model: override must NOT apply.
+        ModelCapabilities differentOrigin = RuntimeRouteFactory.modelRef(live(
+                "custom-provider",
+                ModelApi.OPENAI_COMPLETIONS,
+                "some-random-model",
+                "https://gateway-b.example.com/v1/chat/completions"), properties).capabilities();
+        assertThat(differentOrigin.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(differentOrigin.namedToolChoice()).isFalse();
+
+        // Different API, same origin+provider: override must NOT apply.
+        ModelCapabilities differentApi = RuntimeRouteFactory.modelRef(live(
+                "custom-provider",
+                ModelApi.OPENAI_RESPONSES,
+                "some-random-model",
+                "https://gateway-a.example.com/v1/responses"), properties).capabilities();
+        assertThat(differentApi.supportsModality(MediaModality.IMAGE)).isFalse();
+
+        // Different provider, same origin+api: override must NOT apply.
+        ModelCapabilities differentProvider = RuntimeRouteFactory.modelRef(live(
+                "other-provider",
+                ModelApi.OPENAI_COMPLETIONS,
+                "some-random-model",
+                "https://gateway-a.example.com/v1/chat/completions"), properties).capabilities();
+        assertThat(differentProvider.supportsModality(MediaModality.IMAGE)).isFalse();
+    }
+
+    /**
+     * Fix #10: colliding model names that merely share a prefix with a verified model must
+     * receive STRICTLY CONSERVATIVE defaults on official origins — no image, no PDF, no
+     * nativeJsonSchema, no namedToolChoice.
+     */
+    @Test
+    void collidingPrefixModelsOnOfficialOriginsStayConservative() {
+        // gpt-4o-unverified must NOT inherit gpt-4o capabilities.
+        ModelCapabilities gpt4oUnverified = RuntimeRouteFactory.modelRef(live(
+                "openai",
+                ModelApi.OPENAI_RESPONSES,
+                "gpt-4o-unverified",
+                "https://api.openai.com/v1/responses")).capabilities();
+        assertThat(gpt4oUnverified.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(gpt4oUnverified.supportsModality(MediaModality.PDF)).isFalse();
+        assertThat(gpt4oUnverified.nativeJsonSchema()).isFalse();
+        assertThat(gpt4oUnverified.nativeJsonSchemaWithTools()).isFalse();
+        assertThat(gpt4oUnverified.namedToolChoice()).isFalse();
+
+        // o123-unknown must NOT inherit o1/o3 capabilities.
+        ModelCapabilities o123Unknown = RuntimeRouteFactory.modelRef(live(
+                "openai",
+                ModelApi.OPENAI_RESPONSES,
+                "o123-unknown",
+                "https://api.openai.com/v1/responses")).capabilities();
+        assertThat(o123Unknown.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(o123Unknown.supportsModality(MediaModality.PDF)).isFalse();
+        assertThat(o123Unknown.nativeJsonSchema()).isFalse();
+        assertThat(o123Unknown.namedToolChoice()).isFalse();
+
+        // claude-9-future-unknown must NOT inherit any Claude capabilities.
+        ModelCapabilities claudeFuture = RuntimeRouteFactory.modelRef(live(
+                "anthropic",
+                ModelApi.ANTHROPIC_MESSAGES,
+                "claude-9-future-unknown",
+                "https://api.anthropic.com/v1/messages")).capabilities();
+        assertThat(claudeFuture.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(claudeFuture.supportsModality(MediaModality.PDF)).isFalse();
+        assertThat(claudeFuture.nativeJsonSchema()).isFalse();
+        assertThat(claudeFuture.namedToolChoice()).isFalse();
+    }
+
+    /**
+     * Fix #10: exact verified model IDs and their dated snapshots DO receive enhanced
+     * capabilities on the official origin with a compatible protocol.
+     */
+    @Test
+    void exactVerifiedModelsAndDatedSnapshotsReceiveEnhancedCapabilities() {
+        // Exact verified OpenAI ID.
+        ModelCapabilities gpt4o = RuntimeRouteFactory.modelRef(live(
+                "openai", ModelApi.OPENAI_RESPONSES, "gpt-4o",
+                "https://api.openai.com/v1/responses")).capabilities();
+        assertThat(gpt4o.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(gpt4o.nativeJsonSchema()).isTrue();
+        assertThat(gpt4o.namedToolChoice()).isTrue();
+
+        // Dated snapshot of a verified OpenAI ID.
+        ModelCapabilities gpt4oDated = RuntimeRouteFactory.modelRef(live(
+                "openai", ModelApi.OPENAI_RESPONSES, "gpt-4o-2024-08-06",
+                "https://api.openai.com/v1/responses")).capabilities();
+        assertThat(gpt4oDated.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(gpt4oDated.nativeJsonSchema()).isTrue();
+
+        // Exact verified Anthropic ID.
+        ModelCapabilities sonnet = RuntimeRouteFactory.modelRef(live(
+                "anthropic", ModelApi.ANTHROPIC_MESSAGES, "claude-3-5-sonnet",
+                "https://api.anthropic.com/v1/messages")).capabilities();
+        assertThat(sonnet.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(sonnet.namedToolChoice()).isTrue();
+
+        // -latest alias of a verified Anthropic ID.
+        ModelCapabilities sonnetLatest = RuntimeRouteFactory.modelRef(live(
+                "anthropic", ModelApi.ANTHROPIC_MESSAGES, "claude-3-5-sonnet-latest",
+                "https://api.anthropic.com/v1/messages")).capabilities();
+        assertThat(sonnetLatest.supportsModality(MediaModality.IMAGE)).isTrue();
+
+        // Dated snapshot of a verified Anthropic ID.
+        ModelCapabilities sonnetDated = RuntimeRouteFactory.modelRef(live(
+                "anthropic", ModelApi.ANTHROPIC_MESSAGES, "claude-3-5-sonnet-20241022",
+                "https://api.anthropic.com/v1/messages")).capabilities();
+        assertThat(sonnetDated.supportsModality(MediaModality.IMAGE)).isTrue();
+    }
+
+    /**
+     * Fix #10: a verified model name on an INCOMPATIBLE protocol stays conservative — for
+     * example an OpenAI model on the Anthropic protocol, or an Anthropic model on an
+     * OpenAI protocol.
+     */
+    @Test
+    void verifiedModelOnIncompatibleProtocolStaysConservative() {
+        // OpenAI model on anthropic-messages protocol at the OpenAI origin: conservative.
+        ModelCapabilities openAiOnAnthropicApi = RuntimeRouteFactory.modelRef(live(
+                "openai",
+                ModelApi.ANTHROPIC_MESSAGES,
+                "gpt-4o",
+                "https://api.openai.com/v1/messages")).capabilities();
+        assertThat(openAiOnAnthropicApi.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(openAiOnAnthropicApi.nativeJsonSchema()).isFalse();
+        assertThat(openAiOnAnthropicApi.namedToolChoice()).isFalse();
+
+        // Anthropic model on openai-responses protocol at the Anthropic origin: conservative.
+        ModelCapabilities anthropicOnOpenAiApi = RuntimeRouteFactory.modelRef(live(
+                "anthropic",
+                ModelApi.OPENAI_RESPONSES,
+                "claude-3-5-sonnet",
+                "https://api.anthropic.com/v1/responses")).capabilities();
+        assertThat(anthropicOnOpenAiApi.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(anthropicOnOpenAiApi.namedToolChoice()).isFalse();
     }
 
     /** Builds one live runtime config bound to the supplied route. */

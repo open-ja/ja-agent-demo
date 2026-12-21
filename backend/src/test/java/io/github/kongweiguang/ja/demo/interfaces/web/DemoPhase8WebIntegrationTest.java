@@ -352,6 +352,48 @@ class DemoPhase8WebIntegrationTest {
                 .andExpect(status().isNotFound());
     }
 
+    /**
+     * Verifies {@code eligibleParentRunId} is populated after a normal completed chat and that
+     * manual child spawn succeeds using it, even when no child has been spawned before.
+     */
+    @Test
+    void eligibleParentRunIdPopulatedAfterCompletedChatAndEnablesManualDelegation() throws Exception {
+        String sessionId = createSession("eligible parent flow");
+
+        // A fresh session with zero runs has no eligible parent.
+        JsonNode emptyDetail = getJson("/api/v1/sessions/{sessionId}", sessionId);
+        assertThat(emptyDetail.path("eligibleParentRunId").isNull()).isTrue();
+
+        // Complete a normal chat run.
+        MvcResult accepted = mvc.perform(post("/api/v1/sessions/{sessionId}/runs", sessionId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsBytes(Map.of("text", "hello eligible parent"))))
+                .andExpect(status().isAccepted())
+                .andReturn();
+        String runId = readJson(accepted).path("runId").asText();
+        awaitRun(runId);
+
+        // After completion, the latest non-cancelled durable run is the eligible parent.
+        JsonNode detail = getJson("/api/v1/sessions/{sessionId}", sessionId);
+        assertThat(detail.path("eligibleParentRunId").asText()).isEqualTo(runId);
+        assertThat(detail.path("activeRunId").isNull()).isTrue();
+        assertThat(detail.path("suspendedRunId").isNull()).isTrue();
+
+        // Manual child spawn succeeds using the eligible parent run id.
+        Map<String, Object> spawnBody = new HashMap<>();
+        spawnBody.put("sessionId", sessionId);
+        spawnBody.put("task", "检查库存记录");
+        spawnBody.put("inheritContext", false);
+        MvcResult spawned = mvc.perform(post("/api/v1/runs/{runId}/children", runId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsBytes(spawnBody)))
+                .andExpect(status().isAccepted())
+                .andReturn();
+        JsonNode child = readJson(spawned);
+        assertThat(child.path("parentRunId").asText()).isEqualTo(runId);
+        assertThat(child.path("childRunId").asText()).isNotBlank();
+    }
+
     /** Verifies explicit child spawn/list responses and child projection on session detail. */
     @Test
     void childRunSpawnListAndSessionDetailMatchContract() throws Exception {

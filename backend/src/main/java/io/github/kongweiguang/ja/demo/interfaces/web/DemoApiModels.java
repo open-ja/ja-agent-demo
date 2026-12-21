@@ -182,7 +182,9 @@ public final class DemoApiModels {
             List<MessageView> messages,
             List<ChildRunView> children,
             String streamEpoch,
-            String activeOperationKey) {
+            String activeOperationKey,
+            String eligibleParentRunId,
+            boolean hasRuns) {
         /** Backward-compatible detail without recovery epochs and operation identity. */
         public SessionDetail(
                 String sessionId,
@@ -196,7 +198,7 @@ public final class DemoApiModels {
                 List<MessageView> messages,
                 List<ChildRunView> children) {
             this(sessionId, title, version, tipEntryId, activeRunId, suspendedRunId, runState,
-                    pendingApproval, messages, children, null, null);
+                    pendingApproval, messages, children, null, null, null, false);
         }
 
         /** Backward-compatible detail without Phase 8 approval and child-run fields. */
@@ -208,7 +210,45 @@ public final class DemoApiModels {
                 String activeRunId,
                 List<MessageView> messages) {
             this(sessionId, title, version, tipEntryId, activeRunId,
-                    null, null, null, messages, List.of());
+                    null, null, null, messages, List.of(), null, null, null, false);
+        }
+
+        /** Backward-compatible detail with epoch and operation key but no eligible parent. */
+        public SessionDetail(
+                String sessionId,
+                String title,
+                long version,
+                String tipEntryId,
+                String activeRunId,
+                String suspendedRunId,
+                String runState,
+                ApprovalBatchView pendingApproval,
+                List<MessageView> messages,
+                List<ChildRunView> children,
+                String streamEpoch,
+                String activeOperationKey) {
+            this(sessionId, title, version, tipEntryId, activeRunId, suspendedRunId, runState,
+                    pendingApproval, messages, children, streamEpoch, activeOperationKey, null, false);
+        }
+
+        /** Backward-compatible detail with eligible parent but without hasRuns. */
+        public SessionDetail(
+                String sessionId,
+                String title,
+                long version,
+                String tipEntryId,
+                String activeRunId,
+                String suspendedRunId,
+                String runState,
+                ApprovalBatchView pendingApproval,
+                List<MessageView> messages,
+                List<ChildRunView> children,
+                String streamEpoch,
+                String activeOperationKey,
+                String eligibleParentRunId) {
+            this(sessionId, title, version, tipEntryId, activeRunId, suspendedRunId, runState,
+                    pendingApproval, messages, children, streamEpoch, activeOperationKey,
+                    eligibleParentRunId, false);
         }
     }
 

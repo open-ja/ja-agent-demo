@@ -48,7 +48,7 @@ class DemoRefundApprovalMatrixTest {
                     value -> assertThat(value.value()).isEqualTo("ORD-20261221-1024"));
             assertThat(summary.get("amount")).isInstanceOf(JsonNumber.class);
             assertThat(summary.get("reason")).isInstanceOfSatisfying(JsonString.class,
-                    value -> assertThat(value.value()).isEqualTo("Duplicate charge"));
+                    value -> assertThat(value.value()).isEqualTo("商品运输破损"));
 
             DemoRuntimeManager.ApprovalSubmissionOutcome outcome = manager.submitApprovalDecision(
                     sessionId,

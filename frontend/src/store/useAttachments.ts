@@ -1,67 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AttachmentDraftController, AttachmentModality, DraftAttachment } from '../types';
+import type { AttachmentDraftController, DraftAttachment } from '../types';
 import { createOperationKey } from '../lib/utils.ts';
+import {
+  ATTACHMENT_LIMITS,
+  attachmentStorageKey,
+  modalityForMime,
+  removeAttachmentsByIds as removeByIds,
+  resolveMimeType,
+  validateAttachmentFile,
+} from '../lib/attachmentValidation.ts';
 
 /** Drafts created before the first session exists share one isolated bucket. */
 export const NEW_SESSION_ATTACHMENT_KEY = '__new__';
 
 /** Client-side mirror of the framework AttachmentLimits defaults for instant feedback. */
-export const ATTACHMENT_LIMITS = {
-  maxFileBytes: 10 * 1024 * 1024,
-  maxRequestBytes: 25 * 1024 * 1024,
-  maxAttachmentsPerMessage: 8,
-  allowedMimeTypes: [
-    'image/png',
-    'image/jpeg',
-    'image/webp',
-    'image/gif',
-    'application/pdf',
-    'text/plain',
-    'text/markdown',
-    'text/csv',
-    'application/json',
-  ],
-} as const;
-
-const EXTENSION_MIME_TYPES: Record<string, string> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  webp: 'image/webp',
-  gif: 'image/gif',
-  pdf: 'application/pdf',
-  txt: 'text/plain',
-  md: 'text/markdown',
-  markdown: 'text/markdown',
-  csv: 'text/csv',
-  json: 'application/json',
-};
-
-const ALLOWED_MIME_TYPES = new Set<string>(ATTACHMENT_LIMITS.allowedMimeTypes);
-
-const FORMAT_HINT = '仅支持 PNG、JPEG、WebP、GIF、PDF、纯文本、Markdown、CSV、JSON';
-
-function storageKey(sessionId: string | null | undefined): string {
-  const trimmed = sessionId?.trim();
-  return trimmed ? trimmed : NEW_SESSION_ATTACHMENT_KEY;
-}
-
-/** Browsers occasionally omit or genericize a type; extension fallback is only a preflight hint. */
-function resolveMimeType(file: File): string {
-  const raw = (file.type || '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
-  if (raw && raw !== 'application/octet-stream') return raw;
-  const name = (file.name || '').trim().toLowerCase();
-  const dot = name.lastIndexOf('.');
-  if (dot >= 0) return EXTENSION_MIME_TYPES[name.slice(dot + 1)] ?? raw;
-  return raw;
-}
-
-function modalityForMime(mimeType: string): AttachmentModality | null {
-  if (mimeType.startsWith('image/')) return 'IMAGE';
-  if (mimeType === 'application/pdf') return 'PDF';
-  if (mimeType.startsWith('text/') || mimeType === 'application/json') return 'TEXT_DOCUMENT';
-  return null;
-}
+export { ATTACHMENT_LIMITS };
 
 function createPreviewUrl(file: File): string | undefined {
   try {
@@ -113,7 +66,7 @@ export interface UseAttachmentsResult extends AttachmentDraftController {
 export function useAttachments(activeSessionId: string | null | undefined): UseAttachmentsResult {
   const [buckets, setBuckets] = useState<AttachmentBuckets>({});
   const bucketsRef = useRef<AttachmentBuckets>({});
-  const activeKey = storageKey(activeSessionId);
+  const activeKey = attachmentStorageKey(activeSessionId);
   const activeKeyRef = useRef(activeKey);
   activeKeyRef.current = activeKey;
 
@@ -138,31 +91,18 @@ export function useAttachments(activeSessionId: string | null | undefined): UseA
 
     for (const file of incoming) {
       const name = file.name || '未命名附件';
-      // P2-03: reject 0-byte files locally with a clear message before any upload attempt.
-      if (file.size === 0) {
-        errors.push(`「${name}」是空文件（0 字节），无法上传`);
-        continue;
-      }
-      const mimeType = resolveMimeType(file);
-      if (!mimeType || !ALLOWED_MIME_TYPES.has(mimeType)) {
-        errors.push(`「${name}」格式不受支持，${FORMAT_HINT}`);
+      const mimeType = resolveMimeType(file.name, file.type);
+      const validationError = validateAttachmentFile(
+        { name, size: file.size, mimeType },
+        { currentCount: count, currentTotalBytes: totalBytes },
+      );
+      if (validationError) {
+        errors.push(validationError);
         continue;
       }
       const modality = modalityForMime(mimeType);
       if (!modality) {
-        errors.push(`「${name}」格式不受支持，${FORMAT_HINT}`);
-        continue;
-      }
-      if (file.size > ATTACHMENT_LIMITS.maxFileBytes) {
-        errors.push(`「${name}」超过单文件大小上限 10 MiB`);
-        continue;
-      }
-      if (count >= ATTACHMENT_LIMITS.maxAttachmentsPerMessage) {
-        errors.push(`单条消息最多添加 ${ATTACHMENT_LIMITS.maxAttachmentsPerMessage} 个附件，「${name}」未添加`);
-        continue;
-      }
-      if (totalBytes + file.size > ATTACHMENT_LIMITS.maxRequestBytes) {
-        errors.push(`附件总大小不能超过 25 MiB，「${name}」未添加`);
+        errors.push(validationError ?? `「${name}」格式不受支持`);
         continue;
       }
       const previewUrl = modality === 'IMAGE' || modality === 'PDF' ? createPreviewUrl(file) : undefined;
@@ -233,14 +173,14 @@ export function useAttachments(activeSessionId: string | null | undefined): UseA
   }, [commit]);
 
   const getAttachments = useCallback((sessionId?: string | null): DraftAttachment[] => {
-    const key = sessionId === undefined ? activeKeyRef.current : storageKey(sessionId);
+    const key = sessionId === undefined ? activeKeyRef.current : attachmentStorageKey(sessionId);
     return [...(bucketsRef.current[key]?.items ?? [])];
   }, []);
 
   /** Moves staged drafts when an attachment-only submission creates the first session. */
   const transferDrafts = useCallback((fromSessionId: string | null | undefined, toSessionId: string): void => {
-    const fromKey = storageKey(fromSessionId);
-    const toKey = storageKey(toSessionId);
+    const fromKey = attachmentStorageKey(fromSessionId);
+    const toKey = attachmentStorageKey(toSessionId);
     if (fromKey === toKey) return;
     const source = bucketsRef.current[fromKey];
     if (!source || (source.items.length === 0 && source.errors.length === 0)) return;
@@ -261,7 +201,7 @@ export function useAttachments(activeSessionId: string | null | undefined): UseA
 
   /** Releases all Object URLs for a deleted/settled session without touching other drafts. */
   const clearSession = useCallback((sessionId: string | null | undefined): void => {
-    const key = storageKey(sessionId);
+    const key = attachmentStorageKey(sessionId);
     const existing = bucketsRef.current[key];
     if (!existing) return;
     for (const item of existing.items) revokePreviewUrl(item.previewUrl);
@@ -280,11 +220,10 @@ export function useAttachments(activeSessionId: string | null | undefined): UseA
    */
   const removeAttachmentsByIds = useCallback((sessionId: string | null | undefined, ids: string[]): DraftAttachment[] => {
     if (!Array.isArray(ids) || ids.length === 0) return [];
-    const key = storageKey(sessionId);
-    const idSet = new Set(ids);
+    const key = attachmentStorageKey(sessionId);
     const existing = bucketsRef.current[key];
     if (!existing) return [];
-    const removed = existing.items.filter((item) => idSet.has(item.id));
+    const { remaining, removed } = removeByIds(existing.items, ids);
     if (removed.length === 0) return [];
     for (const item of removed) revokePreviewUrl(item.previewUrl);
     commit((current) => {
@@ -292,7 +231,7 @@ export function useAttachments(activeSessionId: string | null | undefined): UseA
       return {
         ...current,
         [key]: {
-          items: base.items.filter((item) => !idSet.has(item.id)),
+          items: remaining,
           errors: base.errors,
         },
       };

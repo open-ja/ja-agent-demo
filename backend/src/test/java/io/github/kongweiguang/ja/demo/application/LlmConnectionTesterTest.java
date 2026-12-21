@@ -178,6 +178,83 @@ class LlmConnectionTesterTest {
                                 + "data: [DONE]\n\n");
     }
 
+    /** Produces a streaming completion with empty visible text and a normal stop reason. */
+    private static MockResponse emptyTextResponse() {
+        return new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                        "data: {\"id\":\"probe-id\",\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n"
+                                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],"
+                                + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,"
+                                + "\"total_tokens\":3}}\n\n"
+                                + "data: [DONE]\n\n");
+    }
+
+    /** Produces a reasoning-only truncated completion with no visible text. */
+    private static MockResponse truncatedReasoningResponse() {
+        return new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                        "data: {\"id\":\"probe-id\",\"choices\":[{\"delta\":{"
+                                + "\"reasoning_content\":\"Let me think about this...\"}}]}\n\n"
+                                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],"
+                                + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":64,"
+                                + "\"total_tokens\":67}}\n\n"
+                                + "data: [DONE]\n\n");
+    }
+
+    /**
+     * Verifies the probe reports ok=false when the upstream returns empty visible text even
+     * though the stop reason is normal, because no usable answer was produced.
+     */
+    @Test
+    void probeReportsFailureForEmptyVisibleText() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        TestHarness harness = new TestHarness();
+        try {
+            harness.manager.updateConfig(update("empty-model", endpoint(server), OLD_KEY));
+            server.enqueue(emptyTextResponse());
+
+            LlmConnectionTester.Result result = harness.tester.test();
+
+            assertThat(result.ok()).isFalse();
+            assertThat(result.model()).isEqualTo("empty-model");
+            assertThat(result.error()).contains("chat-completion");
+            assertThat(result.error()).contains("stopReason");
+        } finally {
+            harness.close();
+            server.shutdown();
+        }
+    }
+
+    /**
+     * Verifies the probe reports ok=false for a truncated reasoning-only response with no
+     * visible text content, including the stop reason in the diagnostic.
+     */
+    @Test
+    void probeReportsFailureForTruncatedReasoningOnlyResponse() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        TestHarness harness = new TestHarness();
+        try {
+            harness.manager.updateConfig(update("reasoning-model", endpoint(server), OLD_KEY));
+            server.enqueue(truncatedReasoningResponse());
+
+            LlmConnectionTester.Result result = harness.tester.test();
+
+            assertThat(result.ok()).isFalse();
+            assertThat(result.model()).isEqualTo("reasoning-model");
+            assertThat(result.error()).contains("chat-completion");
+            assertThat(result.error()).contains("LENGTH");
+        } finally {
+            harness.close();
+            server.shutdown();
+        }
+    }
+
     /** Creates a provider whose ordered stream returns the supplied test beans. */
     @SafeVarargs
     private static <T> ObjectProvider<T> providerOf(T... beans) {
