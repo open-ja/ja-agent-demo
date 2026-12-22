@@ -31,7 +31,7 @@
         <maven.compiler.parameters>true</maven.compiler.parameters>
         <jackson-bom.version>2.19.4</jackson-bom.version>
         <junit-jupiter.version>5.12.2</junit-jupiter.version>
-        <ja.version>0.3.1</ja.version>
+        <ja.version>0.3.2</ja.version>
         <okhttp.version>4.12.0</okhttp.version>
     </properties>
 
