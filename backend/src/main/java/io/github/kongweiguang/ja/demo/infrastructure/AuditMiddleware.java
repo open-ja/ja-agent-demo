@@ -6,6 +6,7 @@ import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.middleware.TurnDecision;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.TurnContext;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
@@ -78,13 +79,18 @@ public class AuditMiddleware implements AgentMiddleware {
         }
     }
 
-    /** Removes cached notices for runs belonging to a deleted session. */
-    public void clearSession(String sessionId) {
-        if (sessionId == null) {
+    /**
+     * Removes cached notices for runs belonging to a deleted session partition.
+     *
+     * <p>Matched by full {@link SessionKey} so two tenants or users sharing the same {@code
+     * sessionId} can never clear each other's audit notices.
+     */
+    public void clearSession(SessionKey sessionKey) {
+        if (sessionKey == null) {
             return;
         }
         synchronized (loopGuardNotices) {
-            loopGuardNotices.keySet().removeIf(key -> sessionId.equals(key.sessionId()));
+            loopGuardNotices.keySet().removeIf(key -> sessionKey.equals(key.sessionKey()));
         }
     }
 

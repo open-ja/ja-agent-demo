@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.internal.ReflectiveToolRegistrar;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
@@ -17,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -172,10 +172,14 @@ class DemoBackendToolsTest {
         assertThat(restarted.findByExecutionKey(tenantB, "exec-9")).isEmpty();
         assertThat(restarted.countForOrder(tenantA, "ORD-9")).isEqualTo(1);
         assertThat(restarted.countForOrder(tenantB, "ORD-9")).isZero();
+        assertThat(restarted.countForSession(tenantA)).isEqualTo(1);
+        assertThat(restarted.countForSession(tenantB)).isZero();
         assertThat(restarted.totalCount()).isEqualTo(1);
 
         // Same executionKey in a separate tenant partition is completely isolated.
         restarted.record(tenantB, "exec-9", "call-9", "ORD-9", new BigDecimal("20.00"), "other");
+        assertThat(restarted.countForSession(tenantA)).isEqualTo(1);
+        assertThat(restarted.countForSession(tenantB)).isEqualTo(1);
         assertThat(restarted.totalCount()).isEqualTo(2);
 
         assertThatThrownBy(() -> restarted.record(
@@ -215,6 +219,8 @@ class DemoBackendToolsTest {
         assertThat(queryOrder.flags().readOnly()).isTrue();
         assertThat(queryOrder.flags().concurrencySafe()).isTrue();
         assertThat(queryOrder.flags().replayPolicy()).isEqualTo(ReplayPolicy.SAFE);
+        assertThat(queryOrder.definition().parameters().getObject("properties").containsKey("context"))
+                .isFalse();
 
         AgentTool inventory = requireTool(scanned, "check_inventory");
         assertThat(inventory.flags().requiresApproval()).isFalse();
@@ -237,7 +243,8 @@ class DemoBackendToolsTest {
         assertThat(result.get("reason")).isEqualTo("Duplicate charge");
         assertThat(result.get("executionKey")).asString().isNotBlank();
         assertThat(result.get("ledgerCountForOrder")).isEqualTo(1);
-        assertThat(result.get("totalLedgerCount")).isEqualTo(1);
+        assertThat(result.get("sessionLedgerCount")).isEqualTo(1);
+        assertThat(result).doesNotContainKey("totalLedgerCount");
         assertThat((String) result.get("message")).contains("ORD-20261221-1024");
         assertThat(ledger.totalCount()).isEqualTo(1);
         assertThat(ledger.countForOrder("ORD-20261221-1024")).isEqualTo(1);
@@ -370,6 +377,47 @@ class DemoBackendToolsTest {
     }
 
     /**
+     * Verifies multi-user and multi-tenant isolation for {@code query_order} and {@code refund_order}
+     * counts across identical order identifiers and shared {@code sessionId} values.
+     */
+    @Test
+    void multiUserOrderQueryAndRefundCountsAreStrictlyScoped() {
+        DriverManagerDataSource dataSource = new DriverManagerDataSource(
+                "jdbc:h2:mem:refund_scope_" + UUID.randomUUID()
+                        + ";DB_CLOSE_DELAY=-1;MODE=PostgreSQL",
+                "sa",
+                "");
+        DemoRefundLedger ledger = new DemoRefundLedger(dataSource);
+        DemoBackendTools tools = new DemoBackendTools(null, ledger);
+        SessionKey userA = new SessionKey("tenant-a", "user-a", "shared-session");
+        SessionKey userB = new SessionKey("tenant-a", "user-b", "shared-session");
+        SessionKey otherTenant = new SessionKey("tenant-b", "user-a", "shared-session");
+        ToolCallContext ctxA = new ToolCallContext(userA, RunKey.of(userA, "run-a"), "c-a", "e-a", 0, null, null);
+        ToolCallContext ctxB = new ToolCallContext(userB, RunKey.of(userB, "run-b"), "c-b", "e-b", 0, null, null);
+        ToolCallContext ctxOther = new ToolCallContext(
+                otherTenant, RunKey.of(otherTenant, "run-o"), "c-o", "e-o", 0, null, null);
+
+        Map<String, Object> refundA = tools.refundOrder("ORD-1024", new BigDecimal("128.00"), "damaged", ctxA);
+        assertThat(refundA.get("ledgerCountForOrder")).isEqualTo(1);
+        assertThat(refundA.get("sessionLedgerCount")).isEqualTo(1);
+        assertThat(refundA).doesNotContainKey("totalLedgerCount");
+
+        assertThat(tools.queryOrder("ORD-1024", ctxA).get("existingRefundCount")).isEqualTo(1);
+        assertThat(tools.queryOrder("ORD-1024", ctxB).get("existingRefundCount")).isEqualTo(0);
+        assertThat(tools.queryOrder("ORD-1024", ctxOther).get("existingRefundCount")).isEqualTo(0);
+        assertThat(tools.queryOrder("ORD-1024").get("existingRefundCount")).isEqualTo(0);
+
+        Map<String, Object> refundB = tools.refundOrder("ORD-1024", new BigDecimal("128.00"), "duplicate", ctxB);
+        assertThat(refundB.get("ledgerCountForOrder")).isEqualTo(1);
+        assertThat(refundB.get("sessionLedgerCount")).isEqualTo(1);
+        assertThat(refundB).doesNotContainKey("totalLedgerCount");
+        assertThat(ledger.countForSession(userA)).isEqualTo(1);
+        assertThat(ledger.countForSession(userB)).isEqualTo(1);
+        assertThat(ledger.countForSession(otherTenant)).isZero();
+        assertThat(ledger.totalCount()).isEqualTo(2);
+    }
+
+    /**
      * Verifies pre-start session-keyed drill arming closes the start race, promotes atomically to
      * {@link RunKey}, remains tenant-isolated, and clears cleanly on cancellation or deletion.
      */
@@ -388,14 +436,19 @@ class DemoBackendToolsTest {
         assertThat(tools.isOutcomeUnknownDrillArmed(runA)).isTrue();
         assertThat(tools.isOutcomeUnknownDrillArmed(runB)).isFalse();
 
-        // Consuming before promotion triggers once and leaves no stale flag for replay.
-        tools.clearSessionDrills(tenantA.sessionId());
+        // Clearing tenantA by full SessionKey must not wipe tenantB sharing the same sessionId.
+        tools.armOutcomeUnknownDrillForSession(tenantB);
+        tools.armOutcomeUnknownDrill(runB);
+        tools.clearSessionDrills(tenantA);
         assertThat(tools.isOutcomeUnknownDrillArmed(runA)).isFalse();
+        assertThat(tools.isOutcomeUnknownDrillArmed(runB)).isTrue();
+        assertThat(tools.promoteSessionDrillToRun(tenantB, RunKey.of(tenantB, "run-b2"))).isTrue();
+        tools.clearSessionDrills(tenantB);
 
         tools.armOutcomeUnknownDrillForSession(tenantA);
         ToolCallContext contextA = new ToolCallContext(tenantA, runA, "call-1", "exec-1", 0, null, null);
         assertThatThrownBy(() -> tools.refundOrder("ORD-1", new BigDecimal("10.00"), "damaged", contextA))
-                .isInstanceOf(CancellationException.class);
+                .isInstanceOf(ToolOutcomeUnknownException.class);
         assertThat(ledger.totalCount()).isEqualTo(1);
         assertThat(tools.promoteSessionDrillToRun(tenantA, runA)).isFalse();
 

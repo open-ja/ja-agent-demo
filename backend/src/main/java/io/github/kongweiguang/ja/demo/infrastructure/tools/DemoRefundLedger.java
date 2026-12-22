@@ -268,7 +268,12 @@ public class DemoRefundLedger {
         }
     }
 
-    /** Counts recorded refunds for one order identifier across the ledger. */
+    /**
+     * Counts recorded refunds for one order identifier across the entire ledger.
+     *
+     * <p>Unscoped global count intended strictly for tests or authorized admin/ops inspection;
+     * never return this value to model-facing tool outputs.
+     */
     public synchronized int countForOrder(String orderId) {
         if (orderId == null || orderId.isBlank()) {
             return 0;
@@ -324,7 +329,41 @@ public class DemoRefundLedger {
         }
     }
 
-    /** Returns the total number of executed refund side effects. */
+    /**
+     * Counts recorded refunds for one session strictly within its {@code (tenant_id, user_id,
+     * session_id)} partition so model-facing tool outputs never leak cross-user volume.
+     */
+    public synchronized int countForSession(SessionKey sessionKey) {
+        Objects.requireNonNull(sessionKey, "sessionKey");
+        if (dataSource == null) {
+            return (int) records.stream()
+                    .filter(item -> sessionKey.tenantId().equals(item.tenantId())
+                            && sessionKey.userId().equals(item.userId())
+                            && sessionKey.sessionId().equals(item.sessionId()))
+                    .count();
+        }
+        String sql = "SELECT COUNT(*) FROM ja_demo_refund_ledger "
+                + "WHERE tenant_id = ? AND user_id = ? AND session_id = ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, sessionKey.tenantId());
+            statement.setString(2, sessionKey.userId());
+            statement.setString(3, sessionKey.sessionId());
+            try (ResultSet resultSet = statement.executeQuery()) {
+                resultSet.next();
+                return resultSet.getInt(1);
+            }
+        } catch (SQLException error) {
+            throw new IllegalStateException("Refund ledger read failed", error);
+        }
+    }
+
+    /**
+     * Returns the total number of executed refund side effects across the entire ledger.
+     *
+     * <p>Unscoped global count intended strictly for tests or authorized admin/ops inspection;
+     * never return this value to model-facing tool outputs.
+     */
     public synchronized int totalCount() {
         if (dataSource == null) {
             return records.size();

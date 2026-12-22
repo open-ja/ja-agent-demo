@@ -7,6 +7,7 @@ import io.github.kongweiguang.ja.agent.tool.JaParam;
 import io.github.kongweiguang.ja.agent.tool.JaTool;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.ai.error.JaException;
@@ -33,7 +34,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -49,8 +49,9 @@ import org.springframework.stereotype.Component;
  * opt-in, single-shot {@code OUTCOME_UNKNOWN} drill armed either per {@link RunKey} or via a
  * pending per-{@link SessionKey} slot promoted atomically to the started {@link RunKey} so
  * background execution can never race ahead of arming: after committing the real ledger voucher,
- * it throws {@link CancellationException} so {@code ToolBatchExecutor} genuinely transitions the
- * run and tool intent into {@code OUTCOME_UNKNOWN} without deleting the persisted business voucher.
+ * it throws {@link ToolOutcomeUnknownException} so {@code ToolBatchExecutor} genuinely transitions
+ * the run and tool intent into {@code OUTCOME_UNKNOWN} without deleting the persisted business
+ * voucher.
  *
  * @author kongweiguang
  */
@@ -181,12 +182,17 @@ public class DemoBackendTools {
         }
     }
 
-    /** Clears all armed and pending drill flags for a deleted session. */
-    public void clearSessionDrills(String sessionId) {
-        if (sessionId != null) {
+    /**
+     * Clears all armed and pending drill flags for a deleted session partition.
+     *
+     * <p>Matched by full {@link SessionKey} so two tenants or users sharing the same {@code
+     * sessionId} can never wipe each other's drill state.
+     */
+    public void clearSessionDrills(SessionKey sessionKey) {
+        if (sessionKey != null) {
             synchronized (drillLock) {
-                armedOutcomeUnknownDrills.removeIf(key -> sessionId.equals(key.sessionId()));
-                pendingOutcomeUnknownSessionDrills.removeIf(key -> sessionId.equals(key.sessionId()));
+                armedOutcomeUnknownDrills.removeIf(key -> sessionKey.equals(key.sessionKey()));
+                pendingOutcomeUnknownSessionDrills.remove(sessionKey);
             }
         }
     }
@@ -362,11 +368,18 @@ public class DemoBackendTools {
         return result;
     }
 
+    /** Preserves the direct Java calling convention for isolated non-runtime tool tests. */
+    public Map<String, Object> queryOrder(String orderId) {
+        return queryOrder(orderId, null);
+    }
+
     /**
      * Returns deterministic order details for the flagship order-refund analysis workflow.
      *
      * <p>Deterministic output guarantees reproducible approval summaries, child risk reviews, and
-     * reconciliation tests without relying on an external order database.
+     * reconciliation tests without relying on an external order database. Refund counts are
+     * strictly scoped by {@link ToolCallContext#sessionKey()} so cross-user ledger activity is
+     * never leaked to the model.
      */
     @JaTool(
             name = "query_order",
@@ -375,11 +388,14 @@ public class DemoBackendTools {
             concurrencySafe = true,
             replayPolicy = ReplayPolicy.SAFE)
     public Map<String, Object> queryOrder(
-            @JaParam(description = "Order identifier such as ORD-20261221-1024") String orderId) {
+            @JaParam(description = "Order identifier such as ORD-20261221-1024") String orderId,
+            ToolCallContext context) {
         if (orderId == null || orderId.isBlank()) {
             throw JaException.invalidArgument("orderId must not be blank");
         }
         String normalized = orderId.strip();
+        SessionKey scope = context != null ? context.sessionKey() : SessionKey.of("direct");
+        int existingRefundCount = refundLedger.countForOrder(scope, normalized);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("orderId", normalized);
         result.put("currency", "CNY");
@@ -392,7 +408,7 @@ public class DemoBackendTools {
             result.put("delivered", true);
             result.put("refundable", true);
             result.put("riskLevel", "LOW");
-            result.put("existingRefundCount", refundLedger.countForOrder(normalized));
+            result.put("existingRefundCount", existingRefundCount);
             return result;
         }
         if ("ORD-1025".equals(normalized)) {
@@ -404,7 +420,7 @@ public class DemoBackendTools {
             result.put("delivered", false);
             result.put("refundable", true);
             result.put("riskLevel", "MEDIUM");
-            result.put("existingRefundCount", refundLedger.countForOrder(normalized));
+            result.put("existingRefundCount", existingRefundCount);
             return result;
         }
         int hash = Math.floorMod(normalized.hashCode(), 500);
@@ -417,7 +433,7 @@ public class DemoBackendTools {
         result.put("delivered", hash % 3 != 0);
         result.put("refundable", true);
         result.put("riskLevel", amount.compareTo(new BigDecimal("300.00")) > 0 ? "HIGH" : "LOW");
-        result.put("existingRefundCount", refundLedger.countForOrder(normalized));
+        result.put("existingRefundCount", existingRefundCount);
         return result;
     }
 
@@ -529,8 +545,12 @@ public class DemoBackendTools {
      *
      * <p>When the controlled {@code OUTCOME_UNKNOWN} drill is armed for {@code context.runKey()},
      * this method commits the real ledger row ONCE, disarms the drill, and then throws
-     * {@link CancellationException} so Ja 1.0's {@code ToolBatchExecutor} genuinely transitions the
-     * intent and run to {@code OUTCOME_UNKNOWN} with a real voucher ready for reconciliation.
+     * {@link ToolOutcomeUnknownException} so Ja 1.0's {@code ToolBatchExecutor} genuinely
+     * transitions the intent and run to {@code OUTCOME_UNKNOWN} with a real voucher ready for
+     * reconciliation.
+     *
+     * <p>All counts returned to the model are strictly scoped to the caller's {@link SessionKey} so
+     * cross-user or global ledger totals are never exposed.
      */
     @JaTool(
             name = "refund_order",
@@ -561,14 +581,17 @@ public class DemoBackendTools {
                         normalizedAmount,
                         reason);
         if (consumeOutcomeUnknownDrill(context)) {
-            // Simulate a crash after the real ledger side effect committed so ToolBatchExecutor
-            // moves this non-SAFE intent and its parent run into OUTCOME_UNKNOWN.
-            throw new CancellationException(
+            // Simulate an unknown outcome after the real ledger side effect committed so
+            // ToolBatchExecutor moves this non-SAFE intent and its parent run into OUTCOME_UNKNOWN.
+            throw new ToolOutcomeUnknownException(
                     "Simulated post-side-effect crash after committing refund voucher "
                             + record.refundId());
         }
-        int orderCount = refundLedger.countForOrder(record.orderId());
-        int totalCount = refundLedger.totalCount();
+        SessionKey scope = context != null
+                ? context.sessionKey()
+                : new SessionKey(record.tenantId(), record.userId(), record.sessionId());
+        int orderCount = refundLedger.countForOrder(scope, record.orderId());
+        int sessionCount = refundLedger.countForSession(scope);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("status", "REFUNDED");
         result.put("orderId", record.orderId());
@@ -578,7 +601,7 @@ public class DemoBackendTools {
         result.put("executionKey", record.executionKey());
         result.put("timestamp", record.timestamp().toString());
         result.put("ledgerCountForOrder", orderCount);
-        result.put("totalLedgerCount", totalCount);
+        result.put("sessionLedgerCount", sessionCount);
         result.put("message", "Refund recorded for order " + record.orderId()
                 + " (CNY " + record.amount().toPlainString() + ")");
         return result;

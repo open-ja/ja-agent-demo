@@ -55,7 +55,7 @@ public class DemoConfiguration {
 
     /** Installs the idempotent Ja 1.0 10-table schema and provides the unified {@link AgentStore}. */
     @Bean
-    public JdbcAgentStore jdbcSessionStore(DataSource dataSource) {
+    public JdbcAgentStore jdbcAgentStore(DataSource dataSource) {
         JdbcAgentSchema.install(dataSource);
         return new JdbcAgentStore(dataSource);
     }

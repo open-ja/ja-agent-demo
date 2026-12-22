@@ -544,8 +544,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 }
             }
             currentRuntime().deleteSession(key);
-            backendTools.clearSessionDrills(key.sessionId());
-            auditMiddleware.clearSession(key.sessionId());
+            backendTools.clearSessionDrills(key);
+            auditMiddleware.clearSession(key);
         }
     }
 

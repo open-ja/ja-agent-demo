@@ -223,6 +223,118 @@ class DemoV1ApiIntegrationTest {
         assertThat(output.getBody().path("contractId").asText()).isEqualTo("order-analysis");
     }
 
+    /**
+     * Drives the full {@code OUTCOME_UNKNOWN} -> {@code TERMINATE_RUN} lifecycle over HTTP:
+     * verifies the run transitions to {@code FAILED}, duplicate {@code TERMINATE_RUN} with the same
+     * {@code operationKey} replays cleanly, a different resolution on the terminal run is rejected
+     * with HTTP 409, and a follow-up run on the same session succeeds immediately.
+     */
+    @Test
+    void outcomeUnknownTerminateRunCompletesRunReplaysAndFreesSession() throws Exception {
+        String sessionId = createSession("terminate-run-drill");
+        Map<String, Object> runReq = new HashMap<>();
+        runReq.put("text", "订单退款分析 ORD-20261221-1024");
+        runReq.put("profileId", "order-assistant");
+        runReq.put("outputContractId", "order-analysis");
+        runReq.put("operationKey", "term-drill-" + UUID.randomUUID());
+        runReq.put("drillOutcomeUnknown", true);
+
+        ResponseEntity<JsonNode> accepted = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs", runReq, JsonNode.class, sessionId);
+        assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        String runId = accepted.getBody().path("runId").asText();
+
+        // 1. Answer ask_user (INPUT).
+        JsonNode inputBatch = awaitSuspensionKind(sessionId, runId, "INPUT");
+        ResponseEntity<JsonNode> inputSubmit = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs/{rid}/suspension/items/{iid}",
+                Map.of(
+                        "batchId", inputBatch.path("batchId").asText(),
+                        "expectedRevision", inputBatch.path("revision").asLong(),
+                        "operationKey", "term-input-" + UUID.randomUUID(),
+                        "values", Map.of("refundReason", "商品破损", "refundMethod", "ORIGINAL_PAYMENT")),
+                JsonNode.class,
+                sessionId, runId, inputBatch.path("items").get(0).path("itemId").asText());
+        assertThat(inputSubmit.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+
+        // 2. Approve refund_order to trigger ToolOutcomeUnknownException drill.
+        JsonNode approvalBatch = awaitSuspensionKind(sessionId, runId, "APPROVAL");
+        assertThat(refundLedger.totalCount()).isZero();
+        ResponseEntity<JsonNode> approveSubmit = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs/{rid}/suspension/items/{iid}",
+                Map.of(
+                        "batchId", approvalBatch.path("batchId").asText(),
+                        "expectedRevision", approvalBatch.path("revision").asLong(),
+                        "operationKey", "term-approve-" + UUID.randomUUID(),
+                        "decision", "APPROVE",
+                        "reason", "verified"),
+                JsonNode.class,
+                sessionId, runId, approvalBatch.path("items").get(0).path("itemId").asText());
+        assertThat(approveSubmit.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+
+        // 3. Wait for OUTCOME_UNKNOWN with real committed ledger voucher.
+        awaitRunState(sessionId, runId, "OUTCOME_UNKNOWN");
+        assertThat(refundLedger.totalCount()).isEqualTo(1);
+        JsonNode outcomes = rest.getForObject(
+                "/api/v1/sessions/{sid}/runs/{rid}/outcomes", JsonNode.class, sessionId, runId);
+        assertThat(outcomes).hasSize(1);
+        JsonNode outcome = outcomes.get(0);
+        String intentId = outcome.path("intentId").asText();
+        String batchId = outcome.path("batchId").asText();
+        int callIndex = outcome.path("callIndex").asInt();
+        long revision = outcome.path("revision").asLong();
+
+        // 4. Submit TERMINATE_RUN and verify terminal FAILED state.
+        String terminateOpKey = "term-resolve-" + UUID.randomUUID();
+        Map<String, Object> terminateBody = Map.of(
+                "batchId", batchId,
+                "callIndex", callIndex,
+                "expectedRevision", revision,
+                "disposition", "TERMINATE_RUN",
+                "reason", "Operator terminated ambiguous refund run",
+                "operationKey", terminateOpKey);
+        ResponseEntity<JsonNode> terminated = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs/{rid}/outcomes/{intentId}",
+                terminateBody, JsonNode.class, sessionId, runId, intentId);
+        assertThat(terminated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(terminated.getBody().path("state").asText()).isEqualTo("FAILED");
+        JsonNode failedSnapshot = awaitRunState(sessionId, runId, "FAILED");
+        assertThat(failedSnapshot.path("state").asText()).isEqualTo("FAILED");
+
+        // 5. Duplicate TERMINATE_RUN with the same operationKey must replay cleanly.
+        ResponseEntity<JsonNode> replayed = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs/{rid}/outcomes/{intentId}",
+                terminateBody, JsonNode.class, sessionId, runId, intentId);
+        assertThat(replayed.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(replayed.getBody().path("state").asText()).isEqualTo("FAILED");
+
+        // 6. Different resolution on the already-terminated run must be rejected with 409 Conflict.
+        ResponseEntity<JsonNode> invalid = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs/{rid}/outcomes/{intentId}",
+                Map.of(
+                        "batchId", batchId,
+                        "callIndex", callIndex,
+                        "expectedRevision", failedSnapshot.path("revision").asLong(),
+                        "disposition", "CONFIRM_SUCCEEDED",
+                        "reason", "Late conflicting resolution",
+                        "operationKey", "term-conflict-" + UUID.randomUUID()),
+                JsonNode.class, sessionId, runId, intentId);
+        assertThat(invalid.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+
+        // 7. A new run on the SAME session must succeed immediately.
+        ResponseEntity<JsonNode> nextRun = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs",
+                Map.of(
+                        "text", "你好",
+                        "profileId", "general-assistant",
+                        "operationKey", "post-term-" + UUID.randomUUID()),
+                JsonNode.class, sessionId);
+        assertThat(nextRun.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        String nextRunId = nextRun.getBody().path("runId").asText();
+        JsonNode nextCompleted = awaitRunState(sessionId, nextRunId, "COMPLETED");
+        assertThat(nextCompleted.path("state").asText()).isEqualTo("COMPLETED");
+    }
+
     /** Verifies child-run spawn, wait, list, and cancel REST endpoints. */
     @Test
     void childRunRestEndpointsSpawnWaitListAndCancel() throws Exception {
