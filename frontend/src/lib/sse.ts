@@ -249,7 +249,15 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
         }
         if (normalizedLower === 'run.outcome_unknown') {
           if (isReplay) {
-            // Historical REPLAY wait milestone: keep reading until resolved/resumed/terminal or EOF.
+            // Historical REPLAY wait milestone: track every authoritative unknown toolCallId so a
+            // partial tool.outcome_resolved never clears the wait while siblings stay unresolved.
+            if (Array.isArray(payload.toolCallIds)) {
+              for (const rawId of payload.toolCallIds) {
+                if (typeof rawId === 'string' && rawId.trim()) {
+                  replayedUnknownKeys.add(rawId.trim());
+                }
+              }
+            }
             lastReplayedWait = { kind: 'outcome-unknown', payload };
             return;
           }

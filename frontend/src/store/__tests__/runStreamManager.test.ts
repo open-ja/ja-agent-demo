@@ -270,27 +270,42 @@ test('terminal event converges without reconnect and later ensure does not resta
   assert.equal(harness.terminals.length, 1);
 });
 
-test('P1-17: tool.outcome_unknown parks the stream cleanly without scheduling reconnects', async () => {
+test('P1-17: live tool.outcome_unknown reconnects on disconnect and parks only on run.outcome_unknown', async () => {
   const harness = createHarness();
   harness.manager.ensure('sess-1', 'run-1', { streamEpoch: '1' });
   await flush();
-  const stream = harness.streams[0];
+  const firstStream = harness.streams[0];
 
-  emit(stream, 'tool.outcome_unknown', {
+  emit(firstStream, 'tool.outcome_unknown', {
     sequence: 1,
     streamEpoch: '1',
     batchId: 'sb-1',
     callIndex: 0,
     toolCallId: 'tc-1',
   });
-  stream.resolve('outcome-unknown');
+  firstStream.resolve('eof');
+  await flush(8);
+
+  // Per-tool unknown must NOT park the stream; disconnect schedules a normal reconnect.
+  assert.deepEqual(harness.outcomeUnknowns, []);
+  assert.equal(harness.waitCalls, 1);
+  assert.equal(harness.streams.length, 2);
+  assert.equal(harness.connections.some((item) => item.state === 'reconnecting'), true);
+
+  const secondStream = harness.streams[1];
+  emit(secondStream, 'run.outcome_unknown', {
+    sequence: 2,
+    streamEpoch: '1',
+    batchId: 'sb-1',
+    toolCallIds: ['tc-1'],
+  });
+  secondStream.resolve('outcome-unknown');
   await flush(8);
 
   assert.deepEqual(harness.outcomeUnknowns, [{ sessionId: 'sess-1', runId: 'run-1' }]);
-  assert.equal(harness.waitCalls, 0);
-  assert.equal(harness.streams.length, 1);
+  assert.equal(harness.waitCalls, 1);
+  assert.equal(harness.streams.length, 2);
   assert.equal(harness.connections.at(-1)?.state, 'closed');
-  assert.equal(harness.connections.some((item) => item.state === 'reconnecting'), false);
 });
 
 test('REPLAY run.suspended and tool.outcome_unknown do not park the stream before subsequent completion', async () => {

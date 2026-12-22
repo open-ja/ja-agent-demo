@@ -299,3 +299,54 @@ test('REPLAY tool.outcome_unknown followed by sibling tool.execution_end preserv
     forgetRunStreamEpoch(runId);
   });
 });
+
+test('REPLAY run.outcome_unknown tracks toolCallIds so partial resolution keeps outcome-unknown wait until all resolve', async () => {
+  const partialRunId = 'run-replay-run-unknown-partial';
+  const partialBody = [
+    sseFrame('run.outcome_unknown', { batchId: 'sb-1', toolCallIds: ['tc-1', 'tc-2'], reason: 'awaiting reconciliation' }, { journalCursor: 10, deliveryMode: 'REPLAY' }),
+    sseFrame('tool.outcome_resolved', { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-1', disposition: 'CONFIRM_SUCCEEDED', actor: 'ops', reason: 'verified' }, { journalCursor: 11, deliveryMode: 'REPLAY' }),
+  ].join('');
+  let partialUnknownCalls = 0;
+
+  await withMockSse(partialBody, async () => {
+    const outcome = await consumeRunEvents({
+      sessionId: 'sess-1',
+      runId: partialRunId,
+      afterSequence: 0,
+      streamEpoch: '1',
+      signal: new AbortController().signal,
+      onOpen: () => undefined,
+      onSequence: () => undefined,
+      onOutcomeUnknown: () => { partialUnknownCalls += 1; },
+      onEvent: () => true,
+    });
+    assert.equal(outcome, 'outcome-unknown');
+    assert.equal(partialUnknownCalls, 1);
+    forgetRunStreamEpoch(partialRunId);
+  });
+
+  const resolvedRunId = 'run-replay-run-unknown-all-resolved';
+  const resolvedBody = [
+    sseFrame('run.outcome_unknown', { batchId: 'sb-1', toolCallIds: ['tc-1', 'tc-2'], reason: 'awaiting reconciliation' }, { journalCursor: 10, deliveryMode: 'REPLAY' }),
+    sseFrame('tool.outcome_resolved', { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-1', disposition: 'CONFIRM_SUCCEEDED', actor: 'ops', reason: 'verified' }, { journalCursor: 11, deliveryMode: 'REPLAY' }),
+    sseFrame('tool.outcome_resolved', { batchId: 'sb-1', callIndex: 1, toolCallId: 'tc-2', disposition: 'CONFIRM_FAILED', actor: 'ops', reason: 'confirmed absent' }, { journalCursor: 12, deliveryMode: 'REPLAY' }),
+  ].join('');
+  let resolvedUnknownCalls = 0;
+
+  await withMockSse(resolvedBody, async () => {
+    const outcome = await consumeRunEvents({
+      sessionId: 'sess-1',
+      runId: resolvedRunId,
+      afterSequence: 0,
+      streamEpoch: '1',
+      signal: new AbortController().signal,
+      onOpen: () => undefined,
+      onSequence: () => undefined,
+      onOutcomeUnknown: () => { resolvedUnknownCalls += 1; },
+      onEvent: () => true,
+    });
+    assert.equal(outcome, 'eof');
+    assert.equal(resolvedUnknownCalls, 0);
+    forgetRunStreamEpoch(resolvedRunId);
+  });
+});

@@ -837,8 +837,22 @@ test('REPLAY run.suspended and tool.outcome_unknown keep connection open through
     },
   });
   assert.equal(state.connection, 'connected');
-  assert.equal(state.phase, 'OUTCOME_UNKNOWN');
+  assert.notEqual(state.phase, 'OUTCOME_UNKNOWN');
   assert.equal(state.unknownOutcomes?.length, 1);
+  assert.equal(state.messages.flatMap((m) => m.toolCalls).find((c) => c?.id === 'tc-refund')?.status, 'outcome_unknown');
+
+  state = reduceStreamEvent(state, 'run.outcome_unknown', {
+    deliveryMode: 'REPLAY',
+    cursor: '12:ep-1:1',
+    journalCursor: 12,
+    liveSequence: 1,
+    streamEpoch: 'ep-1',
+    batchId: 'sb-1',
+    toolCallIds: ['tc-refund'],
+    errorMessage: 'awaiting reconciliation',
+  });
+  assert.equal(state.phase, 'OUTCOME_UNKNOWN');
+  assert.equal(state.error, 'awaiting reconciliation');
 
   state = reduceStreamEvent(state, 'tool.outcome_resolved', {
     deliveryMode: 'REPLAY',

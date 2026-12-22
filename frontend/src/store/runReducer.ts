@@ -405,13 +405,12 @@ export function reduceRunEvent(
     return { ...next, phase: 'TOOL_FAILED' };
   }
   if (type === 'tool.outcome_unknown') {
+    // Per-tool audit evidence only: keep run state/phase unchanged until authoritative run.outcome_unknown arrives.
     const unknownOutcomes = event.unknownOutcome
       ? upsertUnknownOutcome(next.unknownOutcomes, event.unknownOutcome)
       : next.unknownOutcomes;
     return {
       ...next,
-      state: 'OUTCOME_UNKNOWN',
-      phase: 'OUTCOME_UNKNOWN',
       unknownOutcomes,
     };
   }

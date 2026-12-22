@@ -160,11 +160,58 @@ test('reduceRunEvent updates budget, loop_guard notices, suspension, tool outcom
     attempt: 1,
   };
   snap = reduceRunEvent(snap, { type: 'tool.outcome_unknown', unknownOutcome: outcome, cursor: '6:ep-1:6', revision: 6 });
-  assert.equal(snap.state, 'OUTCOME_UNKNOWN');
+  assert.equal(snap.state, 'SUSPENDED');
   assert.equal(snap.unknownOutcomes.length, 1);
 
-  snap = reduceRunEvent(snap, { type: 'stream.gap', cursor: '10:ep-1:1', revision: 7 });
+  snap = reduceRunEvent(snap, {
+    type: 'run.outcome_unknown',
+    batchId: 'sb-1',
+    toolCallIds: ['tc-9'],
+    errorMessage: 'awaiting manual reconciliation',
+    cursor: '7:ep-1:7',
+    revision: 7,
+  });
+  assert.equal(snap.state, 'OUTCOME_UNKNOWN');
+  assert.equal(snap.phase, 'OUTCOME_UNKNOWN');
+  assert.equal(snap.errorMessage, 'awaiting manual reconciliation');
+  assert.equal(snap.unknownOutcomes.length, 1);
+
+  snap = reduceRunEvent(snap, { type: 'stream.gap', cursor: '10:ep-1:1', revision: 8 });
   assert.equal(snap.phase, 'RESYNC_REQUIRED');
+});
+
+test('reduceRunEvent keeps RUNNING state/phase on tool.outcome_unknown until run.outcome_unknown arrives', () => {
+  let snap = createAcceptedRunSnapshot({ sessionId: 'sess-1', runId: 'run-1' });
+  snap = reduceRunEvent(snap, { type: 'run.started', state: 'RUNNING', cursor: '1:ep-1:1', revision: 1 });
+  assert.equal(snap.state, 'RUNNING');
+  assert.equal(snap.phase, 'RUNNING');
+
+  const outcome: UnknownOutcome = {
+    intentId: 'intent-1',
+    batchId: 'sb-1',
+    callIndex: 0,
+    toolCallId: 'tc-1',
+    toolName: 'refund_order',
+    executionKey: 'exec-1',
+    state: 'OUTCOME_UNKNOWN',
+    revision: 1,
+    attempt: 1,
+  };
+  snap = reduceRunEvent(snap, { type: 'tool.outcome_unknown', unknownOutcome: outcome, cursor: '2:ep-1:2', revision: 2 });
+  assert.equal(snap.state, 'RUNNING');
+  assert.equal(snap.phase, 'RUNNING');
+  assert.equal(snap.unknownOutcomes.length, 1);
+
+  snap = reduceRunEvent(snap, {
+    type: 'run.outcome_unknown',
+    batchId: 'sb-1',
+    toolCallIds: ['tc-1'],
+    cursor: '3:ep-1:3',
+    revision: 3,
+  });
+  assert.equal(snap.state, 'OUTCOME_UNKNOWN');
+  assert.equal(snap.phase, 'OUTCOME_UNKNOWN');
+  assert.equal(snap.unknownOutcomes.length, 1);
 });
 
 test('reduceRunEvent handles tool.outcome_resolved, wire budget decimal strings, and single-item suspension.item_resolved', () => {

@@ -496,7 +496,9 @@ export class RunStreamManager {
                 this.callbacks.onTerminal(this.info(connection), eventName, event);
                 return false;
               }
-              if (eventName === 'tool.outcome_unknown' || eventName === 'run.outcome_unknown') {
+              if (eventName === 'run.outcome_unknown') {
+                // Only authoritative run.outcome_unknown parks the stream; per-tool outcome_unknown
+                // stays live as audit evidence while sibling tools finish executing.
                 // Historical REPLAY wait milestones must not park the stream prematurely; EOF
                 // callbacks fire only if the server ends the stream while still waiting.
                 if (event.deliveryMode === 'REPLAY') return true;

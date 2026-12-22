@@ -134,11 +134,17 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
         ? prev.map((item) => item.intentId === outcome.intentId && outcome.revision >= item.revision ? outcome : item)
         : [...prev, outcome])
       : prev;
+    // Per-tool unknown is audit evidence while siblings may still run; only run.outcome_unknown transitions phase.
+    const isRunOutcomeUnknown = normalizedName === 'run.outcome_unknown';
     let next: StreamState = {
       ...state,
       unknownOutcomes,
-      phase: 'OUTCOME_UNKNOWN',
-      error: event.errorMessage ?? event.error ?? state.error,
+      ...(isRunOutcomeUnknown
+        ? {
+          phase: 'OUTCOME_UNKNOWN',
+          error: event.errorMessage ?? event.error ?? state.error,
+        }
+        : {}),
     };
     if (event.toolCallId) {
       next = upsertTool(next, {
