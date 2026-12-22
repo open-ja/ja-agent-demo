@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
-import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ApprovalMetricsView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ObservabilitySummary;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SubRunMetricsView;
@@ -17,8 +18,10 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.distribution.CountAtBucket;
 import io.micrometer.core.instrument.distribution.HistogramSnapshot;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -29,11 +32,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
- * Aggregates real Spring Boot Actuator Micrometer meters into the Demo observability projection.
+ * Aggregates Ja 1.0 Micrometer meters and authoritative store counts into the observability view.
  *
- * <p>Counters, gauges, averages, tokens, tools, approvals, corrections, and sub-runs come from the
- * shared registry. Individual model-call latencies come from the observation-time recorder, which
- * provides one global nearest-rank P95 and a real sparkline independent of dashboard polling.
+ * <p>Adds {@code unknownOutcomeRuns} and {@code totalEstimatedCost} alongside existing low-cardinality
+ * run, model, token, tool, suspension/approval, correction, sub-run, and compaction metrics.
  *
  * @author kongweiguang
  */
@@ -46,7 +48,7 @@ public class DemoObservabilityService {
     private final ObservabilityMiddleware middleware;
     private final DemoLatencyRecorder latencyRecorder;
 
-    /** Creates the summary service from Spring's real registry, middleware, and latency recorder. */
+    /** Creates the summary service from Spring's registry, middleware, and latency recorder. */
     @Autowired
     public DemoObservabilityService(
             MeterRegistry meterRegistry,
@@ -60,7 +62,7 @@ public class DemoObservabilityService {
                 latencyRecorder);
     }
 
-    /** Creates the summary service with explicit optional middleware and shared latency samples. */
+    /** Creates the summary service with explicit optional middleware and latency samples. */
     public DemoObservabilityService(
             MeterRegistry meterRegistry,
             DemoRuntimeManager runtimeManager,
@@ -80,25 +82,12 @@ public class DemoObservabilityService {
         this(meterRegistry, runtimeManager, middleware, new DemoLatencyRecorder());
     }
 
-    /** Creates the summary service without linked middleware for focused registry tests. */
+    /** Creates the summary service without linked middleware for focused tests. */
     public DemoObservabilityService(MeterRegistry meterRegistry, DemoRuntimeManager runtimeManager) {
         this(meterRegistry, runtimeManager, (ObservabilityMiddleware) null);
     }
 
-    /** Creates a focused service around a supplied observation-time latency recorder. */
-    public DemoObservabilityService(
-            MeterRegistry meterRegistry,
-            DemoRuntimeManager runtimeManager,
-            DemoLatencyRecorder latencyRecorder) {
-        this(meterRegistry, runtimeManager, (ObservabilityMiddleware) null, latencyRecorder);
-    }
-
-    /**
-     * Reads every Ja Micrometer meter and returns one immutable summary snapshot.
-     *
-     * <p>Registry or exporter failures degrade to an explicit {@code available=false} summary
-     * instead of failing the Inspector request.
-     */
+    /** Reads every Ja Micrometer meter and returns one immutable summary snapshot. */
     public ObservabilitySummary summary() {
         Instant capturedAt = Instant.now();
         boolean middlewareMetricsEnabled =
@@ -111,6 +100,8 @@ public class DemoObservabilityService {
                     MicrometerAgentMetrics.RUN_ACTIVE, runtimeManager::activeRunCount);
             long waitingRuns = gauge(
                     MicrometerAgentMetrics.RUN_WAITING, runtimeManager::waitingRunCount);
+            long unknownOutcomeRuns = runtimeManager.unknownOutcomeRunCount();
+            BigDecimal totalEstimatedCost = runtimeManager.totalEstimatedCost();
             long completedRuns = Math.round(
                     counterSum(MicrometerAgentMetrics.RUN, "outcome", "success"));
             long failedRuns = Math.round(
@@ -170,6 +161,7 @@ public class DemoObservabilityService {
                     capturedAt,
                     activeRuns,
                     waitingRuns,
+                    unknownOutcomeRuns,
                     completedRuns,
                     failedRuns,
                     cancelledRuns,
@@ -183,18 +175,16 @@ public class DemoObservabilityService {
                     subRuns,
                     latencyRecorder.recentLatencies(RECENT_LATENCY_LIMIT),
                     compactionsTotal,
-                    compactionTokensSaved);
+                    compactionTokensSaved,
+                    totalEstimatedCost == null ? "0.00" : totalEstimatedCost.toPlainString());
         } catch (RuntimeException error) {
             return unavailable(capturedAt);
         }
     }
 
-    /**
-     * Records a manual session compaction in the same Micrometer meters used for run-scoped
-     * automatic compactions so the observability panel reflects all committed boundaries uniformly.
-     */
-    public void recordManualCompaction(CompactionResult result) {
-        if (!(result instanceof CompactionResult.Applied applied)) {
+    /** Records a manual session compaction into the shared Ja Micrometer meters. */
+    public void recordManualCompaction(CompactionOutcome outcome, String trigger) {
+        if (outcome == null || !outcome.isApplied()) {
             return;
         }
         boolean metricsEnabled = middleware == null || middleware.options().metricsEnabled();
@@ -202,18 +192,18 @@ public class DemoObservabilityService {
             return;
         }
         try {
-            CompactionPayload payload = applied.payload();
+            CompactionPayload payload = outcome.payload();
             CompactionDetails details = payload.details();
-            String trigger = details != null && details.trigger() != null
+            String resolvedTrigger = details != null && details.trigger() != null
                     ? details.trigger()
-                    : applied.trigger().name();
+                    : trigger;
             String strategy = details == null ? null : details.strategy();
-            String normalizedTrigger = trigger == null || trigger.isBlank()
+            String normalizedTrigger = resolvedTrigger == null || resolvedTrigger.isBlank()
                     ? "unknown"
-                    : trigger.toLowerCase(java.util.Locale.ROOT);
+                    : resolvedTrigger.toLowerCase(Locale.ROOT);
             String normalizedStrategy = strategy == null || strategy.isBlank()
                     ? "unknown"
-                    : strategy.toLowerCase(java.util.Locale.ROOT);
+                    : strategy.toLowerCase(Locale.ROOT);
             Counter.builder(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
                     .tag("trigger", normalizedTrigger)
                     .tag("strategy", normalizedStrategy)
@@ -228,26 +218,23 @@ public class DemoObservabilityService {
                         .register(meterRegistry)
                         .increment(saved);
             }
-            if (details != null) {
-                Timer.builder(MicrometerAgentMetrics.COMPACTIONS_DURATION)
-                        .tag("trigger", normalizedTrigger)
-                        .tag("strategy", normalizedStrategy)
-                        .register(meterRegistry)
-                        .record(Math.max(0L, details.durationMillis()), TimeUnit.MILLISECONDS);
-                io.github.kongweiguang.ja.ai.domain.model.Usage summaryUsage =
-                        details.summaryUsage();
-                if (summaryUsage != null) {
-                    recordSummaryTokens(normalizedTrigger, normalizedStrategy, "input", summaryUsage.inputTokens());
-                    recordSummaryTokens(normalizedTrigger, normalizedStrategy, "output", summaryUsage.outputTokens());
-                    recordSummaryTokens(normalizedTrigger, normalizedStrategy, "total", summaryUsage.totalTokens());
-                }
+            Timer.builder(MicrometerAgentMetrics.COMPACTIONS_DURATION)
+                    .tag("trigger", normalizedTrigger)
+                    .tag("strategy", normalizedStrategy)
+                    .register(meterRegistry)
+                    .record(Math.max(0L, outcome.duration().toMillis()), TimeUnit.MILLISECONDS);
+            Usage summaryUsage = outcome.summaryUsage();
+            if (summaryUsage != null) {
+                recordSummaryTokens(normalizedTrigger, normalizedStrategy, "input", summaryUsage.inputTokens());
+                recordSummaryTokens(normalizedTrigger, normalizedStrategy, "output", summaryUsage.outputTokens());
+                recordSummaryTokens(normalizedTrigger, normalizedStrategy, "total", summaryUsage.totalTokens());
             }
         } catch (RuntimeException ignored) {
             // Observability must never fail a committed manual compaction.
         }
     }
 
-    /** Records one positive summary-generation token counter without touching model turn billing. */
+    /** Records one positive summary-generation token counter without mixing with turn billing. */
     private void recordSummaryTokens(String trigger, String strategy, String kind, long value) {
         if (value > 0L) {
             Counter.builder(MicrometerAgentMetrics.COMPACTIONS_SUMMARY_TOKENS)
@@ -259,7 +246,7 @@ public class DemoObservabilityService {
         }
     }
 
-    /** Returns a gauge value and invokes the expensive durable fallback only when necessary. */
+    /** Returns a gauge value and falls back to the authoritative store query when absent. */
     private long gauge(String name, LongSupplier fallback) {
         Gauge gauge = meterRegistry.find(name).gauge();
         if (gauge != null) {
@@ -283,7 +270,7 @@ public class DemoObservabilityService {
         return sum;
     }
 
-    /** Aggregates count and total milliseconds across all matching timer tag combinations. */
+    /** Aggregates count and total milliseconds across matching timer series. */
     private TimerStats timerStats(String name, String tagKey, String tagValue) {
         long count = 0L;
         double totalMs = 0.0;
@@ -301,12 +288,7 @@ public class DemoObservabilityService {
         return new TimerStats(count, totalMs);
     }
 
-    /**
-     * Merges compatible histogram buckets before selecting P95 for legacy non-event observations.
-     *
-     * <p>Real runtime calls use the exact individual-sample recorder above. This fallback still
-     * avoids the incorrect {@code max(P95(A), P95(B))} calculation for directly registered timers.
-     */
+    /** Merges compatible histogram buckets before selecting nearest-rank P95. */
     private double globalHistogramP95(String name) {
         Map<Double, Double> mergedBuckets = new TreeMap<>();
         long totalCount = 0L;
@@ -350,7 +332,7 @@ public class DemoObservabilityService {
         return largestMaxMs;
     }
 
-    /** Detects Micrometer's cumulative bucket representation before merging timer series. */
+    /** Detects cumulative histogram buckets before merging timer series. */
     private static boolean isCumulative(CountAtBucket[] buckets) {
         double previous = 0.0;
         for (CountAtBucket bucket : buckets) {
@@ -362,11 +344,12 @@ public class DemoObservabilityService {
         return true;
     }
 
-    /** Builds the explicit unavailable summary shape used when collection is disabled or broken. */
+    /** Builds the explicit unavailable summary shape when metrics collection is disabled. */
     private static ObservabilitySummary unavailable(Instant capturedAt) {
         return new ObservabilitySummary(
                 false,
                 capturedAt,
+                0L,
                 0L,
                 0L,
                 0L,
@@ -382,10 +365,11 @@ public class DemoObservabilityService {
                 new SubRunMetricsView(0L, 0L, 0L, 0L),
                 List.of(),
                 0L,
-                0L);
+                0L,
+                "0.00");
     }
 
-    /** Aggregated count and total duration over all matching tag combinations. */
+    /** Aggregated count and total duration across matching timer series. */
     private record TimerStats(long count, double totalMs) {
     }
 }

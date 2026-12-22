@@ -7,6 +7,7 @@ import { cn } from '../../lib/utils';
 import { Button, IconButton } from '../ui/Button';
 import { MetricValue } from './MetricValue';
 import { formatLatencyMs, LatencySparkline } from './LatencySparkline';
+import { formatBudgetCost } from '../../lib/runBudget';
 
 interface MetricsPanelProps {
   visible: boolean;
@@ -229,6 +230,22 @@ export function MetricsPanel({ visible }: MetricsPanelProps) {
                 value={`${formatCompact(summary.failedRuns)} / ${formatCompact(summary.cancelledRuns)}`}
                 tone={summary.failedRuns > 0 ? 'danger' : summary.cancelledRuns > 0 ? 'warning' : 'neutral'}
               />
+              {typeof summary.unknownOutcomeRuns === 'number' && (
+                <MetricValue
+                  label="结果未知"
+                  value={formatCompact(summary.unknownOutcomeRuns)}
+                  sub={summary.unknownOutcomeRuns > 0 ? '需人工核对' : '无异常'}
+                  tone={summary.unknownOutcomeRuns > 0 ? 'danger' : 'neutral'}
+                />
+              )}
+              {typeof summary.totalEstimatedCost === 'number' && Number.isFinite(summary.totalEstimatedCost) && (
+                <MetricValue
+                  label="累计预估费用"
+                  value={formatBudgetCost(summary.totalEstimatedCost, summary.totalEstimatedCostCurrency)}
+                  sub="估算值"
+                  tone="cyan"
+                />
+              )}
             </div>
           </MetricsSection>
 

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   Blocks,
   BookOpen,
   Braces,
@@ -13,12 +15,13 @@ import {
   Server,
   ShieldCheck,
   Sparkles,
+  UserCog,
   Wrench,
   XCircle,
 } from 'lucide-react';
 import { api, errorMessage, errorTitle } from '../../lib/api';
 import { cn, prettyValue } from '../../lib/utils';
-import type { Capabilities, SkillDetail, ToolCapability } from '../../types';
+import type { Capabilities, McpServerCapability, ProfileSummary, RuntimeDiagnostics, SkillDetail, ToolCapability } from '../../types';
 import { useToast } from '../ui/ToastProvider';
 import { Button, IconButton } from '../ui/Button';
 import { Modal } from '../ui/Modal';
@@ -28,6 +31,10 @@ import { MarkdownView } from '../chat/MarkdownView';
 export function CapabilitiesPanel() {
   const { pushToast } = useToast();
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerCapability[]>([]);
+  const [diagnostics, setDiagnostics] = useState<RuntimeDiagnostics | null>(null);
+  const [refreshingMcpId, setRefreshingMcpId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -38,14 +45,54 @@ export function CapabilitiesPanel() {
   async function load(): Promise<void> {
     setLoading(true);
     try {
-      const result = await api.getCapabilities();
-      setCapabilities(result);
-      setError(null);
+      const [capResult, profileResult, mcpResult, diagResult] = await Promise.allSettled([
+        api.getCapabilities(),
+        api.getProfiles(),
+        api.getMcpServers(),
+        api.getRuntimeDiagnostics(),
+      ]);
+      if (capResult.status === 'fulfilled') {
+        setCapabilities(capResult.value);
+        setError(null);
+      } else {
+        setError(errorMessage(capResult.reason));
+      }
+      if (profileResult.status === 'fulfilled' && Array.isArray(profileResult.value)) {
+        setProfiles(profileResult.value);
+      }
+      if (mcpResult.status === 'fulfilled' && Array.isArray(mcpResult.value)) {
+        setMcpServers(mcpResult.value);
+      } else if (capResult.status === 'fulfilled' && Array.isArray(capResult.value?.mcpServers)) {
+        setMcpServers(capResult.value.mcpServers);
+      }
+      if (diagResult.status === 'fulfilled') {
+        setDiagnostics(diagResult.value);
+      }
     } catch (caught) {
       setError(errorMessage(caught));
       pushToast({ variant: 'error', title: errorTitle(caught), description: errorMessage(caught) });
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleRefreshMcp(serverId: string): Promise<void> {
+    if (refreshingMcpId) return;
+    setRefreshingMcpId(serverId);
+    try {
+      const refreshed = await api.refreshMcpServer(serverId);
+      setMcpServers((current) => current.map((item) => item.serverId === serverId ? refreshed : item));
+      pushToast({
+        variant: refreshed.available ? 'success' : 'info',
+        title: `MCP ${serverId} 已刷新`,
+        description: refreshed.available
+          ? `${refreshed.toolCount} 个工具${refreshed.version ? ` · v${refreshed.version}` : ''}`
+          : (refreshed.errorMessage ?? '服务暂不可用'),
+      });
+    } catch (caught) {
+      pushToast({ variant: 'error', title: errorTitle(caught), description: errorMessage(caught) });
+    } finally {
+      setRefreshingMcpId(null);
     }
   }
 
@@ -70,17 +117,19 @@ export function CapabilitiesPanel() {
       return {
         tools: capabilities.tools,
         skills: capabilities.skills,
-        mcpServers: capabilities.mcpServers,
+        mcpServers,
+        profiles,
         outputContracts: contracts,
       };
     }
     return {
       tools: capabilities.tools.filter((tool) => `${tool.name} ${tool.description}`.toLowerCase().includes(normalized)),
       skills: capabilities.skills.filter((skill) => `${skill.name} ${skill.description} ${skill.tags.join(' ')}`.toLowerCase().includes(normalized)),
-      mcpServers: capabilities.mcpServers.filter((server) => `${server.serverId} ${server.endpoint}`.toLowerCase().includes(normalized)),
+      mcpServers: mcpServers.filter((server) => `${server.serverId} ${server.endpoint}`.toLowerCase().includes(normalized)),
+      profiles: profiles.filter((p) => `${p.id} ${p.displayName} ${p.description}`.toLowerCase().includes(normalized)),
       outputContracts: contracts.filter((contract) => `${contract.id} ${contract.name} ${contract.description} ${contract.strategy}`.toLowerCase().includes(normalized)),
     };
-  }, [capabilities, query]);
+  }, [capabilities, mcpServers, profiles, query]);
 
   return (
     <div className="h-full overflow-y-auto">
@@ -164,21 +213,88 @@ export function CapabilitiesPanel() {
             {!filtered.outputContracts.length && <EmptyCapability text="没有匹配的结构化输出合同" />}
           </CapabilitySection>
 
+          <CapabilitySection title="Agent Profiles" count={filtered.profiles.length} icon={UserCog}>
+            {filtered.profiles.map((profile) => (
+              <div key={profile.id} className="rounded-xl border border-line/80 bg-surface/70 p-3">
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-xs font-semibold text-ink">{profile.displayName}</span>
+                  <span className="rounded-md bg-accent/[0.08] px-1.5 py-0.5 font-mono text-[9px] text-accent">{profile.id}</span>
+                </div>
+                {profile.description && <p className="mt-1 line-clamp-2 text-[11px] leading-5 text-muted">{profile.description}</p>}
+                <div className="mt-2 flex flex-wrap gap-1.5 text-[10px] text-faint">
+                  {profile.defaultModel && <span className="rounded-md bg-subtle px-1.5 py-0.5 font-mono">{profile.defaultModel}</span>}
+                  {profile.thinkingLevel && <span className="rounded-md bg-subtle px-1.5 py-0.5">thinking: {profile.thinkingLevel}</span>}
+                  <span className="rounded-md bg-subtle px-1.5 py-0.5">{profile.allowedTools.length} 个工具</span>
+                </div>
+              </div>
+            ))}
+            {!filtered.profiles.length && <EmptyCapability text="暂无已注册角色配置" />}
+          </CapabilitySection>
+
           <CapabilitySection title="MCP Servers" count={filtered.mcpServers.length} icon={Server}>
             {filtered.mcpServers.map((server) => (
               <div key={server.serverId} className="rounded-xl border border-line/80 bg-surface/70 p-3">
                 <div className="flex items-center gap-2">
                   {server.available ? <CheckCircle2 className="h-4 w-4 text-success" /> : <XCircle className="h-4 w-4 text-danger" />}
                   <span className="min-w-0 flex-1 truncate font-mono text-xs font-semibold text-ink">{server.serverId}</span>
-                  <span className={cn('rounded-md px-1.5 py-0.5 text-[9px] font-medium', server.available ? 'bg-success/10 text-success' : 'bg-danger/10 text-danger')}>{server.available ? '已连接' : '不可用'}</span>
+                  <span className={cn('rounded-md px-1.5 py-0.5 text-[9px] font-medium', server.available ? 'bg-success/10 text-success' : 'bg-danger/10 text-danger')}>{server.available ? '在线' : '离线'}</span>
+                  <button
+                    type="button"
+                    disabled={refreshingMcpId === server.serverId}
+                    onClick={() => void handleRefreshMcp(server.serverId)}
+                    aria-label={`刷新 MCP 服务 ${server.serverId}`}
+                    title="手动刷新目录"
+                    className="flex h-6 w-6 items-center justify-center rounded-lg text-faint transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50"
+                  >
+                    <RefreshCw className={cn('h-3.5 w-3.5', refreshingMcpId === server.serverId && 'animate-spin')} />
+                  </button>
                 </div>
                 <p className="mt-2 break-all font-mono text-[10px] leading-4 text-faint">{server.endpoint}</p>
-                <p className="mt-2 text-[10px] text-muted">{server.toolCount} 个工具</p>
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-[10px] text-muted">
+                  <span>{server.toolCount} 个工具</span>
+                  {server.version && (
+                    <span className="rounded-md bg-subtle px-1.5 py-0.5 font-mono text-[9px] text-faint">
+                      catalog v{server.version}
+                    </span>
+                  )}
+                </div>
                 {server.errorMessage && <p className="mt-2 break-words rounded-lg bg-danger/5 p-2 text-[10px] leading-4 text-danger">{server.errorMessage}</p>}
               </div>
             ))}
             {!filtered.mcpServers.length && <EmptyCapability text="没有匹配的 MCP Servers" />}
           </CapabilitySection>
+
+          {diagnostics && (
+            <CapabilitySection
+              title="运行诊断 (只读)"
+              count={diagnostics.validationIssues?.length ?? 0}
+              icon={Activity}
+            >
+              <div className="rounded-xl border border-line/80 bg-surface/70 p-3 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={cn(
+                    'rounded-md px-1.5 py-0.5 text-[10px] font-semibold',
+                    diagnostics.validationIssues?.length ? 'bg-warning/10 text-warning' : 'bg-success/10 text-success',
+                  )}>
+                    {diagnostics.validationIssues?.length ? `发现 ${diagnostics.validationIssues.length} 项校验提示` : '校验正常'}
+                  </span>
+                  {diagnostics.frameworkVersion && (
+                    <span className="font-mono text-[10px] text-faint">Ja {diagnostics.frameworkVersion}</span>
+                  )}
+                </div>
+                {diagnostics.validationIssues?.length > 0 && (
+                  <ul className="mt-2.5 space-y-1.5">
+                    {diagnostics.validationIssues.map((issue, idx) => (
+                      <li key={idx} className="flex items-start gap-1.5 rounded-lg bg-warning/[0.07] px-2.5 py-1.5 text-[10.5px] leading-4 text-warning">
+                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span className="break-words">{issue}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </CapabilitySection>
+          )}
         </div>
       )}
 

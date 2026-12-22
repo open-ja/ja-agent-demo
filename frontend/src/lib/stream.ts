@@ -1,17 +1,11 @@
 import type {
   AgentStreamEvent,
-  ApprovalStatus,
   ChatMessage,
   ConnectionState,
   StreamState,
   ToolCall,
   ToolCallStatus,
 } from '../types';
-import {
-  isApprovalResolutionForCurrentBatch,
-  isStaleApprovalSnapshot,
-  shouldApplyApprovalBatch,
-} from './approvalBatchGuard.ts';
 import { mergeContextUsagePayload } from './contextBudget.ts';
 
 /** Create a stable local identity; sequence-based IDs make replayed frames idempotent. */
@@ -66,24 +60,6 @@ function upsertTool(state: StreamState, call: ToolCall, sequence?: number): Stre
   return { ...state, messages, currentMessageId: targetId };
 }
 
-/** Translate an approval state into the tool-card lifecycle so HITL is visible on both projections. */
-function approvalToToolStatus(status: ApprovalStatus): ToolCallStatus {
-  switch (status) {
-    case 'PENDING':
-      return 'awaiting_approval';
-    case 'APPROVED':
-      return 'pending';
-    case 'DENIED':
-      return 'denied';
-    case 'EXPIRED':
-      return 'expired';
-    case 'CANCELLED':
-      return 'denied';
-    default:
-      return 'awaiting_approval';
-  }
-}
-
 /** Patch matching tool calls without touching unrelated messages; returns the same state when unchanged. */
 function updateToolCalls(state: StreamState, updater: (call: ToolCall) => ToolCall | null): StreamState {
   let changed = false;
@@ -106,12 +82,136 @@ function updateToolCalls(state: StreamState, updater: (call: ToolCall) => ToolCa
 function applyStreamEvent(state: StreamState, eventName: string, event: AgentStreamEvent): StreamState {
   const sequence = event.sequence;
   const runId = state.runId;
+  const normalizedName = eventName.trim().toLowerCase();
 
-  if (eventName === 'run_started') {
-    return { ...state, connection: 'connected', error: null };
+  if (normalizedName === 'stream.gap') {
+    return { ...state, streamGap: true, connection: 'reconnecting' };
   }
 
-  if (eventName === 'message_start') {
+  if (normalizedName === 'draft.reset') {
+    const id = state.currentMessageId;
+    if (!id) return { ...state, phase: 'DRAFT_RESET' };
+    return {
+      ...state,
+      phase: 'DRAFT_RESET',
+      messages: state.messages.map((message) =>
+        message.entryId === id ? { ...message, text: '', thinking: '' } : message),
+    };
+  }
+
+  if (normalizedName === 'budget.updated') {
+    const budget = event.budget ?? null;
+    return budget ? { ...state, budget } : state;
+  }
+
+  if (normalizedName.startsWith('loop_guard.')) {
+    const existing = state.loopGuardNotices ?? [];
+    const notice = event.notice ?? {
+      turnIndex: typeof event.turnIndex === 'number' && Number.isFinite(event.turnIndex)
+        ? event.turnIndex
+        : (state.activeTurn ?? 0),
+      kind: typeof event.kind === 'string' && event.kind.trim() ? event.kind.trim() : 'LOOP_GUARD',
+      reason: typeof event.reason === 'string' ? event.reason : '',
+      action: typeof event.action === 'string' ? event.action : '',
+      at: typeof event.at === 'string' && event.at ? event.at : (event.timestamp ?? new Date().toISOString()),
+    };
+    const duplicate = existing.some((item) =>
+      item.turnIndex === notice.turnIndex && item.kind === notice.kind && item.reason === notice.reason && item.at === notice.at);
+    return duplicate ? state : { ...state, loopGuardNotices: [...existing, notice] };
+  }
+
+  if (normalizedName === 'tool.outcome_unknown' || normalizedName === 'run.outcome_unknown') {
+    const outcome = event.unknownOutcome ?? null;
+    const prev = state.unknownOutcomes ?? [];
+    const unknownOutcomes = outcome
+      ? (prev.some((item) => item.intentId === outcome.intentId)
+        ? prev.map((item) => item.intentId === outcome.intentId && outcome.revision >= item.revision ? outcome : item)
+        : [...prev, outcome])
+      : prev;
+    let next: StreamState = {
+      ...state,
+      unknownOutcomes,
+      phase: 'OUTCOME_UNKNOWN',
+      error: event.errorMessage ?? event.error ?? state.error,
+    };
+    if (event.toolCallId) {
+      next = upsertTool(next, {
+        id: event.toolCallId,
+        name: event.toolName ?? outcome?.toolName ?? 'tool',
+        status: 'outcome_unknown',
+        intentId: event.intentId ?? outcome?.intentId,
+        batchId: event.batchId ?? outcome?.batchId,
+        callIndex: event.callIndex ?? outcome?.callIndex,
+      }, sequence);
+    }
+    return next;
+  }
+
+  if (
+    normalizedName === 'suspension.opened'
+    || normalizedName === 'suspension.updated'
+    || normalizedName === 'suspension.item_resolved'
+    || normalizedName === 'suspension.resolved'
+  ) {
+    const incoming = event.suspension ?? null;
+    const current = state.suspension ?? null;
+    // Monotonic (batchId, revision) guard; equal-revision snapshots never clear an OUTCOME_UNKNOWN lock.
+    const canApply = !incoming || !current || incoming.batchId !== current.batchId
+      || (current.state === 'OUTCOME_UNKNOWN' ? incoming.revision > current.revision : incoming.revision >= current.revision);
+    if (!canApply) return state;
+    let next: StreamState = {
+      ...state,
+      suspension: incoming ?? current,
+      suspended: normalizedName === 'suspension.resolved' ? false : true,
+      connection: normalizedName === 'suspension.resolved' ? 'connected' : 'closed',
+    };
+    if (incoming) {
+      for (const item of incoming.items) {
+        if (item.kind === 'APPROVAL' && item.approval) {
+          const toolStatus: ToolCallStatus = item.state === 'PENDING' || item.state === 'WAITING'
+            ? 'awaiting_approval'
+            : item.state === 'DENIED' || item.state === 'CANCELLED'
+              ? 'denied'
+              : item.state === 'EXPIRED'
+                ? 'expired'
+                : 'pending';
+          next = upsertTool(next, {
+            id: item.approval.toolCallId,
+            name: item.approval.toolName,
+            status: toolStatus,
+            intentId: item.intentId ?? undefined,
+            batchId: incoming.batchId,
+            callIndex: item.callIndex,
+          }, sequence);
+        } else if (item.kind === 'INPUT' && item.input && (item.state === 'PENDING' || item.state === 'WAITING')) {
+          next = upsertTool(next, {
+            id: `input-${item.itemId}`,
+            name: 'ask_user',
+            status: 'awaiting_input',
+            progress: item.input.title,
+          }, sequence);
+        }
+      }
+    }
+    return next;
+  }
+
+  if (normalizedName === 'suspension.closed' || normalizedName === 'suspension.expired') {
+    return { ...state, suspension: null, suspended: false };
+  }
+
+  if (normalizedName === 'turn.started') {
+    const activeTurn = typeof event.turnIndex === 'number' && Number.isFinite(event.turnIndex)
+      ? event.turnIndex
+      : (state.activeTurn ?? 0) + 1;
+    return { ...state, activeTurn, phase: 'TURN_RUNNING' };
+  }
+
+  if (normalizedName === 'run.started' || normalizedName === 'run.accepted') {
+    return { ...state, connection: 'connected', streamGap: false, error: null };
+  }
+
+  if (normalizedName === 'message.start') {
     const role = event.messageType ?? 'assistant';
     if (role === 'user') {
       const duplicate = [...state.messages].reverse().find((message) =>
@@ -150,7 +250,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     return state;
   }
 
-  if (eventName === 'message_delta') {
+  if (normalizedName === 'message.delta') {
     const deltaType = event.deltaType;
     if (deltaType === 'error') {
       return { ...state, error: event.error ?? event.errorMessage ?? event.text ?? '模型响应失败' };
@@ -211,7 +311,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     };
   }
 
-  if (eventName === 'message_end') {
+  if (normalizedName === 'message.end') {
     const role = event.messageType;
     if (role === 'user') {
       return {
@@ -230,7 +330,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     };
   }
 
-  if (eventName === 'tool_start' && event.toolCallId) {
+  if ((normalizedName === 'tool.started' || normalizedName === 'tool.execution_start') && event.toolCallId) {
     return upsertTool(state, {
       id: event.toolCallId,
       name: event.toolName ?? 'tool',
@@ -242,7 +342,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     }, sequence);
   }
 
-  if (eventName === 'tool_update' && event.toolCallId) {
+  if ((normalizedName === 'tool.progress' || normalizedName === 'tool.execution_update') && event.toolCallId) {
     const progress = event.text ?? (event.details === undefined ? undefined : JSON.stringify(event.details));
     return upsertTool(state, {
       id: event.toolCallId,
@@ -252,7 +352,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     }, sequence);
   }
 
-  if (eventName === 'tool_end' && event.toolCallId) {
+  if ((normalizedName === 'tool.completed' || normalizedName === 'tool.execution_end' || normalizedName === 'tool.failed') && event.toolCallId) {
     const existing = state.messages.flatMap((message) => message.toolCalls ?? []).find((call) => call.id === event.toolCallId);
     // Denied/expired tools keep their approval outcome even if the backend also emits an error result.
     const preservedStatus = existing?.status === 'denied' || existing?.status === 'expired' ? existing.status : undefined;
@@ -267,95 +367,27 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     }, sequence);
   }
 
-  if (eventName === 'approval_requested') {
-    const batch = event.batch;
-    if (!batch || !Array.isArray(batch.approvals)) return state;
-    // P1-06: monotonic (runId, batchId, batchVersion) guard BEFORE touching tools or batch —
-    // a stale snapshot can never regress the stream projection.
-    if (!shouldApplyApprovalBatch(state.pendingApproval, batch)) return state;
-    const byToolCall = new Map(batch.approvals.map((item) => [item.toolCallId, item]));
-    let next = updateToolCalls(state, (call) => {
-      const item = byToolCall.get(call.id);
-      if (!item) return null;
-      const status = approvalToToolStatus(item.status);
-      if (call.status === status && call.approvalId === item.approvalId && call.approvalStatus === item.status) return null;
-      return {
-        ...call,
-        name: call.name && call.name !== 'tool' ? call.name : item.toolName,
-        status,
-        approvalId: item.approvalId,
-        approvalStatus: item.status,
-      };
-    });
-    // Reconnect snapshots can arrive after tool_call_end was missed, so ensure every tool card exists.
-    for (const item of batch.approvals) {
-      const exists = next.messages.some((message) => message.toolCalls?.some((call) => call.id === item.toolCallId));
-      if (exists) continue;
-      next = upsertTool(next, {
-        id: item.toolCallId,
-        name: item.toolName,
-        status: approvalToToolStatus(item.status),
-        approvalId: item.approvalId,
-        approvalStatus: item.status,
-      }, sequence);
-    }
-    return { ...next, pendingApproval: batch };
+  if (normalizedName === 'run.suspended') {
+    // Non-terminal pause: preserve history and suspension batch, close the current SSE segment.
+    const nextSuspension = event.suspension ?? state.suspension ?? null;
+    return { ...state, suspended: true, suspension: nextSuspension, connection: 'closed' };
   }
 
-  if (eventName === 'approval_resolved') {
-    const approval = event.approval;
-    const batchVersion = typeof event.batchVersion === 'number' ? event.batchVersion : undefined;
-    const currentBatch = state.pendingApproval ?? null;
-    // P1-06: reject a resolution for another batch or an approvalId outside this batch BEFORE
-    // mutating batchVersion, approvals or tool calls.
-    if (!isApprovalResolutionForCurrentBatch(currentBatch, event.batchId, approval)) return state;
-    // P1-06/P1-07: reject stale resolutions BEFORE mutating tools or batchVersion, and never
-    // let an equal-version snapshot clear a fail-safe OUTCOME_UNKNOWN lock.
-    if (isStaleApprovalSnapshot(currentBatch, {
-      runId: typeof event.runId === 'string' ? event.runId : undefined,
-      batchId: event.batchId ?? approval?.batchId,
-      batchVersion,
-    })) return state;
-    let pendingApproval = currentBatch;
-    if (currentBatch) {
-      // Membership was validated above, so a resolution updates its existing item in place;
-      // it can never append a foreign approval while advancing the current batchVersion.
-      const approvals = approval
-        ? currentBatch.approvals.map((item) => item.approvalId === approval.approvalId ? { ...item, ...approval } : item)
-        : currentBatch.approvals;
-      pendingApproval = {
-        ...currentBatch,
-        batchVersion: batchVersion ?? currentBatch.batchVersion,
-        approvals,
-      };
-    }
-    const withBatch = pendingApproval !== currentBatch ? { ...state, pendingApproval } : state;
-    return updateToolCalls(withBatch, (call) => {
-      if (!approval || call.id !== approval.toolCallId) return null;
-      const status = approvalToToolStatus(approval.status);
-      if (call.status === status && call.approvalId === approval.approvalId && call.approvalStatus === approval.status) {
-        return null;
+  if (normalizedName === 'run.resumed') {
+    const suspensionItemStates = new Map<string, string>();
+    for (const item of state.suspension?.items ?? []) {
+      if (item.kind === 'APPROVAL' && item.approval?.toolCallId) {
+        suspensionItemStates.set(item.approval.toolCallId, item.state);
       }
-      return { ...call, status, approvalId: approval.approvalId, approvalStatus: approval.status };
-    });
-  }
-
-  if (eventName === 'run_suspended') {
-    // Non-terminal pause: preserve history and approval batch, close the current SSE segment.
-    return { ...state, suspended: true, connection: 'closed' };
-  }
-
-  if (eventName === 'run_resumed') {
-    const batch = state.pendingApproval ?? null;
-    const batchStatusByToolCall = new Map((batch?.approvals ?? []).map((item) => [item.toolCallId, item.status]));
-    const blocked = (status: ApprovalStatus | undefined): boolean =>
+    }
+    const blocked = (status: string | undefined): boolean =>
       status === 'DENIED' || status === 'EXPIRED' || status === 'CANCELLED';
     const withRunningTools = updateToolCalls(state, (call) => {
-      if (!batch && call.status !== 'awaiting_approval' && call.status !== 'pending') return null;
-      if (blocked(call.approvalStatus) || blocked(batchStatusByToolCall.get(call.id))) return null;
-      const inBatch = batchStatusByToolCall.has(call.id) || Boolean(call.approvalId);
-      const shouldRun = call.status === 'awaiting_approval'
-        || (inBatch && (call.status === 'pending' || call.approvalStatus === 'APPROVED'));
+      if (!state.suspension && call.status !== 'awaiting_approval' && call.status !== 'pending') return null;
+      const itemState = suspensionItemStates.get(call.id);
+      if (blocked(itemState) || call.status === 'denied' || call.status === 'expired') return null;
+      const inBatch = suspensionItemStates.has(call.id);
+      const shouldRun = call.status === 'awaiting_approval' || (inBatch && call.status === 'pending');
       if (!shouldRun) return null;
       return { ...call, status: 'running', startedAt: call.startedAt ?? Date.now() };
     });
@@ -363,12 +395,13 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
       ...withRunningTools,
       suspended: false,
       pendingApproval: null,
+      suspension: null,
       connection: 'connected',
       error: null,
     };
   }
 
-  if (eventName === 'output_correction_requested') {
+  if (normalizedName === 'output.correction_requested') {
     const rawAttempt = Number(event.attempt);
     const attempt = Number.isFinite(rawAttempt) ? rawAttempt : 1;
     return {
@@ -377,17 +410,17 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     };
   }
 
-  if (eventName === 'model_call_started' || eventName === 'model_call_ended' || eventName === 'sub_run_ended') {
+  if (normalizedName === 'model.call_started' || normalizedName === 'model.call_ended' || normalizedName === 'sub_run.ended') {
     // Telemetry sub-run/model lifecycle events are rendered by dedicated panels, never as chat messages.
     return state;
   }
 
-  if (eventName === 'context_usage_updated') {
+  if (normalizedName === 'context.usage_updated') {
     const contextUsage = mergeContextUsagePayload(event, state.contextUsage);
     return { ...state, contextUsage };
   }
 
-  if (eventName === 'context_compaction_started') {
+  if (normalizedName === 'context.compaction_started') {
     return {
       ...state,
       isCompacting: true,
@@ -396,7 +429,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     };
   }
 
-  if (eventName === 'context_compaction_failed') {
+  if (normalizedName === 'context.compaction_failed') {
     return {
       ...state,
       isCompacting: false,
@@ -405,7 +438,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     };
   }
 
-  if (eventName === 'context_compacted') {
+  if (normalizedName === 'context.compacted' || normalizedName === 'context.compaction_ended') {
     const created = messageFromEvent(runId, event, 'system', sequence);
     const details = event.details && typeof event.details === 'object'
       ? event.details as Record<string, unknown>
@@ -445,22 +478,30 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     };
   }
 
-  if (eventName === 'run_completed' || eventName === 'run_failed') {
+  if (
+    normalizedName === 'run.completed'
+    || normalizedName === 'run.failed'
+    || normalizedName === 'run.cancelled'
+  ) {
+    const isFailed = normalizedName === 'run.failed';
+    const isCompleted = normalizedName === 'run.completed';
     return {
       ...state,
       connection: 'closed',
       terminal: true,
       suspended: false,
+      streamGap: false,
       pendingApproval: null,
+      suspension: null,
       correctionStatus: null,
       isCompacting: false,
       compactingTrigger: null,
       compactingTokensBefore: null,
       structuredOutput: event.structuredOutput ?? state.structuredOutput ?? null,
-      error: eventName === 'run_failed' ? event.error ?? event.errorMessage ?? '运行失败' : state.error,
+      error: isFailed ? event.error ?? event.errorMessage ?? '运行失败' : state.error,
       messages: state.messages.map((message) => ({
         ...message,
-        text: eventName === 'run_completed' && message.entryId === state.currentMessageId && event.text ? event.text : message.text,
+        text: isCompleted && message.entryId === state.currentMessageId && event.text ? event.text : message.text,
         streaming: false,
         pending: false,
       })),
@@ -595,8 +636,17 @@ export function emptyStream(sessionId: string, runId: string, connection: Connec
     error: null,
     terminal: false,
     streamEpoch: null,
+    lastCursor: null,
+    streamGap: false,
     suspended: false,
     pendingApproval: null,
+    suspension: null,
+    budget: null,
+    unknownOutcomes: [],
+    loopGuardNotices: [],
+    phase: null,
+    activeTurn: 0,
+    revision: 0,
     correctionStatus: null,
     structuredOutput: null,
     contextUsage: null,

@@ -120,7 +120,7 @@ export function SessionTreePanel() {
   /**
    * P2: ONE shared eligibility check matching useSessionCatalog's `blockingRunForSession` —
    * branch switching and manual compaction are both blocked while a run is executing OR
-   * suspended waiting for approval (WAITING_APPROVAL).
+   * suspended waiting for approval (SUSPENDED).
    */
   const actionsBlocked = isRunning || isWaitingApproval;
 

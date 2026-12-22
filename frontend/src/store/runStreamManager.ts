@@ -26,6 +26,8 @@ export interface RunStreamCallbacks {
   onSuspended?: (sessionId: string, runId: string) => void;
   /** Invoked when the SSE stream epoch changes so the store refreshes authoritative snapshots. */
   onEpochChange?: (info: TerminalRunInfo, newEpoch: string) => void;
+  /** Invoked when the server signals a replay gap requiring authoritative snapshot resync. */
+  onGap?: (info: TerminalRunInfo, event: AgentStreamEvent) => void;
 }
 
 export type ConsumeRunEventsFn = (options: ConsumeOptions) => Promise<RunStreamOutcome>;
@@ -39,20 +41,24 @@ export interface RunStreamDependencies {
 export interface EnsureStreamOptions {
   /** Known server epoch used to scope the replay cursor. */
   streamEpoch?: string | null;
-  /** Permits restarting a run previously paused by run_suspended after approval resume. */
+  /** Permits restarting a run previously paused by run.suspended after suspension resume. */
   allowResume?: boolean;
   /** Explicit replay cursor that overrides stored cursor resolution. */
   afterSequence?: number;
+  /** Explicit Ja 1.0.0 dual-cursor token (`journalCursor:epoch:liveSeq`). */
+  afterCursor?: string | null;
 }
 
 interface StoredCursor {
   epoch: string | null;
   sequence: number;
+  cursor?: string | null;
 }
 
 interface Connection extends TerminalRunInfo {
   controller: AbortController;
   lastSequence: number;
+  lastCursor: string | null;
   streamEpoch: string | null;
   retry: number;
   terminal: boolean;
@@ -154,7 +160,7 @@ export class RunStreamManager {
       }
     }
     const cursor = this.resolveCursor(runId, options);
-    const connection = this.startConnection(sessionId, runId, cursor.epoch, cursor.afterSequence);
+    const connection = this.startConnection(sessionId, runId, cursor.epoch, cursor.afterSequence, cursor.afterCursor);
     if (cursor.epochChanged && cursor.epoch) {
       this.callbacks.onEpochChange?.(this.info(connection), cursor.epoch);
     }
@@ -164,7 +170,7 @@ export class RunStreamManager {
    * Restarts SSE for the same run after an approval resumes it. A same-epoch resume continues
    * from the persisted cursor; a changed epoch resets `afterSequence` to 0 and refreshes state.
    */
-  resume(sessionId: string, runId: string, streamEpoch?: string | null): void {
+  resume(sessionId: string, runId: string, streamEpoch?: string | null, afterCursor?: string | null): void {
     this.terminalRuns.delete(runId);
     const idx = this.terminalRunOrder.indexOf(runId);
     if (idx >= 0) this.terminalRunOrder.splice(idx, 1);
@@ -183,8 +189,8 @@ export class RunStreamManager {
       existing.controller.abort();
       this.connections.delete(runId);
     }
-    const cursor = this.resolveCursor(runId, { streamEpoch });
-    const connection = this.startConnection(sessionId, runId, cursor.epoch, cursor.afterSequence);
+    const cursor = this.resolveCursor(runId, { streamEpoch, afterCursor });
+    const connection = this.startConnection(sessionId, runId, cursor.epoch, cursor.afterSequence, cursor.afterCursor);
     if (cursor.epochChanged && cursor.epoch) {
       this.callbacks.onEpochChange?.(this.info(connection), cursor.epoch);
     }
@@ -251,8 +257,8 @@ export class RunStreamManager {
     existing.terminal = true;
     existing.controller.abort();
     this.connections.delete(runId);
-    this.writeCursor(runId, { epoch: streamEpoch, sequence: 0 });
-    const connection = this.startConnection(sessionId, runId, streamEpoch, 0);
+    this.writeCursor(runId, { epoch: streamEpoch, sequence: 0, cursor: null });
+    const connection = this.startConnection(sessionId, runId, streamEpoch, 0, null);
     this.callbacks.onEpochChange?.(this.info(connection), streamEpoch);
   }
 
@@ -281,12 +287,13 @@ export class RunStreamManager {
     const raw = sessionStorageGet(cursorKey(runId));
     if (raw) {
       try {
-        const parsed = JSON.parse(raw) as { epoch?: unknown; sequence?: unknown };
+        const parsed = JSON.parse(raw) as { epoch?: unknown; sequence?: unknown; cursor?: unknown };
         const sequence = typeof parsed.sequence === 'number' && Number.isFinite(parsed.sequence) && parsed.sequence > 0
           ? Math.floor(parsed.sequence)
           : 0;
         const epoch = typeof parsed.epoch === 'string' && parsed.epoch.trim() ? parsed.epoch.trim() : null;
-        const cursor: StoredCursor = { epoch, sequence };
+        const dualCursor = typeof parsed.cursor === 'string' && parsed.cursor.trim() ? parsed.cursor.trim() : null;
+        const cursor: StoredCursor = { epoch, sequence, cursor: dualCursor };
         this.cursors.set(runId, cursor);
         this.trackCursor(runId);
         return cursor;
@@ -294,13 +301,13 @@ export class RunStreamManager {
         // Corrupt cursor storage falls back to an initial replay.
       }
     }
-    return { epoch: null, sequence: 0 };
+    return { epoch: null, sequence: 0, cursor: null };
   }
 
   private writeCursor(runId: string, cursor: StoredCursor): void {
     this.cursors.set(runId, cursor);
     this.trackCursor(runId);
-    if (cursor.sequence > 0 || cursor.epoch) {
+    if (cursor.sequence > 0 || cursor.epoch || cursor.cursor) {
       sessionStorageSet(cursorKey(runId), JSON.stringify(cursor));
     } else {
       sessionStorageRemove(cursorKey(runId));
@@ -321,32 +328,46 @@ export class RunStreamManager {
   private resolveCursor(
     runId: string,
     options: EnsureStreamOptions,
-  ): { epoch: string | null; afterSequence: number; epochChanged: boolean } {
+  ): { epoch: string | null; afterSequence: number; afterCursor: string | null; epochChanged: boolean } {
     const cursor = this.readCursor(runId);
     const requested = typeof options.streamEpoch === 'string' && options.streamEpoch.trim()
       ? options.streamEpoch.trim()
       : null;
     const epoch = requested ?? cursor.epoch;
     const epochChanged = Boolean(requested && cursor.epoch && requested !== cursor.epoch);
+    const explicitCursor = typeof options.afterCursor === 'string' && options.afterCursor.trim()
+      ? options.afterCursor.trim()
+      : null;
     if (options.afterSequence !== undefined && Number.isFinite(options.afterSequence)) {
       const afterSequence = Math.max(0, Math.floor(options.afterSequence));
-      this.writeCursor(runId, { epoch, sequence: afterSequence });
-      return { epoch, afterSequence, epochChanged };
+      const afterCursor = epochChanged ? null : (explicitCursor ?? cursor.cursor ?? null);
+      this.writeCursor(runId, { epoch, sequence: afterSequence, cursor: afterCursor });
+      return { epoch, afterSequence, afterCursor, epochChanged };
     }
     const afterSequence = epochChanged ? 0 : cursor.sequence;
+    const afterCursor = epochChanged ? null : (explicitCursor ?? cursor.cursor ?? null);
     if (epochChanged) {
-      this.writeCursor(runId, { epoch, sequence: 0 });
+      this.writeCursor(runId, { epoch, sequence: 0, cursor: null });
+    } else if (explicitCursor && explicitCursor !== cursor.cursor) {
+      this.writeCursor(runId, { epoch, sequence: afterSequence, cursor: explicitCursor });
     }
-    return { epoch, afterSequence, epochChanged };
+    return { epoch, afterSequence, afterCursor, epochChanged };
   }
 
-  private startConnection(sessionId: string, runId: string, streamEpoch: string | null, afterSequence: number): Connection {
+  private startConnection(
+    sessionId: string,
+    runId: string,
+    streamEpoch: string | null,
+    afterSequence: number,
+    afterCursor: string | null = null,
+  ): Connection {
     const connection: Connection = {
       controller: new AbortController(),
       sessionId,
       runId,
       abortRequested: false,
       lastSequence: afterSequence,
+      lastCursor: afterCursor,
       streamEpoch,
       retry: 0,
       terminal: false,
@@ -359,7 +380,7 @@ export class RunStreamManager {
     return connection;
   }
 
-  /** Releases the stream cleanly after run_suspended; no reconnect or backoff is scheduled. */
+  /** Releases the stream cleanly after run.suspended; no reconnect or backoff is scheduled. */
   private handleSuspended(connection: Connection): void {
     if (connection.terminal || connection.suspendedNotified) return;
     connection.suspendedNotified = true;
@@ -392,8 +413,10 @@ export class RunStreamManager {
         this.callbacks.onConnection(sessionId, runId, connection.retry > 0 ? 'reconnecting' : 'connecting');
         try {
           const result = await consumeRunEvents({
+            sessionId,
             runId,
             afterSequence: connection.lastSequence,
+            afterCursor: connection.lastCursor,
             streamEpoch: connection.streamEpoch,
             signal: controller.signal,
             onSequence: (sequence) => {
@@ -401,20 +424,36 @@ export class RunStreamManager {
               connection.lastSequence = Math.max(connection.lastSequence, sequence);
               connection.retry = 0;
               connection.disconnectNotified = false;
-              this.writeCursor(runId, { epoch: connection.streamEpoch, sequence: connection.lastSequence });
+              this.writeCursor(runId, {
+                epoch: connection.streamEpoch,
+                sequence: connection.lastSequence,
+                cursor: connection.lastCursor,
+              });
               if (recovered) this.callbacks.onReconnected(this.info(connection), connection.lastSequence);
+            },
+            onCursor: (cursor) => {
+              connection.lastCursor = cursor;
+              this.writeCursor(runId, {
+                epoch: connection.streamEpoch,
+                sequence: connection.lastSequence,
+                cursor,
+              });
             },
             onOpen: () => this.callbacks.onConnection(sessionId, runId, 'connected'),
             onEvent: (eventName, event) => {
               this.callbacks.onEvent(sessionId, runId, eventName, event);
-              if (eventName === 'run_completed' || eventName === 'run_failed') {
+              if (
+                eventName === 'run.completed'
+                || eventName === 'run.failed'
+                || eventName === 'run.cancelled'
+              ) {
                 connection.terminal = true;
                 this.trackTerminalRun(runId);
                 this.clearCursor(runId);
                 this.callbacks.onTerminal(this.info(connection), eventName, event);
                 return false;
               }
-              if (eventName === 'run_suspended') {
+              if (eventName === 'run.suspended') {
                 connection.suspended = true;
                 return true;
               }
@@ -423,10 +462,14 @@ export class RunStreamManager {
             onSuspended: () => {
               connection.suspended = true;
             },
+            onGap: (event) => {
+              this.callbacks.onGap?.(this.info(connection), event);
+            },
             onEpochChange: (newEpoch) => {
               connection.streamEpoch = newEpoch;
               connection.lastSequence = 0;
-              this.writeCursor(runId, { epoch: newEpoch, sequence: 0 });
+              connection.lastCursor = null;
+              this.writeCursor(runId, { epoch: newEpoch, sequence: 0, cursor: null });
               this.callbacks.onEpochChange?.(this.info(connection), newEpoch);
             },
             onEpochDiscovered: (newEpoch, previousEpoch) => {
@@ -435,9 +478,14 @@ export class RunStreamManager {
               connection.streamEpoch = newEpoch;
               if (previousEpoch !== null && previousEpoch !== newEpoch) {
                 connection.lastSequence = 0;
-                this.writeCursor(runId, { epoch: newEpoch, sequence: 0 });
+                connection.lastCursor = null;
+                this.writeCursor(runId, { epoch: newEpoch, sequence: 0, cursor: null });
               } else {
-                this.writeCursor(runId, { epoch: newEpoch, sequence: connection.lastSequence });
+                this.writeCursor(runId, {
+                  epoch: newEpoch,
+                  sequence: connection.lastSequence,
+                  cursor: connection.lastCursor,
+                });
               }
             },
           });
@@ -446,6 +494,12 @@ export class RunStreamManager {
             // events. Reconnect IMMEDIATELY from sequence 0 under the new epoch (cursor and
             // connection.streamEpoch were already reset by the onEpochChange/onEpochDiscovered
             // callbacks) — no backoff, so zero excluded events are lost.
+            connection.retry = 0;
+            connection.disconnectNotified = false;
+            continue;
+          }
+          if (result === 'gap') {
+            // Replay gap: immediately reconnect after asking the store to refresh RunSnapshot.
             connection.retry = 0;
             connection.disconnectNotified = false;
             continue;

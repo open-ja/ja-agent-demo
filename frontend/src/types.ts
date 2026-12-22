@@ -65,6 +65,9 @@ export type ToolCallStatus =
   | 'running'
   | 'success'
   | 'error'
+  | 'outcome_unknown'
+  | 'awaiting_input'
+  | 'waiting_child'
   | `awaiting_${string}`
   | `denied${string}`
   | `expired${string}`;
@@ -155,10 +158,12 @@ export interface StructuredOutputResult {
 }
 
 export interface SpawnChildRequest {
-  sessionId: string;
+  sessionId?: string;
   task: string;
+  profileId?: string;
   backgroundSummary?: string;
   inheritContext?: boolean;
+  outputContractId?: string;
 }
 
 export interface ChildRun {
@@ -166,13 +171,265 @@ export interface ChildRun {
   childRunId: string;
   parentSessionId: string;
   parentRunId: string;
+  profileId?: string | null;
   title: string;
   state: string;
-  turns: number;
+  turns?: number;
   summary?: string | null;
   errorMessage?: string | null;
   durationMillis: number;
   createdAt: string;
+}
+
+export interface ChildOutcome {
+  childRunId: string;
+  childSessionId?: string | null;
+  state: string;
+  summary?: string | null;
+  errorMessage?: string | null;
+  durationMillis?: number;
+}
+
+export interface WaitChildrenResponse {
+  timedOut: boolean;
+  outcomes: ChildOutcome[];
+}
+
+export interface CancelChildResponse {
+  childRunId: string;
+  state: string;
+  cancelled: boolean;
+}
+
+/** Ja 1.0.0 role profile budget summary returned by GET /api/v1/profiles. */
+export interface ProfileBudgetSummary {
+  maxModelCalls: number | null;
+  maxToolCalls: number | null;
+  maxTotalTokens: number | null;
+  maxWallTimeSeconds: number | null;
+  maxCostAmount: number | null;
+  maxCostCurrency: string | null;
+}
+
+/** Ja 1.0.0 registered agent profile returned by GET /api/v1/profiles. */
+export interface ProfileSummary {
+  id: string;
+  displayName: string;
+  description: string;
+  defaultModel: string | null;
+  candidateModels: string[];
+  allowedTools: string[];
+  mcpServerIds: string[];
+  defaultOutputContractId: string | null;
+  thinkingLevel: string | null;
+  budgetSummary: ProfileBudgetSummary | null;
+}
+
+/** Ja 1.0.0 per-run resource budget view (strictly separate from ContextUsageView). */
+export interface RunBudgetView {
+  maxModelCalls: number | null;
+  maxToolCalls: number | null;
+  maxTotalTokens: number | null;
+  maxWallTimeSeconds: number | null;
+  maxCostAmount: number | null;
+  maxCostCurrency: string | null;
+  usedModelCalls: number;
+  usedToolCalls: number;
+  usedInputTokens: number;
+  usedOutputTokens: number;
+  usedTotalTokens: number;
+  elapsedMillis: number;
+  estimatedCostAmount: number | null;
+  estimatedCostCurrency: string | null;
+  unknownUsagePresent: boolean;
+  exhausted: boolean;
+}
+
+/** Ja 1.0.0 loop guard intervention notice attached to the triggering turn. */
+export interface LoopGuardNotice {
+  turnIndex: number;
+  kind: string;
+  reason: string;
+  action: string;
+  at: string;
+}
+
+export type SuspensionItemKind = 'APPROVAL' | 'INPUT' | 'CHILD_WAIT';
+
+export interface SuspensionApprovalPayload {
+  toolCallId: string;
+  toolName: string;
+  argumentSummary: Record<string, unknown>;
+  reason?: string | null;
+}
+
+export interface SuspensionInputPayload {
+  title: string;
+  description?: string | null;
+  schema: Record<string, unknown>;
+}
+
+export interface SuspensionChildWaitPayload {
+  childRunIds: string[];
+  requireAll: boolean;
+  timeoutSeconds: number;
+}
+
+/** Ja 1.0.0 unified suspension item covering approvals, ask_user forms, and read-only child waits. */
+export interface SuspensionItem {
+  itemId: string;
+  callIndex: number;
+  intentId?: string | null;
+  kind: SuspensionItemKind;
+  state: string;
+  expiresAt?: string | null;
+  answeredBy?: string | null;
+  answeredAt?: string | null;
+  approval?: SuspensionApprovalPayload | null;
+  input?: SuspensionInputPayload | null;
+  childWait?: SuspensionChildWaitPayload | null;
+  answer?: Record<string, unknown> | null;
+}
+
+/** Ja 1.0.0 unified suspension batch replacing legacy ApprovalBatchView shims. */
+export interface SuspensionBatch {
+  batchId: string;
+  runId: string;
+  revision: number;
+  state: string;
+  createdAt: string;
+  readyAt?: string | null;
+  serverTime: string;
+  items: SuspensionItem[];
+}
+
+export interface SuspensionStatusResponse {
+  hasOpen: boolean;
+  batch: SuspensionBatch | null;
+}
+
+export interface SuspensionSubmitRequest {
+  batchId: string;
+  expectedRevision: number;
+  operationKey: string;
+  decision?: ApprovalDecision;
+  reason?: string;
+  values?: Record<string, unknown>;
+}
+
+export interface SuspensionSubmitResponse {
+  runId?: string;
+  batchId?: string;
+  itemId?: string;
+  state?: string;
+  batchState?: string;
+  itemState?: string;
+  revision?: number;
+  becameReady?: boolean;
+  resumed?: boolean;
+  streamEpoch?: string | null;
+  batch?: SuspensionBatch | null;
+  snapshot?: RunSnapshot | null;
+}
+
+export type OutcomeDisposition =
+  | 'CONFIRM_SUCCEEDED'
+  | 'CONFIRM_FAILED'
+  | 'AUTHORIZE_RETRY'
+  | 'TERMINATE_RUN';
+
+export interface RefundLedgerRecord {
+  refundId: string;
+  orderId: string;
+  amount: string | number;
+  reason?: string | null;
+  executionKey: string;
+  refundedAt: string;
+}
+
+/** Ja 1.0.0 durable unknown side-effect record awaiting explicit operator reconciliation. */
+export interface UnknownOutcome {
+  intentId: string;
+  batchId: string;
+  callIndex: number;
+  toolCallId: string;
+  toolName: string;
+  executionKey: string;
+  state: string;
+  revision: number;
+  attempt: number;
+  argumentSummary?: Record<string, unknown> | null;
+  ledgerRecord?: RefundLedgerRecord | null;
+  reconciliationHint?: string | null;
+}
+
+export interface OutcomeDispositionRequest {
+  batchId: string;
+  callIndex: number;
+  expectedRevision: number;
+  disposition: OutcomeDisposition;
+  reason: string;
+  operationKey: string;
+  confirmedResultText?: string;
+}
+
+export type RunCommandType = 'STEER' | 'FOLLOW_UP' | 'CANCEL';
+
+export interface RunCommandRequest {
+  type: RunCommandType;
+  text?: string;
+  reason?: string;
+  operationKey?: string;
+}
+
+export interface RunCommandResponse {
+  sessionId: string;
+  runId: string;
+  command: RunCommandType;
+  accepted: boolean;
+  state: string;
+}
+
+/** Ja 1.0.0 authoritative run snapshot returned by GET /api/v1/sessions/{sid}/runs/{rid}. */
+export interface RunSnapshot {
+  sessionId: string;
+  runId: string;
+  state: string;
+  phase: string | null;
+  revision: number;
+  profileId: string | null;
+  model: string | null;
+  streamEpoch: string | null;
+  lastCursor: string | number | null;
+  activeTurn: number;
+  turnCount: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  budget: RunBudgetView | null;
+  contextUsage: SessionContextUsage | null;
+  suspension: SuspensionBatch | null;
+  children: ChildRun[];
+  unknownOutcomes: UnknownOutcome[];
+  output: StructuredOutputResult | null;
+  loopGuardNotices: LoopGuardNotice[];
+}
+
+export interface RuntimeDiagnostics {
+  status?: string;
+  healthy?: boolean;
+  runtimeVersion?: string;
+  frameworkVersion?: string;
+  activeModel?: string;
+  provider?: string;
+  mode?: string;
+  profileCount?: number;
+  toolCount?: number;
+  mcpServerCount?: number;
+  validationIssues: string[];
+  details?: Record<string, unknown>;
 }
 
 export interface TokenMetrics {
@@ -213,6 +470,9 @@ export interface ObservabilitySummary {
   completedRuns: number;
   failedRuns: number;
   cancelledRuns: number;
+  unknownOutcomeRuns?: number;
+  totalEstimatedCost?: number | null;
+  totalEstimatedCostCurrency?: string | null;
   modelCalls: number;
   modelAvgLatencyMs: number;
   modelP95LatencyMs: number;
@@ -238,6 +498,9 @@ export interface ToolCall {
   startedAt?: number;
   approvalId?: string;
   approvalStatus?: ApprovalStatus;
+  intentId?: string;
+  batchId?: string;
+  callIndex?: number;
 }
 
 export type ContextEstimateSource = 'HEURISTIC' | 'CALIBRATED' | 'PROVIDER_PLUS_DELTA';
@@ -380,7 +643,25 @@ export interface SessionTree {
 }
 
 export type ConfigMode = 'live' | 'demo';
-export type ConfigApi = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'demo-sim';
+export type ConfigApi =
+  | 'openai-completions'
+  | 'openai-responses'
+  | 'anthropic-messages'
+  | 'google-gemini'
+  | 'demo-sim';
+
+/** Normalizes Gemini wire aliases (`google_gemini` / `google-gemini`) to the canonical UI value. */
+export function normalizeConfigApi(value: unknown): ConfigApi {
+  if (typeof value !== 'string') return 'openai-completions';
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'google_gemini' || normalized === 'google-gemini' || normalized === 'gemini') {
+    return 'google-gemini';
+  }
+  if (normalized === 'openai-responses' || normalized === 'openai_responses') return 'openai-responses';
+  if (normalized === 'anthropic-messages' || normalized === 'anthropic_messages') return 'anthropic-messages';
+  if (normalized === 'demo-sim' || normalized === 'demo_sim') return 'demo-sim';
+  return 'openai-completions';
+}
 
 /** Strict tool-execution mode union — invalid/unknown API values normalize safely to PARALLEL. */
 export type ToolExecutionMode = 'PARALLEL' | 'SEQUENTIAL';
@@ -482,8 +763,11 @@ export interface McpServerCapability {
   endpoint: string;
   available: boolean;
   toolCount: number;
+  version?: string | null;
   errorMessage?: string;
 }
+
+export type McpCapability = McpServerCapability;
 
 export interface Capabilities {
   tools: ToolCapability[];
@@ -505,13 +789,22 @@ export interface RunAccepted {
   sessionId: string;
   state: string;
   streamEpoch?: string | null;
+  cursor?: string | number | null;
+  operationKey?: string | null;
+  profileId?: string | null;
 }
 
 export interface StartRunPayload {
   text?: string;
+  profileId?: string;
   operationKey?: string;
+  mode?: 'start' | 'steer' | 'follow-up';
   outputContractId?: string;
   outputStrategy?: string;
+  temperature?: number;
+  maxTokens?: number;
+  thinkingLevel?: string;
+  drillOutcomeUnknown?: boolean;
   files?: File[];
 }
 
@@ -545,8 +838,19 @@ export interface StreamState {
   streamEpoch?: string | null;
   /** Highest applied SSE sequence within the current epoch. */
   lastSequence?: number;
+  /** Dual-cursor `journalCursor:epoch:liveSeq` token for Last-Event-ID replay. */
+  lastCursor?: string | null;
+  /** True when the server signaled a replay gap and a full snapshot resync is pending. */
+  streamGap?: boolean;
   suspended?: boolean;
   pendingApproval?: ApprovalBatch | null;
+  suspension?: SuspensionBatch | null;
+  budget?: RunBudgetView | null;
+  unknownOutcomes?: UnknownOutcome[];
+  loopGuardNotices?: LoopGuardNotice[];
+  phase?: string | null;
+  activeTurn?: number;
+  revision?: number;
   correctionStatus?: string | null;
   structuredOutput?: StructuredOutputResult | null;
   contextUsage?: SessionContextUsage | null;
@@ -558,6 +862,9 @@ export interface StreamState {
 export interface AgentStreamEvent {
   type?: string;
   sequence?: number;
+  cursor?: string | number;
+  revision?: number;
+  phase?: string;
   timestamp?: string;
   sessionId?: string;
   runId?: string;
@@ -568,6 +875,8 @@ export interface AgentStreamEvent {
   messageType?: string;
   toolCallId?: string;
   toolName?: string;
+  intentId?: string;
+  callIndex?: number;
   arguments?: unknown;
   details?: unknown;
   isError?: boolean;
@@ -581,9 +890,14 @@ export interface AgentStreamEvent {
   trigger?: string;
   recoverable?: boolean;
   error?: string;
+  errorCode?: string;
   errorMessage?: string;
   state?: string;
   batch?: ApprovalBatch;
+  suspension?: SuspensionBatch;
+  budget?: RunBudgetView;
+  notice?: LoopGuardNotice;
+  unknownOutcome?: UnknownOutcome;
   approval?: ApprovalItem;
   batchVersion?: number;
   batchId?: string;
@@ -596,7 +910,10 @@ export interface AgentStreamEvent {
   durationMs?: number;
   outcome?: string;
   strategy?: string;
+  kind?: string;
+  action?: string;
   reason?: string;
+  at?: string;
   childSessionId?: string;
   childRunId?: string;
   structuredOutput?: StructuredOutputResult | null;

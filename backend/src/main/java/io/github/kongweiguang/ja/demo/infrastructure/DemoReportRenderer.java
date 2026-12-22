@@ -31,6 +31,7 @@ final class DemoReportRenderer {
             String guidance,
             String originalPrompt) {
         return switch (scenario) {
+            case ORDER_REFUND_FLAGSHIP -> orderRefundFlagshipReport(request, guidance);
             case INCIDENT -> incidentReport(request, guidance);
             case CALC -> calculationReport(request, originalPrompt, guidance);
             case LONG -> longTaskReport(request, guidance);
@@ -43,6 +44,30 @@ final class DemoReportRenderer {
             case SUBRUN -> subrunReport(request, guidance);
             case COMBINED -> combinedReport(request, guidance);
         };
+    }
+
+    /** Renders the flagship end-to-end order refund analysis report from real tool outputs. */
+    private static String orderRefundFlagshipReport(CompletionRequest request, String guidance) {
+        List<ToolResultMessage> results = DemoStructuredPayloads.currentToolResults(request);
+        StringBuilder report = new StringBuilder()
+                .append("## 订单退款分析报告\n\n")
+                .append("以下结论基于本次运行的真实工具结果、交互补充、风险子任务与退款账本记录：\n\n");
+        if (results.isEmpty()) {
+            report.append("当前没有工具执行结果。\n");
+        } else {
+            report.append("| 顺序 | 工具 | 状态 | 结果摘要 |\n")
+                    .append("| --- | --- | --- | --- |\n");
+            int order = 1;
+            for (ToolResultMessage result : results) {
+                report.append("| ").append(order++).append(" | `")
+                        .append(result.toolName()).append("` | ")
+                        .append(result.isError() ? "失败/未执行" : "已完成")
+                        .append(" | ").append(tableCell(toolResultText(result), 240))
+                        .append(" |\n");
+            }
+        }
+        appendGuidance(report, guidance);
+        return report.toString();
     }
 
     /** Renders the real outcome of a single refund approval, denial, or expiry. */
@@ -260,18 +285,18 @@ final class DemoReportRenderer {
     /** Renders calculator and knowledge-search results without hiding tool failures. */
     private static String calculationReport(
             CompletionRequest request, String originalPrompt, String guidance) {
-        String calculation = toolText(request, "calculator");
+        String calculation = toolText(request, "calculate");
         String knowledge = toolText(request, "knowledge_search");
         StringBuilder report = new StringBuilder()
                 .append("## 计算与知识汇总\n\n")
                 .append("| 项目 | 结果 |\n| --- | --- |\n")
                 .append("| 表达式 | `").append(tableCell(extractExpression(originalPrompt), 100)).append("` |\n")
-                .append("| `calculator` 返回 | ").append(tableCell(calculation, 260)).append(" |\n")
+                .append("| `calculate` 返回 | ").append(tableCell(calculation, 260)).append(" |\n")
                 .append("| `knowledge_search` 返回 | ").append(tableCell(knowledge, 300)).append(" |\n\n")
                 .append("### 核对说明\n\n")
                 .append("```text\n")
                 .append("expression = ").append(extractExpression(originalPrompt)).append('\n')
-                .append("calculator = ").append(fenceSafe(calculation, 500)).append('\n')
+                .append("calculate = ").append(fenceSafe(calculation, 500)).append('\n')
                 .append("```\n\n")
                 .append("计算使用内置递归下降解析器，未启用脚本引擎；知识条目仅作为架构与运维参考，"
                         + "不替代具体业务规则。\n");

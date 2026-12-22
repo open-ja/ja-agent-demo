@@ -6,14 +6,17 @@ import {
   Copy,
   ExternalLink,
   GitBranch,
+  Square,
 } from 'lucide-react';
 import type { ChildRun } from '../../types';
+import { isTerminalChildState } from '../../lib/childRuns.ts';
 import { cn, copyText } from '../../lib/utils';
 import { Button } from '../ui/Button';
 
 interface ChildRunCardProps {
   child: ChildRun;
   onOpenSession?: (childSessionId: string) => void;
+  onCancel?: (childRunId: string) => Promise<boolean> | void;
   defaultExpanded?: boolean;
   className?: string;
 }
@@ -35,7 +38,7 @@ function childStateMeta(state: string): ChildStateMeta {
   if (normalized === 'RUNNING' || normalized === 'IN_PROGRESS' || normalized === 'ACTIVE') {
     return { kind: 'running', label: '正在工作', badgeClassName: 'bg-accent/10 text-accent', dotClassName: 'bg-accent', pulse: true };
   }
-  if (normalized === 'WAITING_APPROVAL' || normalized === 'PENDING_APPROVAL' || normalized === 'WAITING') {
+  if (normalized === 'SUSPENDED' || normalized === 'PENDING_APPROVAL' || normalized === 'WAITING') {
     return { kind: 'waiting', label: '等待审批', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: true };
   }
   if (normalized === 'COMPLETED' || normalized === 'SUCCEEDED' || normalized === 'SUCCESS') {
@@ -63,9 +66,10 @@ function formatDuration(millis: number): string {
 }
 
 /** Collapsible child-run card with live status, result summary and independent-session actions. */
-export function ChildRunCard({ child, onOpenSession, defaultExpanded = false, className }: ChildRunCardProps) {
+export function ChildRunCard({ child, onOpenSession, onCancel, defaultExpanded = false, className }: ChildRunCardProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [copyState, setCopyState] = useState<CopyState>('idle');
+  const [cancelling, setCancelling] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const bodyId = useId();
 
@@ -74,10 +78,21 @@ export function ChildRunCard({ child, onOpenSession, defaultExpanded = false, cl
   }, []);
 
   const status = childStateMeta(child.state);
+  const isTerminal = isTerminalChildState(child.state);
   const title = child.title?.trim() || '未命名子任务';
   const summary = child.summary?.trim() ?? '';
   const errorMessage = child.errorMessage?.trim() ?? '';
   const copyPayload = summary || errorMessage;
+
+  async function handleCancel(): Promise<void> {
+    if (!onCancel || cancelling || isTerminal) return;
+    setCancelling(true);
+    try {
+      await onCancel(child.childRunId);
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   async function handleCopy(): Promise<void> {
     if (!copyPayload) return;
@@ -125,11 +140,20 @@ export function ChildRunCard({ child, onOpenSession, defaultExpanded = false, cl
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="shrink-0 rounded-md border border-line/80 bg-surface px-1.5 py-0.5 text-[10px] font-medium leading-4 text-muted">子任务</span>
+            {child.profileId && (
+              <span className="shrink-0 rounded-md bg-accent/[0.08] px-1.5 py-0.5 font-mono text-[9px] font-medium text-accent">
+                {child.profileId}
+              </span>
+            )}
             <span className="min-w-0 truncate text-xs font-semibold text-ink" title={title}>{title}</span>
           </span>
           <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] leading-4 text-faint">
-            <span>{child.turns} 轮</span>
-            <span aria-hidden="true">·</span>
+            {typeof child.turns === 'number' && (
+              <>
+                <span>{child.turns} 轮</span>
+                <span aria-hidden="true">·</span>
+              </>
+            )}
             <span className="font-mono tabular-nums">{formatDuration(child.durationMillis)}</span>
           </span>
         </span>
@@ -172,6 +196,20 @@ export function ChildRunCard({ child, onOpenSession, defaultExpanded = false, cl
               <span className="max-w-[11rem] truncate">{child.childSessionId}</span>
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
+              {!isTerminal && onCancel && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="danger"
+                  loading={cancelling}
+                  disabled={cancelling}
+                  onClick={() => void handleCancel()}
+                  className="h-7 px-2.5 text-[11px]"
+                >
+                  {!cancelling && <Square className="h-3 w-3" aria-hidden="true" />}
+                  取消子任务
+                </Button>
+              )}
               <Button
                 type="button"
                 size="sm"

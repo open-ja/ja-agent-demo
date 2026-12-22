@@ -37,7 +37,8 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /**
- * Scenario routing, structured correction, and capability tests for the simulated provider.
+ * Scenario routing, flagship order-refund loop, structured correction, and capability tests for
+ * the credential-free simulated provider.
  *
  * @author kongweiguang
  */
@@ -56,9 +57,11 @@ class DemoSimulatedProviderTest {
             allMimeTypes(),
             AttachmentLimits.defaults());
 
-    /** Verifies all deterministic prompt triggers including the original demo scenarios. */
+    /** Verifies all deterministic prompt triggers including the flagship Ja 1.0 workflow. */
     @Test
-    void detectsPhase8AndExistingScenarios() {
+    void detectsFlagshipAndExistingScenarios() {
+        assertThat(DemoScenario.detect("订单退款分析")).isEqualTo(DemoScenario.ORDER_REFUND_FLAGSHIP);
+        assertThat(DemoScenario.detect("演练 OUTCOME_UNKNOWN")).isEqualTo(DemoScenario.ORDER_REFUND_FLAGSHIP);
         assertThat(DemoScenario.detect("演示一笔退款审批")).isEqualTo(DemoScenario.APPROVAL_SINGLE);
         assertThat(DemoScenario.detect("refund approval")).isEqualTo(DemoScenario.APPROVAL_SINGLE);
         assertThat(DemoScenario.detect("批量处理两笔退款")).isEqualTo(DemoScenario.APPROVAL_BATCH);
@@ -71,6 +74,65 @@ class DemoSimulatedProviderTest {
         assertThat(DemoScenario.detect("计算 (10 + 5) * 2")).isEqualTo(DemoScenario.CALC);
         assertThat(DemoScenario.detect("长任务演示")).isEqualTo(DemoScenario.LONG);
         assertThat(DemoScenario.detect("你好")).isEqualTo(DemoScenario.GENERAL);
+    }
+
+    /** Verifies the flagship workflow steps through query, ask_user, risk-reviewer, wait, refund, and output. */
+    @Test
+    void flagshipOrderRefundExecutesAllJa10Stages() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        String prompt = "订单退款分析 ORD-20261221-1024";
+        List<ToolDefinition> tools = List.of(
+                definition("query_order"),
+                definition("check_inventory"),
+                definition("ask_user"),
+                definition("delegate_subtask"),
+                definition("wait_subtasks"),
+                definition("refund_order"));
+        ResponseFormat format = new ResponseFormat(
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                DemoOutputContracts.ORDER_ANALYSIS.contract().schema(),
+                true);
+
+        List<Message> messages = new ArrayList<>(List.of(UserMessage.text(prompt)));
+        AssistantMessage t1 = complete(provider, request("run-flagship", 0, messages, tools, format));
+        assertThat(t1.toolCalls()).extracting(ToolCall::name)
+                .containsExactly("query_order", "check_inventory");
+        messages.add(ToolResultMessage.text(t1.toolCalls().get(0).id(), "query_order", "{\"orderId\":\"ORD-20261221-1024\"}"));
+        messages.add(ToolResultMessage.text(t1.toolCalls().get(1).id(), "check_inventory", "{\"status\":\"IN_STOCK\"}"));
+
+        AssistantMessage t2 = complete(provider, request("run-flagship", 1, messages, tools, format));
+        assertThat(t2.toolCalls()).extracting(ToolCall::name).containsExactly("ask_user");
+        messages.add(ToolResultMessage.text(
+                t2.toolCalls().getFirst().id(), "ask_user", "{\"refundReason\":\"商品破损\"}"));
+
+        AssistantMessage t3 = complete(provider, request("run-flagship", 2, messages, tools, format));
+        assertThat(t3.toolCalls()).extracting(ToolCall::name).containsExactly("delegate_subtask");
+        assertThat(t3.toolCalls().getFirst().arguments().getString("profileId")).isEqualTo("risk-reviewer");
+        assertThat(t3.toolCalls().getFirst().arguments().containsKey("backgroundSummary")).isTrue();
+        messages.add(ToolResultMessage.text(
+                t3.toolCalls().getFirst().id(),
+                "delegate_subtask",
+                "{\"childSessionId\":\"c-1\",\"childRunId\":\"cr-1\"}"));
+
+        AssistantMessage t4 = complete(provider, request("run-flagship", 3, messages, tools, format));
+        assertThat(t4.toolCalls()).extracting(ToolCall::name).containsExactly("wait_subtasks");
+        messages.add(ToolResultMessage.text(
+                t4.toolCalls().getFirst().id(),
+                "wait_subtasks",
+                "{\"timedOut\":false,\"outcomes\":[]}"));
+
+        AssistantMessage t5 = complete(provider, request("run-flagship", 4, messages, tools, format));
+        assertThat(t5.toolCalls()).extracting(ToolCall::name).containsExactly("refund_order");
+        assertThat(t5.toolCalls().getFirst().arguments().getString("reason")).isEqualTo("商品破损");
+        messages.add(ToolResultMessage.text(
+                t5.toolCalls().getFirst().id(),
+                "refund_order",
+                "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-20261221-1024\",\"amount\":\"128.00\"}"));
+
+        AssistantMessage t6 = complete(provider, request("run-flagship", 5, messages, tools, format));
+        assertThat(t6.stopReason()).isEqualTo(StopReason.STOP);
+        JsonObject output = CODEC.parseObject(t6.text());
+        assertThat(output.getString("orderId")).isEqualTo("ORD-20261221-1024");
     }
 
     /** Verifies full capabilities and monotonic narrowing when the model route is restricted. */
@@ -118,7 +180,7 @@ class DemoSimulatedProviderTest {
         DemoSimulatedProvider provider = new DemoSimulatedProvider();
         String prompt = "演示一笔退款审批";
         CompletionRequest first = request(
-                "run-approval-single", 1,
+                "run-approval-single", 0,
                 List.of(UserMessage.text(prompt)),
                 List.of(definition("refund_order"), definition("check_inventory")),
                 null);
@@ -140,7 +202,7 @@ class DemoSimulatedProviderTest {
                         "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-20261221-1024\","
                                 + "\"ledgerCountForOrder\":1}"));
         AssistantMessage second = complete(provider, request(
-                "run-approval-single", 2, secondMessages, List.of(), null));
+                "run-approval-single", 1, secondMessages, List.of(), null));
         assertThat(second.stopReason()).isEqualTo(StopReason.STOP);
         assertThat(second.text()).contains("退款已获得批准并**真实执行一次**");
         assertThat(second.text()).contains("REFUNDED");
@@ -150,7 +212,7 @@ class DemoSimulatedProviderTest {
                 ToolResultMessage.error(
                         refund.id(), "refund_order", "Tool call denied by reviewer"));
         AssistantMessage denied = complete(provider, request(
-                "run-approval-single-denied", 2, deniedMessages, List.of(), null));
+                "run-approval-single-denied", 1, deniedMessages, List.of(), null));
         assertThat(denied.text()).contains("未执行");
         assertThat(denied.text()).contains("保持 0 次记录");
     }
@@ -161,7 +223,7 @@ class DemoSimulatedProviderTest {
         DemoSimulatedProvider provider = new DemoSimulatedProvider();
         String prompt = "批量处理两笔退款";
         CompletionRequest first = request(
-                "run-approval-batch", 1,
+                "run-approval-batch", 0,
                 List.of(UserMessage.text(prompt)),
                 List.of(definition("check_inventory"), definition("refund_order")),
                 null);
@@ -183,14 +245,12 @@ class DemoSimulatedProviderTest {
                 ToolResultMessage.text(calls.get(1).id(), "refund_order", "RESULT-B REFUNDED"),
                 ToolResultMessage.error(calls.get(2).id(), "refund_order", "RESULT-C DENIED"));
         AssistantMessage second = complete(provider, request(
-                "run-approval-batch", 2, secondMessages, List.of(), null));
+                "run-approval-batch", 1, secondMessages, List.of(), null));
         String text = second.text();
         assertThat(second.stopReason()).isEqualTo(StopReason.STOP);
         assertThat(text).contains("RESULT-A", "RESULT-B", "RESULT-C");
-        assertThat(text.indexOf("RESULT-A"))
-                .isLessThan(text.indexOf("RESULT-B"));
-        assertThat(text.indexOf("RESULT-B"))
-                .isLessThan(text.indexOf("RESULT-C"));
+        assertThat(text.indexOf("RESULT-A")).isLessThan(text.indexOf("RESULT-B"));
+        assertThat(text.indexOf("RESULT-B")).isLessThan(text.indexOf("RESULT-C"));
     }
 
     /** Verifies native schema runs reject the first candidate and succeed after real correction. */
@@ -214,7 +274,7 @@ class DemoSimulatedProviderTest {
             String runId = "run-native-" + contractCase.id();
             ResponseFormat format = new ResponseFormat(contractCase.id(), contractCase.schema(), true);
             CompletionRequest first = request(
-                    runId, 1, List.of(UserMessage.text("生成事件分析报告")), List.of(), format);
+                    runId, 0, List.of(UserMessage.text("生成事件分析报告")), List.of(), format);
             AssistantMessage invalid = complete(provider, first);
             assertThat(invalid.stopReason()).isEqualTo(StopReason.STOP);
             JsonObject invalidJson = CODEC.parseObject(invalid.text());
@@ -227,7 +287,7 @@ class DemoSimulatedProviderTest {
                                     + "{\"path\":\"/" + contractCase.omittedField()
                                     + "\",\"code\":\"required\",\"message\":\"required field missing\"}]}"));
             AssistantMessage valid = complete(provider, request(
-                    runId, 2, correctedMessages, List.of(), format));
+                    runId, 1, correctedMessages, List.of(), format));
             assertThat(valid.stopReason()).isEqualTo(StopReason.STOP);
             JsonObject validJson = CODEC.parseObject(valid.text());
             assertThat(validJson.containsKey(contractCase.omittedField())).isTrue();
@@ -242,7 +302,7 @@ class DemoSimulatedProviderTest {
         ToolDefinition synthetic = new ToolDefinition(
                 "ja_submit_output", "Submit final structured answer", schema);
         CompletionRequest first = request(
-                "run-tool-fallback", 1,
+                "run-tool-fallback", 0,
                 List.of(UserMessage.text("生成事件分析报告")),
                 List.of(synthetic),
                 null);
@@ -258,7 +318,7 @@ class DemoSimulatedProviderTest {
                 UserMessage.text("生成事件分析报告"),
                 UserMessage.text("{\"error\":\"OUTPUT_SCHEMA_VIOLATION\",\"violations\":[]}"));
         AssistantMessage valid = complete(provider, request(
-                "run-tool-fallback", 2, correctedMessages, List.of(synthetic), null));
+                "run-tool-fallback", 1, correctedMessages, List.of(synthetic), null));
         assertThat(valid.stopReason()).isEqualTo(StopReason.TOOL_USE);
         ToolCall validCall = valid.toolCalls().getFirst();
         assertThat(validCall.name()).isEqualTo("ja_submit_output");
@@ -275,7 +335,7 @@ class DemoSimulatedProviderTest {
                 new ImageContent("iVBORw0KGgo=", "image/png"),
                 new DocumentContent("JVBERi0=", "application/pdf", "report.pdf")));
         AssistantMessage message = complete(provider, request(
-                "run-multimodal", 1, List.of(user), List.of(), null));
+                "run-multimodal", 0, List.of(user), List.of(), null));
 
         assertThat(message.stopReason()).isEqualTo(StopReason.STOP);
         assertThat(message.text())
@@ -286,7 +346,7 @@ class DemoSimulatedProviderTest {
                 .contains("report.pdf");
     }
 
-    /** Verifies subtask delegation, result polling, and final summary use real tool results. */
+    /** Verifies subtask delegation emits backgroundSummary and reads the real subtask result. */
     @Test
     void subrunDelegatesThenReadsRealSubtaskResult() throws Exception {
         DemoSimulatedProvider provider = new DemoSimulatedProvider();
@@ -294,12 +354,13 @@ class DemoSimulatedProviderTest {
         List<ToolDefinition> tools = List.of(
                 definition("delegate_subtask"), definition("get_subtask_result"));
         AssistantMessage first = complete(provider, request(
-                "run-subrun", 1, List.of(UserMessage.text(prompt)), tools, null));
+                "run-subrun", 0, List.of(UserMessage.text(prompt)), tools, null));
         assertThat(first.stopReason()).isEqualTo(StopReason.TOOL_USE);
         assertThat(first.toolCalls()).hasSize(1);
         ToolCall delegate = first.toolCalls().getFirst();
         assertThat(delegate.name()).isEqualTo("delegate_subtask");
         assertThat(delegate.arguments().getString("task")).contains("数据库");
+        assertThat(delegate.arguments().containsKey("backgroundSummary")).isTrue();
 
         List<Message> secondMessages = List.of(
                 UserMessage.text(prompt),
@@ -309,7 +370,7 @@ class DemoSimulatedProviderTest {
                         "{\"childSessionId\":\"child-1\",\"childRunId\":\"run-child-1\","
                                 + "\"state\":\"RUNNING\"}"));
         AssistantMessage second = complete(provider, request(
-                "run-subrun", 2, secondMessages, tools, null));
+                "run-subrun", 1, secondMessages, tools, null));
         assertThat(second.stopReason()).isEqualTo(StopReason.TOOL_USE);
         ToolCall poll = second.toolCalls().getFirst();
         assertThat(poll.name()).isEqualTo("get_subtask_result");
@@ -322,7 +383,7 @@ class DemoSimulatedProviderTest {
                 "get_subtask_result",
                 "{\"childSessionId\":\"child-1\",\"state\":\"COMPLETED\",\"summary\":\"ok\"}"));
         AssistantMessage third = complete(provider, request(
-                "run-subrun", 3, thirdMessages, tools, null));
+                "run-subrun", 2, thirdMessages, tools, null));
         assertThat(third.stopReason()).isEqualTo(StopReason.STOP);
         assertThat(third.text()).contains("子任务协作结果").contains("child-1");
     }
@@ -332,14 +393,14 @@ class DemoSimulatedProviderTest {
     void combinedRunsOrderToolsThenReturnsValidStructuredOutput() throws Exception {
         DemoSimulatedProvider provider = new DemoSimulatedProvider();
         JsonObject schema = DemoOutputContracts.ORDER_ANALYSIS.contract().schema();
-        ResponseFormat format = new ResponseFormat("order_analysis_v1", schema, true);
+        ResponseFormat format = new ResponseFormat(DemoOutputContracts.ORDER_ANALYSIS_ID, schema, true);
         List<ToolDefinition> tools = List.of(
                 definition("check_inventory"), definition("refund_order"));
         UserMessage user = new UserMessage(List.of(
                 TextContent.of("上传订单凭证并分析退款"),
                 new ImageContent("iVBORw0KGgo=", "image/png")));
         CompletionRequest first = request(
-                "run-combined", 1, List.of(user), tools, format);
+                "run-combined", 0, List.of(user), tools, format);
 
         AssistantMessage firstMessage = complete(provider, first);
         assertThat(firstMessage.stopReason()).isEqualTo(StopReason.TOOL_USE);
@@ -363,9 +424,9 @@ class DemoSimulatedProviderTest {
                         refundCall.id(),
                         "refund_order",
                         "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-20261221-1024\","
-                                + "\"amount\":128.00}"));
+                                + "\"amount\":\"128.00\"}"));
         AssistantMessage second = complete(provider, request(
-                "run-combined", 2, secondMessages, tools, format));
+                "run-combined", 1, secondMessages, tools, format));
 
         assertThat(second.stopReason()).isEqualTo(StopReason.STOP);
         JsonObject output = CODEC.parseObject(second.text());
@@ -374,6 +435,56 @@ class DemoSimulatedProviderTest {
         assertThat(output.get("amount")).isNotNull();
         assertThat(output.get("risks")).isInstanceOf(JsonArray.class);
         assertThat(((JsonArray) output.get("risks")).size()).isPositive();
+    }
+
+    /** Verifies mid-run steer/follow-up guidance finishes LONG/INCIDENT/CALC without re-looping tools. */
+    @Test
+    void steerAndFollowUpDoNotReloopToolFirstScenarios() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        List<ToolDefinition> longTools = List.of(definition("batch_diagnostic_job"));
+        String longPrompt = "长任务演示";
+
+        List<Message> messages = new ArrayList<>(List.of(UserMessage.text(longPrompt)));
+        AssistantMessage first = complete(provider, request("run-long-1", 0, messages, longTools, null));
+        assertThat(first.stopReason()).isEqualTo(StopReason.TOOL_USE);
+        assertThat(first.toolCalls()).extracting(ToolCall::name).containsExactly("batch_diagnostic_job");
+
+        messages.add(ToolResultMessage.text(
+                first.toolCalls().getFirst().id(), "batch_diagnostic_job", "Batch completed 100%"));
+        messages.add(UserMessage.text("改成简短摘要"));
+        AssistantMessage steered = complete(provider, request("run-long-1", 1, messages, longTools, null));
+        assertThat(steered.stopReason()).isEqualTo(StopReason.STOP);
+        assertThat(steered.toolCalls()).isEmpty();
+        assertThat(steered.text()).contains("改成简短摘要").contains("Batch completed 100%");
+
+        messages.add(UserMessage.text("补充回滚建议"));
+        AssistantMessage followedUp = complete(provider, request("run-long-1", 2, messages, longTools, null));
+        assertThat(followedUp.stopReason()).isEqualTo(StopReason.STOP);
+        assertThat(followedUp.toolCalls()).isEmpty();
+        assertThat(followedUp.text()).contains("补充回滚建议");
+
+        // A second fresh LONG run in the same multi-turn session must still execute batch_diagnostic_job.
+        messages.add(UserMessage.text(longPrompt));
+        AssistantMessage secondRun = complete(provider, request("run-long-2", 0, messages, longTools, null));
+        assertThat(secondRun.stopReason()).isEqualTo(StopReason.TOOL_USE);
+        assertThat(secondRun.toolCalls()).extracting(ToolCall::name).containsExactly("batch_diagnostic_job");
+
+        // Verify INCIDENT and CALC also terminate cleanly after mid-run guidance.
+        for (String[] scenarioCase : new String[][] {
+                {"run-incident-steer", "排查线上故障", "server_metrics", "优先看线程池"},
+                {"run-calc-steer", "计算 (10 + 5) * 2", "calculate", "保留整数结果"}
+        }) {
+            List<Message> scenarioMessages = new ArrayList<>(List.of(UserMessage.text(scenarioCase[1])));
+            AssistantMessage turn0 = complete(provider, request(scenarioCase[0], 0, scenarioMessages, List.of(), null));
+            assertThat(turn0.stopReason()).isEqualTo(StopReason.TOOL_USE);
+            scenarioMessages.add(ToolResultMessage.text(
+                    turn0.toolCalls().getFirst().id(), scenarioCase[2], "real-tool-output"));
+            scenarioMessages.add(UserMessage.text(scenarioCase[3]));
+            AssistantMessage turn1 = complete(provider, request(scenarioCase[0], 1, scenarioMessages, List.of(), null));
+            assertThat(turn1.stopReason()).isEqualTo(StopReason.STOP);
+            assertThat(turn1.toolCalls()).isEmpty();
+            assertThat(turn1.text()).contains(scenarioCase[3]);
+        }
     }
 
     /** Drains one provider stream to its terminal assistant message. */

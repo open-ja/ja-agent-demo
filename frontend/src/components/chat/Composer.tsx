@@ -22,6 +22,8 @@ import { AttachmentTray } from './AttachmentTray';
 import { AttachmentPreview } from './AttachmentPreview';
 import { ContextBudgetMeter } from './ContextBudgetMeter';
 import { OutputContractPicker } from './OutputContractPicker';
+import { ProfilePicker } from './ProfilePicker';
+import { RunBudgetIndicator } from './RunBudgetIndicator';
 
 export interface ComposerSubmitOptions {
   files?: File[];
@@ -67,6 +69,10 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     selectedOutputContractId,
     selectedOutputStrategy,
     setSelectedOutputContract,
+    profiles,
+    selectedProfileId,
+    setSelectedProfileId,
+    runBudget,
   } = useStudio();
   const { pushToast } = useToast();
   const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
@@ -382,8 +388,8 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                 : selectedSessionId ? '输入消息，让 Ja 开始工作…' : '输入第一条消息，自动创建会话…'}
             className="max-h-[168px] min-h-[46px] w-full resize-none overflow-y-auto bg-transparent px-3 py-2.5 text-[15px] leading-6 text-ink outline-none placeholder:text-faint"
           />
-          <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-0.5">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <div className="flex flex-col gap-2 px-1 pb-0.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -403,6 +409,14 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
               >
                 <Paperclip className="h-4 w-4" />
               </IconButton>
+              {!isRunning && !isWaitingApproval && profiles.length > 0 && (
+                <ProfilePicker
+                  profiles={profiles}
+                  selectedId={selectedProfileId}
+                  onChange={setSelectedProfileId}
+                  disabled={submitting}
+                />
+              )}
               {!isRunning && !isWaitingApproval && (
                 <OutputContractPicker
                   contracts={outputContracts}
@@ -416,8 +430,12 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                 {isRunning && <span className="ml-2 text-accent/80">{mode === 'steer' ? '工具轮后注入' : '回复后继续'}</span>}
               </div>
             </div>
-            <div className="ml-auto flex shrink-0 items-center gap-2">
-              <ContextBudgetMeter />
+            <div className="flex shrink-0 items-center justify-between gap-2 sm:ml-auto sm:justify-end">
+              <div className="flex min-w-0 items-center gap-2">
+                <RunBudgetIndicator budget={runBudget} placement="composer" className="shrink-0 whitespace-nowrap sm:hidden" />
+                <ContextBudgetMeter />
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
               {isRunning && (
                 <Button
                   type="button"
@@ -458,6 +476,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                   </>
                 )}
               </Button>
+              </div>
             </div>
           </div>
         </div>

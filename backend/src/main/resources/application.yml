@@ -69,14 +69,20 @@ ja:
       tracing-enabled: false
       histogram-enabled: true
       allowed-tool-names:
-        - current_time
+        - system_time
         - calculate
-        - query_orders
+        - server_metrics
+        - knowledge_search
+        - batch_diagnostic_job
+        - query_order
         - refund_order
         - check_inventory
+        - ask_user
         - read_skill
         - delegate_subtask
+        - wait_subtasks
         - get_subtask_result
+        - cancel_subtask
     subrun:
       enable-subtask-tool: true
   demo:

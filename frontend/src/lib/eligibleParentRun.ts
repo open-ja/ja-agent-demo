@@ -12,7 +12,7 @@ import type { SessionDetail } from '../types.ts';
 const ELIGIBLE_PARENT_RUN_STATES: ReadonlySet<string> = new Set([
   'ACCEPTED',
   'RUNNING',
-  'WAITING_APPROVAL',
+  'SUSPENDED',
   'COMPLETED',
   'FAILED',
   'INTERRUPTED',
@@ -22,7 +22,7 @@ const ELIGIBLE_PARENT_RUN_STATES: ReadonlySet<string> = new Set([
 const ACTIVE_OPTIMISTIC_RUN_STATES: ReadonlySet<string> = new Set([
   'ACCEPTED',
   'RUNNING',
-  'WAITING_APPROVAL',
+  'SUSPENDED',
 ]);
 
 /**
@@ -42,7 +42,7 @@ export function isEligibleParentRunState(state: string | null | undefined): bool
  * authoritative backend state.
  *
  * Returns `candidateRunId` ONLY when it is non-blank AND `candidateState` is strictly an
- * active/suspended eligible state (ACCEPTED, RUNNING, WAITING_APPROVAL). For CANCEL_REQUESTED,
+ * active/suspended eligible state (ACCEPTED, RUNNING, SUSPENDED). For CANCEL_REQUESTED,
  * CANCELLED, terminal states (COMPLETED/FAILED/INTERRUPTED), or unknown states, preserves
  * `currentEligible ?? null` — leaving the authoritative backend `SessionDetail` untouched.
  *

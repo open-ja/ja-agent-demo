@@ -1,9 +1,11 @@
 import { useEffect, useId, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   CheckCircle2,
   ChevronDown,
   Clock3,
+  HelpCircle,
   LoaderCircle,
   ShieldAlert,
   Sparkles,
@@ -17,9 +19,12 @@ type CanonicalToolStatus =
   | 'preparing'
   | 'pending'
   | 'awaiting_approval'
+  | 'awaiting_input'
+  | 'waiting_child'
   | 'running'
   | 'success'
   | 'error'
+  | 'outcome_unknown'
   | 'denied'
   | 'expired';
 
@@ -27,9 +32,12 @@ const STATUS_LABELS: Record<CanonicalToolStatus, string> = {
   preparing: '准备调用',
   pending: '等待执行',
   awaiting_approval: '等待审批',
+  awaiting_input: '等待补充信息',
+  waiting_child: '等待子任务',
   running: '执行中',
   success: '已完成',
   error: '执行失败',
+  outcome_unknown: '结果未知',
   denied: '已拒绝',
   expired: '审批过期',
 };
@@ -38,9 +46,12 @@ const STATUS_STYLES: Record<CanonicalToolStatus, string> = {
   preparing: 'bg-warning/10 text-warning',
   pending: 'bg-subtle text-muted',
   awaiting_approval: 'bg-warning/10 text-warning',
+  awaiting_input: 'bg-accent/10 text-accent',
+  waiting_child: 'bg-cyan/10 text-cyan',
   running: 'bg-accent/10 text-accent',
   success: 'bg-success/10 text-success',
   error: 'bg-danger/10 text-danger',
+  outcome_unknown: 'bg-danger/10 text-danger',
   denied: 'bg-danger/[0.08] text-danger/85',
   expired: 'bg-subtle text-faint',
 };
@@ -49,14 +60,17 @@ const CARD_BORDERS: Record<CanonicalToolStatus, string> = {
   preparing: 'border-line/90',
   pending: 'border-line/90',
   awaiting_approval: 'border-warning/30',
+  awaiting_input: 'border-accent/30',
+  waiting_child: 'border-cyan/30',
   running: 'border-line/90',
   success: 'border-line/90',
   error: 'border-danger/25',
+  outcome_unknown: 'border-danger/35',
   denied: 'border-danger/20',
   expired: 'border-line/80',
 };
 
-/** Resolve template-literal and approval-derived statuses into the eight canonical UI states. */
+/** Resolve template-literal and approval-derived statuses into the canonical UI states. */
 function normalizeToolStatus(call: ToolCall): CanonicalToolStatus {
   const raw = call.status;
   if (raw) {
@@ -64,9 +78,12 @@ function normalizeToolStatus(call: ToolCall): CanonicalToolStatus {
       case 'preparing':
       case 'pending':
       case 'awaiting_approval':
+      case 'awaiting_input':
+      case 'waiting_child':
       case 'running':
       case 'success':
       case 'error':
+      case 'outcome_unknown':
       case 'denied':
       case 'expired':
         return raw;
@@ -98,12 +115,15 @@ function iconToneClass(status: CanonicalToolStatus): string {
     case 'success':
       return 'text-success';
     case 'error':
+    case 'outcome_unknown':
       return 'text-danger';
     case 'denied':
       return 'text-danger/75';
     case 'awaiting_approval':
     case 'preparing':
       return 'text-warning';
+    case 'waiting_child':
+      return 'text-cyan';
     case 'expired':
       return 'text-faint';
     case 'pending':
@@ -121,8 +141,14 @@ function defaultHint(status: CanonicalToolStatus): string {
       return '等待执行';
     case 'awaiting_approval':
       return '等待审批通过后继续执行…';
+    case 'awaiting_input':
+      return '等待用户补充表单信息…';
+    case 'waiting_child':
+      return '正在等待关联子任务返回结果…';
     case 'running':
       return '正在执行，进度更新会显示在这里…';
+    case 'outcome_unknown':
+      return '执行结果未知，请先人工核对账本凭证，禁止自动重试';
     case 'denied':
       return '审批未通过，工具未执行';
     case 'expired':
@@ -136,12 +162,19 @@ function defaultHint(status: CanonicalToolStatus): string {
 }
 
 function fallbackResultText(status: CanonicalToolStatus): string {
+  if (status === 'outcome_unknown') return '执行结果未知，请通过人工核对抽屉查阅凭证并显式处置。';
   if (status === 'denied') return '审批被拒绝，工具未执行';
   if (status === 'expired') return '审批已过期，工具未执行';
   return '工具未返回详细结果';
 }
 
-function ToolCallCardBody({ call }: { call: ToolCall }) {
+function ToolCallCardBody({
+  call,
+  onInspectOutcome,
+}: {
+  call: ToolCall;
+  onInspectOutcome?: (call: ToolCall) => void;
+}) {
   const [expanded, setExpanded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const contentId = useId();
@@ -155,15 +188,19 @@ function ToolCallCardBody({ call }: { call: ToolCall }) {
     ? CheckCircle2
     : status === 'error'
       ? XCircle
-      : status === 'denied'
-        ? Ban
-        : status === 'awaiting_approval'
-          ? ShieldAlert
-          : status === 'running'
-            ? LoaderCircle
-            : status === 'preparing'
-              ? Sparkles
-              : Clock3;
+      : status === 'outcome_unknown'
+        ? AlertTriangle
+        : status === 'denied'
+          ? Ban
+          : status === 'awaiting_approval'
+            ? ShieldAlert
+            : status === 'awaiting_input'
+              ? HelpCircle
+              : status === 'running' || status === 'waiting_child'
+                ? LoaderCircle
+                : status === 'preparing'
+                  ? Sparkles
+                  : Clock3;
   const argumentsText = prettyValue(call.arguments);
   const resultText = prettyValue(call.result);
   const showResultSection = Boolean(
@@ -239,6 +276,18 @@ function ToolCallCardBody({ call }: { call: ToolCall }) {
           aria-hidden="true"
         />
       </button>
+      {status === 'outcome_unknown' && onInspectOutcome && (
+        <div className="flex items-center justify-between gap-2 border-t border-danger/20 bg-danger/[0.05] px-3 py-2">
+          <span className="text-[11px] text-danger">禁止自动重试，请人工核对业务凭证</span>
+          <button
+            type="button"
+            onClick={() => onInspectOutcome(call)}
+            className="shrink-0 rounded-lg border border-danger/35 bg-surface px-2.5 py-1 text-[11px] font-semibold text-danger transition-colors hover:bg-danger/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger"
+          >
+            需要核对执行结果
+          </button>
+        </div>
+      )}
       {expanded && (
         <div
           id={contentId}
@@ -283,11 +332,13 @@ export interface ToolCallCardProps {
   toolCall?: ToolCall;
   /** Legacy prop name still used when rendering persisted tool messages. */
   call?: ToolCall;
+  /** Opens the OutcomeRecoveryDrawer for OUTCOME_UNKNOWN tool cards. */
+  onInspectOutcome?: (call: ToolCall) => void;
 }
 
 /** Tool arguments, live progress, approval states and outcome share one stable collapsible card. */
-export function ToolCallCard({ toolCall, call }: ToolCallCardProps) {
+export function ToolCallCard({ toolCall, call, onInspectOutcome }: ToolCallCardProps) {
   const resolved = toolCall ?? call;
   if (!resolved) return null;
-  return <ToolCallCardBody call={resolved} />;
+  return <ToolCallCardBody call={resolved} onInspectOutcome={onInspectOutcome} />;
 }

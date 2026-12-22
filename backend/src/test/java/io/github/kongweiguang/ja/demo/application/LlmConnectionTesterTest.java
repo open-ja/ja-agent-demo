@@ -5,18 +5,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
+import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
+import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
+import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
 import io.github.kongweiguang.ja.mcp.application.McpExtension;
 import io.github.kongweiguang.ja.skills.application.SkillCatalog;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
 import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
@@ -144,71 +152,7 @@ class LlmConnectionTesterTest {
         }
     }
 
-    /** Builds one validated live update bound to a fixture route. */
-    private static RuntimeConfigUpdate update(String model, String endpoint, String apiKey) {
-        return new RuntimeConfigUpdate(
-                RuntimeConfig.LIVE_MODE,
-                "magpie",
-                "openai-completions",
-                model,
-                endpoint,
-                ThinkingLevel.HIGH,
-                null,
-                ToolExecutionMode.PARALLEL,
-                12,
-                apiKey,
-                null);
-    }
-
-    /** Returns the mock server's base URL without a trailing slash. */
-    private static String endpoint(MockWebServer server) {
-        return server.url("/v1").toString().replaceAll("/+$", "");
-    }
-
-    /** Produces a minimal valid streaming completion for the connectivity probe. */
-    private static MockResponse probeResponse() {
-        return new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "text/event-stream")
-                .setBody(
-                        "data: {\"id\":\"probe-id\",\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n"
-                                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],"
-                                + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,"
-                                + "\"total_tokens\":5}}\n\n"
-                                + "data: [DONE]\n\n");
-    }
-
-    /** Produces a streaming completion with empty visible text and a normal stop reason. */
-    private static MockResponse emptyTextResponse() {
-        return new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "text/event-stream")
-                .setBody(
-                        "data: {\"id\":\"probe-id\",\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n"
-                                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],"
-                                + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,"
-                                + "\"total_tokens\":3}}\n\n"
-                                + "data: [DONE]\n\n");
-    }
-
-    /** Produces a reasoning-only truncated completion with no visible text. */
-    private static MockResponse truncatedReasoningResponse() {
-        return new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "text/event-stream")
-                .setBody(
-                        "data: {\"id\":\"probe-id\",\"choices\":[{\"delta\":{"
-                                + "\"reasoning_content\":\"Let me think about this...\"}}]}\n\n"
-                                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],"
-                                + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":64,"
-                                + "\"total_tokens\":67}}\n\n"
-                                + "data: [DONE]\n\n");
-    }
-
-    /**
-     * Verifies the probe reports ok=false when the upstream returns empty visible text even
-     * though the stop reason is normal, because no usable answer was produced.
-     */
+    /** Verifies the probe reports ok=false when the upstream returns empty visible text. */
     @Test
     void probeReportsFailureForEmptyVisibleText() throws Exception {
         MockWebServer server = new MockWebServer();
@@ -230,10 +174,7 @@ class LlmConnectionTesterTest {
         }
     }
 
-    /**
-     * Verifies the probe reports ok=false for a truncated reasoning-only response with no
-     * visible text content, including the stop reason in the diagnostic.
-     */
+    /** Verifies the probe reports ok=false for a truncated reasoning-only response. */
     @Test
     void probeReportsFailureForTruncatedReasoningOnlyResponse() throws Exception {
         MockWebServer server = new MockWebServer();
@@ -255,7 +196,62 @@ class LlmConnectionTesterTest {
         }
     }
 
-    /** Creates a provider whose ordered stream returns the supplied test beans. */
+    private static RuntimeConfigUpdate update(String model, String endpoint, String apiKey) {
+        return new RuntimeConfigUpdate(
+                RuntimeConfig.LIVE_MODE,
+                "magpie",
+                "openai-completions",
+                model,
+                endpoint,
+                ThinkingLevel.HIGH,
+                null,
+                ToolExecutionMode.PARALLEL,
+                12,
+                apiKey,
+                null);
+    }
+
+    private static String endpoint(MockWebServer server) {
+        return server.url("/v1").toString().replaceAll("/+$", "");
+    }
+
+    private static MockResponse probeResponse() {
+        return new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                        "data: {\"id\":\"probe-id\",\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n"
+                                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],"
+                                + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,"
+                                + "\"total_tokens\":5}}\n\n"
+                                + "data: [DONE]\n\n");
+    }
+
+    private static MockResponse emptyTextResponse() {
+        return new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                        "data: {\"id\":\"probe-id\",\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n"
+                                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],"
+                                + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,"
+                                + "\"total_tokens\":3}}\n\n"
+                                + "data: [DONE]\n\n");
+    }
+
+    private static MockResponse truncatedReasoningResponse() {
+        return new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                        "data: {\"id\":\"probe-id\",\"choices\":[{\"delta\":{"
+                                + "\"reasoning_content\":\"Let me think about this...\"}}]}\n\n"
+                                + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],"
+                                + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":64,"
+                                + "\"total_tokens\":67}}\n\n"
+                                + "data: [DONE]\n\n");
+    }
+
     @SafeVarargs
     private static <T> ObjectProvider<T> providerOf(T... beans) {
         @SuppressWarnings("unchecked")
@@ -264,12 +260,11 @@ class LlmConnectionTesterTest {
         return provider;
     }
 
-    /** Creates an empty provider for optional extension ports. */
     private static <T> ObjectProvider<T> emptyProvider() {
         return providerOf();
     }
 
-    /** Minimal offline application composition around the real manager and probe service. */
+    /** Minimal offline Ja 1.0 manager composition around the probe service. */
     private static final class TestHarness implements AutoCloseable {
         private final HttpTransport transport;
         private final McpExtension mcpExtension;
@@ -283,13 +278,23 @@ class LlmConnectionTesterTest {
             demoProperties.setConnectionTestTimeout(Duration.ofSeconds(5));
             DemoCredentialResolver credentials =
                     new DemoCredentialResolver(demoProperties, new MockEnvironment());
+            InMemorySessionStore store = new InMemorySessionStore();
+            InMemoryLiveEventChannel liveChannel = new InMemoryLiveEventChannel();
+            EventDelivery delivery = new EventDelivery(
+                    store, liveChannel, new AgentEventWireCodec(new JacksonJsonCodec()));
+            DemoRefundLedger ledger = new DemoRefundLedger();
+            DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
+            AuditMiddleware auditMiddleware = new AuditMiddleware(new SimpleMeterRegistry());
             transport = new OkHttpTransport();
             mcpExtension = new McpExtension(List.of());
             ConfigurableApplicationContext applicationContext =
                     mock(ConfigurableApplicationContext.class);
             when(applicationContext.getBeanDefinitionNames()).thenReturn(new String[0]);
             manager = new DemoRuntimeManager(
-                    new InMemorySessionStore(),
+                    store,
+                    null,
+                    liveChannel,
+                    delivery,
                     transport,
                     RetryPolicy.none(),
                     providerOf((ModelProvider) new DemoSimulatedProvider()),
@@ -304,11 +309,13 @@ class LlmConnectionTesterTest {
                     emptyProvider(),
                     emptyProvider(),
                     new SkillCatalog(),
-                    mcpExtension);
+                    mcpExtension,
+                    backendTools,
+                    ledger,
+                    auditMiddleware);
             tester = new LlmConnectionTester(manager, demoProperties);
         }
 
-        /** Releases owned runtimes and transports without touching shared application state. */
         @Override
         public void close() throws IOException {
             manager.close();

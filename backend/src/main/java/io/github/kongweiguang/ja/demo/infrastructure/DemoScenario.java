@@ -9,6 +9,7 @@ import java.util.Locale;
  * @author kongweiguang
  */
 enum DemoScenario {
+    ORDER_REFUND_FLAGSHIP,
     INCIDENT,
     CALC,
     LONG,
@@ -34,6 +35,9 @@ enum DemoScenario {
         if (containsAny(value, "退款审批", "refund approval", "演示一笔退款", "单笔退款")) {
             return APPROVAL_SINGLE;
         }
+        if (containsAny(value, "订单退款分析", "refund analysis", "退款流程", "演练", "outcome_unknown")) {
+            return ORDER_REFUND_FLAGSHIP;
+        }
         if (containsAny(value, "委派", "子任务", "delegate", "subtask")) {
             return SUBRUN;
         }
@@ -57,6 +61,9 @@ enum DemoScenario {
         }
         if (containsAny(value, "计算", "预算", "表达式", "calc", "算")) {
             return CALC;
+        }
+        if (containsAny(value, "订单", "退款", "order", "refund")) {
+            return ORDER_REFUND_FLAGSHIP;
         }
         return GENERAL;
     }

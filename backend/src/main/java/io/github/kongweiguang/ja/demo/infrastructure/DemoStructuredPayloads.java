@@ -39,9 +39,9 @@ import java.util.regex.Pattern;
  * @author kongweiguang
  */
 final class DemoStructuredPayloads {
-    static final String INCIDENT_REPORT_ID = "incident_report_v1";
-    static final String CODE_REVIEW_ID = "code_review_v1";
-    static final String ORDER_ANALYSIS_ID = "order_analysis_v1";
+    static final String INCIDENT_REPORT_ID = "incident-report";
+    static final String CODE_REVIEW_ID = "code-review";
+    static final String ORDER_ANALYSIS_ID = "order-analysis";
     static final String SYNTHETIC_TOOL = "ja_submit_output";
     static final String CORRECTION_MARKER = "OUTPUT_SCHEMA_VIOLATION";
     private static final Pattern ORDER_ID = Pattern.compile("ORD-[A-Za-z0-9-]+");

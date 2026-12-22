@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, errorMessage, errorTitle } from '../lib/api';
 import type { AgentConfig, ConfigTestResult, ConfigUpdate } from '../types';
-import { normalizeToolExecutionMode } from '../types';
+import { normalizeConfigApi, normalizeToolExecutionMode } from '../types';
 import { useToast } from '../components/ui/ToastProvider';
 
 /** Normalizes an API config payload — strict ToolExecutionMode, safe defaults for missing fields. */
 function normalizeAgentConfig(raw: AgentConfig): AgentConfig {
-  return { ...raw, toolExecutionMode: normalizeToolExecutionMode(raw.toolExecutionMode) };
+  return {
+    ...raw,
+    api: normalizeConfigApi(raw.api),
+    toolExecutionMode: normalizeToolExecutionMode(raw.toolExecutionMode),
+  };
 }
 
 /** Configuration and health polling have a separate lifecycle from session streaming. */

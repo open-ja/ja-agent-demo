@@ -2,6 +2,7 @@ import { fetchEventSource } from '@microsoft/fetch-event-source';
 import type { AgentStreamEvent } from '../types';
 import { ApiError, responseToApiError } from './api.ts';
 import { isRetryableError } from './errorCodes.ts';
+import { compareDualCursor, isStreamGapEvent, normalizeDualCursor, parseDualCursor, resolveLastEventId } from './dualCursor.ts';
 import {
   forgetRunStreamEpoch,
   getRunStreamEpoch,
@@ -10,19 +11,27 @@ import {
 
 export { forgetRunStreamEpoch } from './streamEpochCache.ts';
 
-export type RunStreamOutcome = 'terminal' | 'eof' | 'suspended' | 'epoch-reset';
+export type RunStreamOutcome = 'terminal' | 'eof' | 'suspended' | 'epoch-reset' | 'gap';
 
 export interface ConsumeOptions {
+  /** Session ID enabling the canonical Ja 1.0.0 `/sessions/{sid}/runs/{rid}/events` stream URL. */
+  sessionId?: string;
   runId: string;
   afterSequence: number;
+  /** Canonical dual-cursor token (`journalCursor:epoch:liveSeq`) for Last-Event-ID replay. */
+  afterCursor?: string | null;
   /** Last known stream epoch; a changed epoch resets replay cursors and triggers a store refresh. */
   streamEpoch?: string | null;
   signal: AbortSignal;
   onSequence: (sequence: number) => void;
+  /** Persists the latest canonical dual cursor alongside sequence/epoch. */
+  onCursor?: (cursor: string) => void;
   onOpen: () => void;
   onEvent: (eventName: string, event: AgentStreamEvent) => boolean | void;
-  /** Delivered after a `run_suspended` frame so the UI can refresh the authoritative approval batch. */
+  /** Delivered after a `run.suspended` / `suspension.opened` frame. */
   onSuspended?: (event: AgentStreamEvent) => void;
+  /** Delivered when the server signals a dropped replay window requiring full snapshot resync. */
+  onGap?: (event: AgentStreamEvent) => void;
   /** Invoked when a reconnect observes a server epoch different from the previously seen one. */
   onEpochChange?: (newEpoch: string) => void;
   /**
@@ -34,12 +43,26 @@ export interface ConsumeOptions {
 
 /**
  * Consume a finite or long-lived SSE response via @microsoft/fetch-event-source.
- * Returning false from onEvent marks a terminal event, while `run_suspended` ends the current
+ * Returning false from onEvent marks a terminal event, while `run.suspended` ends the current
  * connection cleanly (non-terminal pause). Both abort the linked request controller; EOF and errors
  * are returned/thrown to RunStreamManager, which owns the single backoff loop.
  */
 export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStreamOutcome> {
-  const { runId, afterSequence, signal, onSequence, onOpen, onEvent, onSuspended, onEpochChange, onEpochDiscovered } = options;
+  const {
+    sessionId,
+    runId,
+    afterSequence,
+    afterCursor,
+    signal,
+    onSequence,
+    onCursor,
+    onOpen,
+    onEvent,
+    onSuspended,
+    onGap,
+    onEpochChange,
+    onEpochDiscovered,
+  } = options;
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
   // The library resolves its promise on input abort, so link the caller signal and terminal
@@ -49,12 +72,24 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
   signal.addEventListener('abort', abortRequest, { once: true });
   let terminal = false;
   let suspended = false;
+  let gapDetected = false;
   /** Set when a stale-epoch request must be aborted so the manager reconnects from zero (P1-03). */
   let epochReset = false;
   const requestedEpoch = typeof options.streamEpoch === 'string' && options.streamEpoch ? options.streamEpoch : null;
   let streamEpoch: string | null = requestedEpoch ?? getRunStreamEpoch(runId);
   if (requestedEpoch) rememberRunStreamEpoch(runId, requestedEpoch);
   let highWaterSequence: number | null = afterSequence > 0 ? afterSequence : null;
+  let highWaterCursor: string | null = typeof afterCursor === 'string' && afterCursor.trim() ? afterCursor.trim() : null;
+  const lastEventId = resolveLastEventId(highWaterCursor, streamEpoch, afterSequence);
+  const streamUrl = sessionId
+    ? `/api/v1/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/events${
+      highWaterCursor
+        ? `?afterCursor=${encodeURIComponent(highWaterCursor)}`
+        : afterSequence > 0
+          ? `?afterCursor=${encodeURIComponent(lastEventId)}`
+          : ''
+    }`
+    : `/api/v1/runs/${encodeURIComponent(runId)}/events?afterSequence=${afterSequence}`;
 
   /** Adopts a newly discovered epoch, resetting the high-water mark and notifying the manager. */
   const adoptEpoch = (incomingEpoch: string, source: 'header' | 'payload'): void => {
@@ -86,12 +121,12 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
   };
 
   try {
-    await fetchEventSource(`/api/v1/runs/${encodeURIComponent(runId)}/events?afterSequence=${afterSequence}`, {
+    await fetchEventSource(streamUrl, {
       method: 'GET',
       headers: {
         Accept: 'text/event-stream',
         'Cache-Control': 'no-cache',
-        'Last-Event-ID': String(afterSequence),
+        'Last-Event-ID': lastEventId,
       },
       credentials: 'same-origin',
       signal: requestController.signal,
@@ -111,7 +146,7 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
         onOpen();
       },
       onmessage(ev) {
-        if (terminal || suspended) return;
+        if (terminal || suspended || gapDetected) return;
         let payload: AgentStreamEvent;
         try {
           const parsed = JSON.parse(ev.data) as unknown;
@@ -119,9 +154,15 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
         } catch {
           payload = { text: ev.data };
         }
-        const incomingEpoch = typeof payload.streamEpoch === 'string' && payload.streamEpoch
-          ? payload.streamEpoch
+        const eventName = payload.type ?? (ev.event || 'message');
+        const payloadEpoch = typeof payload.streamEpoch === 'string' && payload.streamEpoch.trim()
+          ? payload.streamEpoch.trim()
           : null;
+        const rawCursor = normalizeDualCursor(payload.cursor, payloadEpoch ?? streamEpoch)
+          ?? (typeof ev.id === 'string' && ev.id.includes(':') ? ev.id.trim() : null);
+        const parsedCursor = parseDualCursor(rawCursor);
+
+        const incomingEpoch = payloadEpoch ?? parsedCursor?.epoch ?? null;
         if (incomingEpoch) {
           adoptEpoch(incomingEpoch, 'payload');
           // P1-03: a payload-triggered mismatch aborted this stale request and zeroed the
@@ -129,19 +170,38 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
           // call onSequence and overwrite that zero before the from-zero reconnection.
           if (epochReset) return;
         }
-        const sequence = Number(payload.sequence ?? (ev.id || undefined));
-        if (Number.isFinite(sequence)) {
-          if (highWaterSequence !== null && sequence <= highWaterSequence) return;
-          highWaterSequence = sequence;
-          onSequence(sequence);
+        if (isStreamGapEvent(eventName)) {
+          gapDetected = true;
+          onGap?.(payload);
+          onEvent(eventName, payload);
+          requestController.abort();
+          return;
         }
-        const eventName = payload.type ?? (ev.event || 'message');
+        if (rawCursor && parsedCursor) {
+          const cmp = compareDualCursor(highWaterCursor, rawCursor);
+          if (cmp === 'duplicate') return;
+          highWaterCursor = parsedCursor.raw;
+          payload.cursor = parsedCursor.raw;
+          onCursor?.(parsedCursor.raw);
+          const derivedSeq = Number(payload.sequence ?? parsedCursor.liveSeq);
+          if (Number.isFinite(derivedSeq)) {
+            highWaterSequence = highWaterSequence === null ? derivedSeq : Math.max(highWaterSequence, derivedSeq);
+            onSequence(derivedSeq);
+          }
+        } else {
+          const sequence = Number(payload.sequence ?? (ev.id || undefined));
+          if (Number.isFinite(sequence)) {
+            if (highWaterSequence !== null && sequence <= highWaterSequence) return;
+            highWaterSequence = sequence;
+            onSequence(sequence);
+          }
+        }
         if (onEvent(eventName, payload) === false) {
           terminal = true;
           requestController.abort();
           return;
         }
-        if (eventName === 'run_suspended') {
+        if (eventName === 'run.suspended') {
           // The run is durably paused; reconnecting now would only hammer an idle stream.
           suspended = true;
           onSuspended?.(payload);
@@ -149,7 +209,7 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
         }
       },
       onclose() {
-        // Normal EOF: resolve 'eof' so RunStreamManager reconnects with afterSequence backoff.
+        // Normal EOF: resolve 'eof' so RunStreamManager reconnects with dual-cursor backoff.
       },
       onerror(error) {
         // Re-throw to disable the library's internal retry timer; the manager is the only retry loop.
@@ -158,12 +218,14 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     });
     // P1-03: stale-epoch request was aborted mid-flight; the manager reconnects from zero.
     if (epochReset) return 'epoch-reset';
+    if (gapDetected) return 'gap';
     if (signal.aborted && !terminal && !suspended) throw new DOMException('Aborted', 'AbortError');
     if (suspended) return 'suspended';
     if (terminal) forgetRunStreamEpoch(runId);
     return terminal ? 'terminal' : 'eof';
   } catch (error) {
     if (epochReset) return 'epoch-reset';
+    if (gapDetected) return 'gap';
     if (signal.aborted && !terminal && !suspended) throw new DOMException('Aborted', 'AbortError');
     // Non-retryable client errors end the run subscription; drop epoch state with it.
     // B0400 (RUN_OUTCOME_UNKNOWN) is never retryable even though it arrives as HTTP 409.

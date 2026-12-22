@@ -131,7 +131,7 @@ export function OutputContractPicker({ contracts, selectedId, strategy, onChange
   }
 
   return (
-    <div ref={rootRef} className="relative inline-flex min-w-0">
+    <div ref={rootRef} className="relative inline-flex min-w-0 shrink-0">
       {selectedContract ? (
         <div className="inline-flex h-8 max-w-[240px] items-center rounded-xl border border-accent/25 bg-accent/[0.08] text-accent shadow-sm">
           <button
@@ -167,7 +167,7 @@ export function OutputContractPicker({ contracts, selectedId, strategy, onChange
           aria-controls={open ? panelId : undefined}
           title="配置结构化输出"
           className={cn(
-            'inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+            'inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
             open
               ? 'border-accent/30 bg-accent/[0.08] text-accent'
               : 'border-transparent text-muted hover:bg-subtle hover:text-ink',

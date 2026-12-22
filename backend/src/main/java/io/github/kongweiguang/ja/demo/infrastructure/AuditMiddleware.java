@@ -1,46 +1,61 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.infrastructure;
 
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.TurnDecision;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.TurnContext;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
+import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
 import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
 import io.github.kongweiguang.ja.demo.application.DemoLatencyRecorder;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
- * Observability middleware for model-turn and tool-call latency and token accounting.
+ * Observability middleware for Ja 1.0 model-turn, tool-call, latency, and {@code LoopGuard} notices.
  *
- * <p>Ja supplies monotonic durations, so this middleware keeps no call-state map and cannot leak
- * entries when a run is cancelled. Metrics use bounded tags only; run and session ids appear only
- * in debug logging MDC, never as Prometheus tag cardinality.
+ * <p>Uses bounded low-cardinality metric tags and retains {@code LoopGuardTriggered} notices in a
+ * bounded LRU map keyed by {@link RunKey} so {@code RunSnapshotView.loopGuardNotices} surfaces real
+ * runtime interventions without polluting persistent history.
  *
  * @author kongweiguang
  */
 @Component
 public class AuditMiddleware implements AgentMiddleware {
     private static final Logger LOGGER = LoggerFactory.getLogger(AuditMiddleware.class);
+    private static final int MAX_TRACKED_RUNS = 500;
+    private static final int MAX_NOTICES_PER_RUN = 32;
 
     private final MeterRegistry metrics;
     private final DemoLatencyRecorder latencyRecorder;
+    private final Map<RunKey, List<LoopGuardNotice>> loopGuardNotices = Collections.synchronizedMap(
+            new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<RunKey, List<LoopGuardNotice>> eldest) {
+                    return size() > MAX_TRACKED_RUNS;
+                }
+            });
 
-    /** Creates the middleware with Spring Boot's registry and the shared observation-time recorder. */
+    /** Creates the middleware with Spring Boot's registry and shared latency recorder. */
     @Autowired
     public AuditMiddleware(MeterRegistry metrics, DemoLatencyRecorder latencyRecorder) {
         this.metrics = metrics;
@@ -52,37 +67,56 @@ public class AuditMiddleware implements AgentMiddleware {
         this(metrics, new DemoLatencyRecorder());
     }
 
+    /** Returns immutable {@code LoopGuard} intervention notices observed for {@code runKey}. */
+    public List<LoopGuardNotice> loopGuardNotices(RunKey runKey) {
+        if (runKey == null) {
+            return List.of();
+        }
+        synchronized (loopGuardNotices) {
+            List<LoopGuardNotice> list = loopGuardNotices.get(runKey);
+            return list == null ? List.of() : List.copyOf(list);
+        }
+    }
+
+    /** Removes cached notices for runs belonging to a deleted session. */
+    public void clearSession(String sessionId) {
+        if (sessionId == null) {
+            return;
+        }
+        synchronized (loopGuardNotices) {
+            loopGuardNotices.keySet().removeIf(key -> sessionId.equals(key.sessionId()));
+        }
+    }
+
     /**
-     * Captures each completed logical model call directly from the run event stream.
-     *
-     * <p>This path is independent of metrics-panel polling and retains individual attempts rather
-     * than turn averages, including retries and calls from different provider series.
+     * Subscribes to real run events to record model latencies and {@code LoopGuard} interventions
+     * independently of client SSE connections or metrics polling.
      */
     @Override
-    public Optional<EventSubscriber<AgentEvent>> observeRun(SessionKey key, String runId) {
+    public Optional<EventSubscriber<AgentEvent>> observeRun(RunKey runKey) {
         return Optional.of(new EventSubscriber<>() {
             @Override
             public void onEvent(SequencedEvent<AgentEvent> sequenced) {
-                if (sequenced != null
-                        && sequenced.event() instanceof AgentEvent.ModelCallEnded ended) {
+                if (sequenced == null || sequenced.event() == null) {
+                    return;
+                }
+                AgentEvent event = sequenced.event();
+                if (event instanceof AgentEvent.ModelCallEnded ended) {
                     latencyRecorder.record(ended.duration());
+                } else if (event instanceof AgentEvent.LoopGuardTriggered triggered) {
+                    recordLoopGuardNotice(triggered);
                 }
             }
         });
     }
 
-    /** Runs after application request defaults while remaining independent of business guardrails. */
+    /** Runs after application defaults while remaining independent of business guardrails. */
     @Override
     public int order() {
         return 100;
     }
 
-    /**
-     * Records one completed tool call using the executor's own duration and preserves the result.
-     *
-     * <p>Arguments and output are intentionally excluded from tags and logs because either may
-     * contain user data or credentials.
-     */
+    /** Records one completed tool call without logging arguments or output payloads. */
     @Override
     public ToolResult afterToolCall(
             ToolCallContext context,
@@ -110,9 +144,12 @@ public class AuditMiddleware implements AgentMiddleware {
         return result;
     }
 
-    /** Records model latency and all provider-reported token categories after each complete turn. */
+    /** Records model latency and token usage from the Ja 1.0 {@link TurnContext#turnUsage()}. */
     @Override
     public Optional<TurnDecision> afterTurn(TurnContext context) {
+        if (context.assistantMessage() == null) {
+            return Optional.empty();
+        }
         String provider = context.model().provider();
         String api = context.model().api();
         Timer.builder("ja.demo.model.duration")
@@ -122,7 +159,7 @@ public class AuditMiddleware implements AgentMiddleware {
                 .tag("stopReason", context.assistantMessage().stopReason().name())
                 .register(metrics)
                 .record(context.assistantMessage().duration());
-        Usage usage = context.usage();
+        Usage usage = context.turnUsage();
         recordTokens(provider, api, "input", usage.inputTokens());
         recordTokens(provider, api, "output", usage.outputTokens());
         recordTokens(provider, api, "reasoning", usage.reasoningTokens());
@@ -138,7 +175,24 @@ public class AuditMiddleware implements AgentMiddleware {
         return Optional.empty();
     }
 
-    /** Increments one bounded token-category counter without creating per-run time series. */
+    /** Records one bounded {@code LoopGuardTriggered} notice for snapshot projection. */
+    private void recordLoopGuardNotice(AgentEvent.LoopGuardTriggered triggered) {
+        synchronized (loopGuardNotices) {
+            List<LoopGuardNotice> list = loopGuardNotices.computeIfAbsent(
+                    triggered.runKey(), ignored -> new ArrayList<>());
+            if (list.size() >= MAX_NOTICES_PER_RUN) {
+                list.removeFirst();
+            }
+            list.add(new LoopGuardNotice(
+                    triggered.turnIndex(),
+                    "LOOP_GUARD",
+                    triggered.reason(),
+                    triggered.action(),
+                    Instant.now()));
+        }
+    }
+
+    /** Increments one bounded token-category counter without creating per-run series. */
     private void recordTokens(String provider, String api, String category, long amount) {
         Counter.builder("ja.demo.model.tokens")
                 .description("Ja demo provider-reported tokens")
@@ -147,5 +201,14 @@ public class AuditMiddleware implements AgentMiddleware {
                 .tag("category", category)
                 .register(metrics)
                 .increment(amount);
+    }
+
+    /** Immutable notice emitted only when {@code LoopGuard} intervenes in a turn. */
+    public record LoopGuardNotice(
+            int turnIndex,
+            String kind,
+            String reason,
+            String action,
+            Instant at) {
     }
 }

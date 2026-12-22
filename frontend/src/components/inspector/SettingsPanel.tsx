@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
 import type { AgentConfig, ConfigApi, ConfigTestResult, ConfigUpdate, ContextSummaryMode } from '../../types';
-import { normalizeContextSummaryMode, normalizeToolExecutionMode } from '../../types';
+import { normalizeConfigApi, normalizeContextSummaryMode, normalizeToolExecutionMode } from '../../types';
 import { cn } from '../../lib/utils';
 import { buildCredentialScopeKey, shouldClearUnsavedApiKey } from '../../lib/credentialScope.ts';
 import { resolveProbeResult } from '../../lib/probeGuard.ts';
@@ -55,6 +55,7 @@ const presets: Preset[] = [
   { id: 'magpie', label: 'Magpie (本地 DeepSeek)', provider: 'magpie', api: 'openai-completions', model: 'auto/deepseek-v4.1-flash', endpoint: '' },
   { id: 'openai', label: 'OpenAI Responses', provider: 'openai', api: 'openai-responses', model: 'gpt-4.1-mini', endpoint: 'https://api.openai.com/v1' },
   { id: 'anthropic', label: 'Anthropic Claude', provider: 'anthropic', api: 'anthropic-messages', model: 'claude-sonnet-4-5', endpoint: 'https://api.anthropic.com' },
+  { id: 'gemini', label: 'Google Gemini', provider: 'google', api: 'google-gemini', model: 'gemini-2.5-flash', endpoint: 'https://generativelanguage.googleapis.com' },
   { id: 'deepseek', label: 'DeepSeek Official', provider: 'deepseek', api: 'openai-completions', model: 'deepseek-chat', endpoint: 'https://api.deepseek.com' },
 ];
 
@@ -65,7 +66,7 @@ function configToForm(config: AgentConfig): ConfigUpdate {
   return {
     mode: config.mode,
     provider: config.provider,
-    api: config.api,
+    api: normalizeConfigApi(config.api),
     model: config.model,
     endpoint: config.endpoint,
     thinkingLevel: config.thinkingLevel,
@@ -312,6 +313,7 @@ export function SettingsPanel() {
                 <option value="openai-completions">openai-completions</option>
                 <option value="openai-responses">openai-responses</option>
                 <option value="anthropic-messages">anthropic-messages</option>
+                <option value="google-gemini">google-gemini (Gemini)</option>
                 <option value="demo-sim">demo-sim</option>
               </select>
             </label>

@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 /**
- * Real random-port SSE consumer with deterministic tool-progress and terminal latches.
+ * Real random-port SSE consumer for Ja 1.0 dual-cursor {@code /api/v1/sessions/{sid}/runs/{rid}/events}.
  *
  * @author kongweiguang
  */
@@ -23,12 +23,14 @@ final class SseObservation {
     private final CountDownLatch toolUpdate = new CountDownLatch(1);
     private final CountDownLatch done = new CountDownLatch(1);
     private final List<String> lines = new CopyOnWriteArrayList<>();
+    private final String sessionId;
     private final String runId;
     private volatile Throwable failure;
     private volatile String body = "";
 
     /** Starts reading the actual SSE response on a virtual thread. */
-    SseObservation(int port, String runId) {
+    SseObservation(int port, String sessionId, String runId) {
+        this.sessionId = sessionId;
         this.runId = runId;
         Thread.startVirtualThread(() -> read(port));
     }
@@ -37,7 +39,8 @@ final class SseObservation {
     private void read(int port) {
         try {
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/runs/" + runId + "/events"))
+                    .uri(URI.create("http://127.0.0.1:" + port
+                            + "/api/v1/sessions/" + sessionId + "/runs/" + runId + "/events"))
                     .header("Accept", "text/event-stream")
                     .timeout(Duration.ofSeconds(45))
                     .GET()
@@ -50,9 +53,11 @@ final class SseObservation {
             try (Stream<String> stream = response.body()) {
                 stream.forEach(line -> {
                     lines.add(line);
-                    if (line.startsWith("event:" )
-                            && "tool_update".equals(line.substring("event:".length()).trim())) {
-                        toolUpdate.countDown();
+                    if (line.startsWith("event:")) {
+                        String name = line.substring("event:".length()).trim();
+                        if ("tool.execution_update".equals(name)) {
+                            toolUpdate.countDown();
+                        }
                     }
                 });
             }
@@ -68,7 +73,7 @@ final class SseObservation {
     void awaitToolUpdate() throws InterruptedException {
         boolean observed = toolUpdate.await(15, TimeUnit.SECONDS);
         assertThat(observed)
-                .as("tool update; failure=%s; events=%s", failure, String.join("\n", lines))
+                .as("tool.execution_update; failure=%s; events=%s", failure, String.join("\n", lines))
                 .isTrue();
     }
 
@@ -90,11 +95,12 @@ final class SseObservation {
                 .toList();
     }
 
-    /** Extracts numeric SSE ids in wire order for replay assertions. */
-    static List<Long> eventIds(String events) {
+    /** Extracts SSE dual-cursor {@code id:} tokens in wire order for replay assertions. */
+    static List<String> eventIds(String events) {
         return events.lines()
                 .filter(line -> line.startsWith("id:"))
-                .map(line -> Long.parseLong(line.substring("id:".length()).trim()))
+                .map(line -> line.substring("id:".length()).trim())
+                .filter(id -> !id.isEmpty())
                 .toList();
     }
 }

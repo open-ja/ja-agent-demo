@@ -8,21 +8,21 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Registry of the three built-in structured-output contracts backed by real Java records.
+ * Registry of built-in Ja 1.0 structured-output contracts backed by immutable Java records.
  *
- * <p>Each registration pairs the framework contract (strict schema and correction policy) with
- * display metadata used by the Demo API so clients can pick a template without exposing internal
- * policy details.
+ * <p>Each registration pairs a framework {@link OutputContract} (strict schema and bounded
+ * correction policy) with presentation metadata so clients can select templates without coupling to
+ * internal runtime configuration.
  *
  * @author kongweiguang
  */
 public final class DemoOutputContracts {
     /** Stable identity of the incident-report contract. */
-    public static final String INCIDENT_REPORT_ID = "incident_report_v1";
+    public static final String INCIDENT_REPORT_ID = "incident-report";
     /** Stable identity of the code-review contract. */
-    public static final String CODE_REVIEW_ID = "code_review_v1";
-    /** Stable identity of the order-analysis contract. */
-    public static final String ORDER_ANALYSIS_ID = "order_analysis_v1";
+    public static final String CODE_REVIEW_ID = "code-review";
+    /** Stable identity of the flagship order-analysis contract. */
+    public static final String ORDER_ANALYSIS_ID = "order-analysis";
 
     /**
      * Display metadata bound to one framework output contract.
@@ -75,7 +75,7 @@ public final class DemoOutputContracts {
             OutputContracts.forRecord(ORDER_ANALYSIS_ID, OrderAnalysis.class));
 
     private static final List<Registration> ALL = List.of(
-            INCIDENT_REPORT, CODE_REVIEW, ORDER_ANALYSIS);
+            ORDER_ANALYSIS, INCIDENT_REPORT, CODE_REVIEW);
 
     /** Prevents instantiation of this registry holder. */
     private DemoOutputContracts() {

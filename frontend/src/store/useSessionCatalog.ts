@@ -165,7 +165,7 @@ export function useSessionCatalog(options: CatalogOptions) {
         });
         return changed ? next : current;
       });
-      // WAITING_APPROVAL sessions release the execution slot; only an active non-suspended run opens SSE.
+      // SUSPENDED sessions release the execution slot; only an active non-suspended run opens SSE.
       if (normalized.activeRunId && !normalized.suspendedRunId) {
         // P1-03: forward detail.streamEpoch — dropping it would reuse a stale-epoch cursor.
         optionsRef.current.onActiveRun(sessionId, normalized.activeRunId, normalized.streamEpoch ?? null);

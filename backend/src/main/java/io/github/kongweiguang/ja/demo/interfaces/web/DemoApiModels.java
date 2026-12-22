@@ -7,18 +7,15 @@ import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Frozen REST transport DTOs for Phase 8 with validation and an explicit write-only credential
- * boundary.
- *
- * <p>Existing controller call sites stay compile-compatible through explicit overloaded
- * constructors while the Phase 8 fields are exposed by the canonical record constructors.
+ * Clean-slate Ja 1.0 {@code /api/v1} REST transport DTOs matching the frozen Studio contract
+ * field-for-field with zero legacy compatibility shims.
  *
  * @author kongweiguang
  */
@@ -27,7 +24,31 @@ public final class DemoApiModels {
     private DemoApiModels() {
     }
 
-    /** Active model's truthful multimodal, schema, and attachment-budget capabilities. */
+    /** Profile budget ceiling summary exposed on {@code GET /api/v1/profiles}. */
+    public record BudgetSummaryView(
+            Integer maxModelCalls,
+            Integer maxToolCalls,
+            Long maxTotalTokens,
+            Long maxWallTimeSeconds,
+            String maxCostAmount,
+            String maxCostCurrency) {
+    }
+
+    /** Registered profile descriptor returned by {@code GET /api/v1/profiles}. */
+    public record ProfileSummaryView(
+            String id,
+            String displayName,
+            String description,
+            String defaultModel,
+            List<String> candidateModels,
+            List<String> allowedTools,
+            List<String> mcpServerIds,
+            String defaultOutputContractId,
+            String thinkingLevel,
+            BudgetSummaryView budgetSummary) {
+    }
+
+    /** Active model capability descriptor. */
     public record ModelCapabilitiesView(
             boolean tools,
             boolean nativeJsonSchema,
@@ -41,7 +62,7 @@ public final class DemoApiModels {
             int maxAttachmentsPerRequest) {
     }
 
-    /** Public, redacted configuration response. */
+    /** Public, redacted runtime configuration snapshot. */
     public record ConfigResponse(
             String mode,
             String provider,
@@ -65,49 +86,9 @@ public final class DemoApiModels {
             String summaryMode,
             boolean observationPruningEnabled,
             boolean overflowRecoveryEnabled) {
-        /** Backward-compatible configuration response without model capability or compaction metadata. */
-        public ConfigResponse(
-                String mode,
-                String provider,
-                String api,
-                String model,
-                String endpoint,
-                boolean hasApiKey,
-                String apiKeySource,
-                String apiKeyMask,
-                String thinkingLevel,
-                String systemPrompt,
-                String toolExecutionMode,
-                int maxTurns) {
-            this(
-                    mode, provider, api, model, endpoint, hasApiKey, apiKeySource, apiKeyMask,
-                    thinkingLevel, systemPrompt, toolExecutionMode, maxTurns, null,
-                    true, 128_000, 8_192, 0.80, 16_384, 2, "auto", true, true);
-        }
-
-        /** Backward-compatible configuration response without compaction settings. */
-        public ConfigResponse(
-                String mode,
-                String provider,
-                String api,
-                String model,
-                String endpoint,
-                boolean hasApiKey,
-                String apiKeySource,
-                String apiKeyMask,
-                String thinkingLevel,
-                String systemPrompt,
-                String toolExecutionMode,
-                int maxTurns,
-                ModelCapabilitiesView modelCapabilities) {
-            this(
-                    mode, provider, api, model, endpoint, hasApiKey, apiKeySource, apiKeyMask,
-                    thinkingLevel, systemPrompt, toolExecutionMode, maxTurns, modelCapabilities,
-                    true, 128_000, 8_192, 0.80, 16_384, 2, "auto", true, true);
-        }
     }
 
-    /** Partial configuration update; apiKey is write-only at the Jackson boundary. */
+    /** Partial configuration update; {@code apiKey} is strictly write-only at Jackson boundaries. */
     public record ConfigUpdateRequest(
             @Size(max = 16) String mode,
             @Size(max = 64) String provider,
@@ -130,51 +111,18 @@ public final class DemoApiModels {
             @Size(max = 32) String summaryMode,
             Boolean observationPruningEnabled,
             Boolean overflowRecoveryEnabled) {
-        /** Backward-compatible update omitting compaction settings. */
-        public ConfigUpdateRequest(
-                String mode,
-                String provider,
-                String api,
-                String model,
-                String endpoint,
-                String thinkingLevel,
-                String systemPrompt,
-                String toolExecutionMode,
-                Integer maxTurns,
-                String apiKey,
-                Boolean clearApiKey) {
-            this(
-                    mode, provider, api, model, endpoint, thinkingLevel, systemPrompt,
-                    toolExecutionMode, maxTurns, apiKey, clearApiKey,
-                    null, null, null, null, null, null, null, null, null);
-        }
-
-        /** Prevents accidental credential or prompt disclosure through diagnostic string conversion. */
+        /** Prevents credential or prompt leakage via {@code toString()}. */
         @Override
         public String toString() {
             return "ConfigUpdateRequest(mode=" + mode
                     + ", provider=" + provider
                     + ", api=" + api
                     + ", model=" + model
-                    + ", thinkingLevel=" + thinkingLevel
-                    + ", toolExecutionMode=" + toolExecutionMode
-                    + ", maxTurns=" + maxTurns
-                    + ", apiKey=<redacted>"
-                    + ", clearApiKey=" + clearApiKey
-                    + ", autoCompactEnabled=" + autoCompactEnabled
-                    + ", contextWindowTokens=" + contextWindowTokens
-                    + ", outputReserveTokens=" + outputReserveTokens
-                    + ", autoCompactThreshold=" + autoCompactThreshold
-                    + ", keepRecentTokens=" + keepRecentTokens
-                    + ", keepRecentTurns=" + keepRecentTurns
-                    + ", summaryMode=" + summaryMode
-                    + ", observationPruningEnabled=" + observationPruningEnabled
-                    + ", overflowRecoveryEnabled=" + overflowRecoveryEnabled
-                    + ")";
+                    + ", apiKey=<redacted>)";
         }
     }
 
-    /** Connection-probe outcome; failures are data so the UI can display them without an exception. */
+    /** Connection-probe outcome. */
     public record ConfigTestResponse(
             boolean ok, long latencyMs, String model, String reply, String error) {
     }
@@ -185,39 +133,20 @@ public final class DemoApiModels {
             String javaVersion,
             String store,
             int activeRuns,
-            int waitingRuns) {
-        /** Backward-compatible projection for callers that do not yet report waiting runs. */
-        public HealthResponse(String status, String javaVersion, String store, int activeRuns) {
-            this(status, javaVersion, store, activeRuns, 0);
-        }
+            int waitingRuns,
+            int unknownOutcomeRuns) {
     }
 
-    /** Tool, Skill, MCP, output-contract, and active model capability directory. */
+    /** Tool, skill, MCP, output-contract, and active model capability directory. */
     public record CapabilitiesResponse(
             List<ToolCapability> tools,
             List<SkillCapability> skills,
-            List<McpCapability> mcpServers,
+            List<McpCapabilityView> mcpServers,
             List<OutputContractView> outputContracts,
             ModelCapabilitiesView modelCapabilities) {
-        /** Backward-compatible directory without the output-contract or model-capability sections. */
-        public CapabilitiesResponse(
-                List<ToolCapability> tools,
-                List<SkillCapability> skills,
-                List<McpCapability> mcpServers) {
-            this(tools, skills, mcpServers, List.of(), null);
-        }
-
-        /** Backward-compatible directory without the active model-capability section. */
-        public CapabilitiesResponse(
-                List<ToolCapability> tools,
-                List<SkillCapability> skills,
-                List<McpCapability> mcpServers,
-                List<OutputContractView> outputContracts) {
-            this(tools, skills, mcpServers, outputContracts, null);
-        }
     }
 
-    /** Safe tool metadata and its generated JSON Schema. */
+    /** Safe tool metadata and generated JSON Schema. */
     public record ToolCapability(
             String name,
             String description,
@@ -227,17 +156,18 @@ public final class DemoApiModels {
             Object inputSchema) {
     }
 
-    /** Skill directory entry without its lazily loaded body. */
+    /** Skill directory entry without lazily loaded body. */
     public record SkillCapability(
             String name, String description, String sourceId, List<String> tags) {
     }
 
-    /** Optional MCP health snapshot. */
-    public record McpCapability(
+    /** MCP server health snapshot with catalog version marker. */
+    public record McpCapabilityView(
             String serverId,
             String endpoint,
             boolean available,
             int toolCount,
+            long version,
             String errorMessage) {
     }
 
@@ -254,7 +184,7 @@ public final class DemoApiModels {
     public record RenameSessionRequest(@NotBlank @Size(max = 255) String title) {
     }
 
-    /** Session list item including running and approval state for reconnect recovery. */
+    /** Session list summary with authoritative run state. */
     public record SessionSummary(
             String sessionId,
             String title,
@@ -264,25 +194,12 @@ public final class DemoApiModels {
             String activeRunId,
             String suspendedRunId,
             String runState,
-            int pendingApprovalCount,
+            int pendingSuspensionCount,
             Instant createdAt,
             Instant updatedAt) {
-        /** Backward-compatible summary without Phase 8 run and approval projections. */
-        public SessionSummary(
-                String sessionId,
-                String title,
-                long version,
-                String tipEntryId,
-                int messageCount,
-                String activeRunId,
-                Instant createdAt,
-                Instant updatedAt) {
-            this(sessionId, title, version, tipEntryId, messageCount, activeRunId,
-                    null, null, 0, createdAt, updatedAt);
-        }
     }
 
-    /** Active-path session detail with pending approval batch and child-run projections. */
+    /** Active-path session detail with unified suspension and child projections. */
     public record SessionDetail(
             String sessionId,
             String title,
@@ -291,81 +208,15 @@ public final class DemoApiModels {
             String activeRunId,
             String suspendedRunId,
             String runState,
-            ApprovalBatchView pendingApproval,
+            SuspensionBatchView suspension,
             List<MessageView> messages,
             List<ChildRunView> children,
             String streamEpoch,
-            String activeOperationKey,
-            String eligibleParentRunId,
+            String latestRunId,
             boolean hasRuns) {
-        /** Backward-compatible detail without recovery epochs and operation identity. */
-        public SessionDetail(
-                String sessionId,
-                String title,
-                long version,
-                String tipEntryId,
-                String activeRunId,
-                String suspendedRunId,
-                String runState,
-                ApprovalBatchView pendingApproval,
-                List<MessageView> messages,
-                List<ChildRunView> children) {
-            this(sessionId, title, version, tipEntryId, activeRunId, suspendedRunId, runState,
-                    pendingApproval, messages, children, null, null, null, false);
-        }
-
-        /** Backward-compatible detail without Phase 8 approval and child-run fields. */
-        public SessionDetail(
-                String sessionId,
-                String title,
-                long version,
-                String tipEntryId,
-                String activeRunId,
-                List<MessageView> messages) {
-            this(sessionId, title, version, tipEntryId, activeRunId,
-                    null, null, null, messages, List.of(), null, null, null, false);
-        }
-
-        /** Backward-compatible detail with epoch and operation key but no eligible parent. */
-        public SessionDetail(
-                String sessionId,
-                String title,
-                long version,
-                String tipEntryId,
-                String activeRunId,
-                String suspendedRunId,
-                String runState,
-                ApprovalBatchView pendingApproval,
-                List<MessageView> messages,
-                List<ChildRunView> children,
-                String streamEpoch,
-                String activeOperationKey) {
-            this(sessionId, title, version, tipEntryId, activeRunId, suspendedRunId, runState,
-                    pendingApproval, messages, children, streamEpoch, activeOperationKey, null, false);
-        }
-
-        /** Backward-compatible detail with eligible parent but without hasRuns. */
-        public SessionDetail(
-                String sessionId,
-                String title,
-                long version,
-                String tipEntryId,
-                String activeRunId,
-                String suspendedRunId,
-                String runState,
-                ApprovalBatchView pendingApproval,
-                List<MessageView> messages,
-                List<ChildRunView> children,
-                String streamEpoch,
-                String activeOperationKey,
-                String eligibleParentRunId) {
-            this(sessionId, title, version, tipEntryId, activeRunId, suspendedRunId, runState,
-                    pendingApproval, messages, children, streamEpoch, activeOperationKey,
-                    eligibleParentRunId, false);
-        }
     }
 
-    /** Durable operation-key resolution used to verify ambiguous submission recovery. */
+    /** Durable operation-key lookup response. */
     public record OperationLookupResponse(
             String operationKey,
             String runId,
@@ -373,7 +224,7 @@ public final class DemoApiModels {
             String streamEpoch) {
     }
 
-    /** Frontend-friendly message projection, including tool, attachment, structured, and compaction variants. */
+    /** Frontend-friendly message projection. */
     public record MessageView(
             String entryId,
             String parentId,
@@ -390,31 +241,13 @@ public final class DemoApiModels {
             CompactionView compaction,
             StructuredOutputView structuredOutput,
             Instant createdAt) {
-        /** Backward-compatible projection without Phase 8 attachment and structured-output fields. */
-        public MessageView(
-                String entryId,
-                String parentId,
-                String type,
-                String role,
-                String text,
-                String thinking,
-                List<ToolCallView> toolCalls,
-                String toolCallId,
-                String toolName,
-                boolean isError,
-                long durationMillis,
-                CompactionView compaction,
-                Instant createdAt) {
-            this(entryId, parentId, type, role, text, thinking, toolCalls, List.of(),
-                    toolCallId, toolName, isError, durationMillis, compaction, null, createdAt);
-        }
     }
 
     /** Safe tool-call arguments projected from domain JSON. */
     public record ToolCallView(String id, String name, Object arguments) {
     }
 
-    /** Append-only compaction boundary with optional extended telemetry metadata. */
+    /** Append-only compaction boundary projection. */
     public record CompactionView(
             String summary,
             String firstKeptEntryId,
@@ -427,15 +260,9 @@ public final class DemoApiModels {
             Integer retainedMessages,
             Long durationMillis,
             String customInstructions) {
-        /** Backward-compatible compaction boundary without extended metadata. */
-        public CompactionView(
-                String summary, String firstKeptEntryId, long tokensBefore, long tokensAfter) {
-            this(summary, firstKeptEntryId, tokensBefore, tokensAfter,
-                    null, null, null, null, null, null, null);
-        }
     }
 
-    /** Complete session tree, including inactive branches. */
+    /** Complete session tree including inactive branches. */
     public record TreeResponse(String sessionId, String tipEntryId, List<TreeNode> nodes) {
     }
 
@@ -455,84 +282,73 @@ public final class DemoApiModels {
     public record BranchRequest(@NotBlank @Size(max = 128) String targetEntryId) {
     }
 
-    /** Prompt, optional idempotency key, and optional structured-output selection for a run. */
-    public record RunRequest(
+    /** Request body for {@code POST /api/v1/sessions/{sid}/runs}. */
+    public record StartRunRequest(
             @Size(max = 20_000) String text,
-            @Size(max = 256) String operationKey,
+            @Size(max = 128) String profileId,
             @Size(max = 128) String outputContractId,
-            @Size(max = 32) String outputStrategy) {
-        /** Backward-compatible request without structured-output selection. */
-        public RunRequest(String text, String operationKey) {
-            this(text, operationKey, null, null);
-        }
-
-        /** Reports whether the request carries non-blank prompt text (attachments may be the only input). */
+            @Size(max = 256) String operationKey,
+            @Size(max = 32) String mode,
+            Double temperature,
+            @Min(1) Integer maxTokens,
+            @Size(max = 32) String thinkingLevel,
+            Boolean drillOutcomeUnknown) {
+        /** Returns whether non-blank prompt text is present. */
         public boolean hasText() {
             return text != null && !text.isBlank();
         }
     }
 
-    /** Accepted asynchronous run handle. */
-    public record RunAccepted(
-            String runId,
+    /** HTTP {@code 202 Accepted} response returned when a run is started or enqueued. */
+    public record RunAcceptedResponse(
             String sessionId,
+            String runId,
             String state,
-            String streamEpoch) {
-        /** Backward-compatible handle for callers that do not yet report a stream epoch. */
-        public RunAccepted(String runId, String sessionId, String state) {
-            this(runId, sessionId, state, null);
-        }
+            String streamEpoch,
+            long cursor,
+            String operationKey,
+            String profileId) {
     }
 
-    /** Steering or follow-up text. */
-    public record TextRequest(@NotBlank @Size(max = 20_000) String text) {
-    }
-
-    /** Queue acceptance response. */
-    public record QueueResponse(boolean queued, String mode) {
-    }
-
-    /** Optional abort reason. */
-    public record AbortRequest(@Size(max = 500) String reason) {
-    }
-
-    /** Cooperative abort acceptance response. */
-    public record AbortResponse(boolean aborted) {
-    }
-
-    /** Optional manual compaction request body supporting custom focus instructions and idempotency. */
-    public record CompactRequest(
-            @Size(max = 2_000) String customInstructions,
+    /** Unified run control command ({@code STEER}, {@code FOLLOW_UP}, or {@code CANCEL}). */
+    public record RunCommandRequest(
+            @NotBlank @Size(max = 32) String type,
+            @Size(max = 20_000) String text,
+            @Size(max = 500) String reason,
             @Size(max = 256) String operationKey) {
     }
 
-    /** Manual compaction outcome with skip reason and telemetry diagnostics. */
-    public record CompactResponse(
-            boolean compacted,
-            String summary,
-            long tokensBefore,
-            long tokensAfter,
-            String entryId,
-            String firstKeptEntryId,
-            String reason,
-            String skipReason,
-            String trigger,
-            String strategy,
-            Boolean splitTurn,
-            Integer removedMessages,
-            Integer retainedMessages,
-            Long savedTokens,
-            Long durationMillis) {
-        /** Backward-compatible manual compaction outcome without extended diagnostics. */
-        public CompactResponse(
-                boolean compacted, String summary, long tokensBefore, long tokensAfter) {
-            this(compacted, summary, tokensBefore, tokensAfter,
-                    null, null, compacted ? "APPLIED" : null, null, null, null, null, null, null, null, null);
-        }
+    /** Acceptance response for run control commands. */
+    public record RunCommandResponse(
+            String sessionId,
+            String runId,
+            String command,
+            boolean accepted,
+            String state) {
     }
 
-    /** Current context-window token accounting and boundary counts for one session. */
-    public record SessionContextView(
+    /** Cumulative run budget and consumption snapshot. */
+    public record RunBudgetView(
+            Integer maxModelCalls,
+            Integer maxToolCalls,
+            Long maxTotalTokens,
+            Long maxWallTimeSeconds,
+            String maxCostAmount,
+            String maxCostCurrency,
+            int usedModelCalls,
+            int usedToolCalls,
+            long usedInputTokens,
+            long usedOutputTokens,
+            long usedTotalTokens,
+            long elapsedMillis,
+            String estimatedCostAmount,
+            String estimatedCostCurrency,
+            boolean unknownUsagePresent,
+            boolean exhausted) {
+    }
+
+    /** Current context-window token accounting view. */
+    public record ContextUsageView(
             long systemTokens,
             long toolSchemaTokens,
             long responseSchemaTokens,
@@ -555,7 +371,68 @@ public final class DemoApiModels {
             int compactedMessageCount) {
     }
 
-    /** Authorized attachment metadata with a same-origin preview URL. */
+    /** Notice emitted when {@code LoopGuard} intervenes during a turn. */
+    public record LoopGuardNoticeView(
+            int turnIndex,
+            String kind,
+            String reason,
+            String action,
+            Instant at) {
+    }
+
+    /** Authoritative snapshot returned by {@code GET /api/v1/sessions/{sid}/runs/{rid}}. */
+    public record RunSnapshotView(
+            String sessionId,
+            String runId,
+            String state,
+            String phase,
+            long revision,
+            String profileId,
+            String model,
+            String streamEpoch,
+            long lastCursor,
+            int activeTurn,
+            int turnCount,
+            Instant createdAt,
+            Instant updatedAt,
+            Instant completedAt,
+            String errorCode,
+            String errorMessage,
+            RunBudgetView budget,
+            ContextUsageView contextUsage,
+            SuspensionBatchView suspension,
+            List<ChildRunView> children,
+            List<UnknownOutcomeView> unknownOutcomes,
+            StructuredOutputView output,
+            List<LoopGuardNoticeView> loopGuardNotices) {
+    }
+
+    /** Optional manual compaction request body. */
+    public record CompactRequest(
+            @Size(max = 2_000) String customInstructions,
+            @Size(max = 256) String operationKey) {
+    }
+
+    /** Manual compaction outcome view. */
+    public record CompactResponse(
+            boolean compacted,
+            String summary,
+            long tokensBefore,
+            long tokensAfter,
+            String entryId,
+            String firstKeptEntryId,
+            String reason,
+            String skipReason,
+            String trigger,
+            String strategy,
+            Boolean splitTurn,
+            Integer removedMessages,
+            Integer retainedMessages,
+            Long savedTokens,
+            Long durationMillis) {
+    }
+
+    /** Authorized attachment metadata with same-origin preview URL. */
     public record AttachmentMetaView(
             String attachmentId,
             String modality,
@@ -565,74 +442,83 @@ public final class DemoApiModels {
             String previewUrl) {
     }
 
-    /** Frozen approval batch exposed to the approval panel and SSE consumers. */
-    public record ApprovalBatchView(
-            String batchId,
-            String runId,
-            long batchVersion,
-            long expectedSessionVersion,
-            Instant serverTime,
-            List<ApprovalItemView> approvals,
-            String state) {
-        /** Backward-compatible batch projection; callers should supply durable state explicitly. */
-        public ApprovalBatchView(
-                String batchId,
-                String runId,
-                long batchVersion,
-                long expectedSessionVersion,
-                Instant serverTime,
-                List<ApprovalItemView> approvals) {
-            this(batchId, runId, batchVersion, expectedSessionVersion, serverTime, approvals, null);
-        }
+    /** Wrapper returned by {@code GET /api/v1/sessions/{sid}/runs/{rid}/suspension}. */
+    public record SuspensionStatusResponse(boolean hasOpen, SuspensionBatchView batch) {
     }
 
-    /** One frozen tool approval request with its safe projected argument summary. */
-    public record ApprovalItemView(
-            String approvalId,
+    /** Unified suspension batch covering APPROVAL, INPUT, and CHILD_WAIT items. */
+    public record SuspensionBatchView(
             String batchId,
+            String runId,
+            long revision,
+            String state,
+            Instant createdAt,
+            Instant readyAt,
+            Instant serverTime,
+            List<SuspensionItemView> items) {
+    }
+
+    /** Approval-specific payload inside a suspension item. */
+    public record ApprovalPayloadView(
             String toolCallId,
             String toolName,
-            String reason,
             Map<String, Object> argumentSummary,
-            String status,
-            Instant createdAt,
+            String reason) {
+    }
+
+    /** Interactive input payload inside a suspension item. */
+    public record InputPayloadView(
+            String title,
+            String description,
+            Map<String, Object> schema) {
+    }
+
+    /** System-managed child-wait payload inside a suspension item. */
+    public record ChildWaitPayloadView(
+            List<String> childRunIds,
+            boolean requireAll,
+            long timeoutSeconds) {
+    }
+
+    /** One item inside a unified suspension batch. */
+    public record SuspensionItemView(
+            String itemId,
+            int callIndex,
+            String intentId,
+            String kind,
+            String state,
             Instant expiresAt,
-            ApprovalResolutionView resolution) {
+            String answeredBy,
+            Instant answeredAt,
+            ApprovalPayloadView approval,
+            InputPayloadView input,
+            ChildWaitPayloadView childWait,
+            Map<String, Object> answer) {
     }
 
-    /** Recorded approval outcome and authenticated decision owner. */
-    public record ApprovalResolutionView(
-            String approvalId,
-            String decision,
-            String decidedBy,
-            String reason,
-            Instant decidedAt) {
+    /** Submission body for {@code POST /api/v1/sessions/{sid}/runs/{rid}/suspension/items/{iid}}. */
+    public record SuspensionSubmitRequest(
+            @NotBlank @Size(max = 128) String batchId,
+            @Min(0) long expectedRevision,
+            @NotBlank @Size(max = 256) String operationKey,
+            @Size(max = 32) String decision,
+            @Size(max = 500) String reason,
+            Map<String, Object> values) {
     }
 
-    /** Reconnect-safe approval status snapshot for one session. */
-    public record ApprovalStatusResponse(boolean hasPending, ApprovalBatchView batch) {
-    }
-
-    /** Single-tool approval decision with optimistic session version guard. */
-    public record ApprovalDecisionRequest(
-            @Min(0) long expectedSessionVersion,
-            @NotBlank @Pattern(regexp = "APPROVE|DENY") String decision,
-            @Size(max = 500) String reason) {
-    }
-
-    /** Approval decision acceptance with refreshed batch and run continuation metadata. */
-    public record ApprovalDecisionResponse(
+    /** Outcome returned after submitting one suspension item answer. */
+    public record SuspensionSubmitResponse(
             String runId,
             String batchId,
-            String state,
-            long batchVersion,
-            int remaining,
-            boolean resumed,
+            long revision,
+            String batchState,
+            String itemState,
+            boolean becameReady,
             String streamEpoch,
-            ApprovalBatchView batch) {
+            SuspensionBatchView batch) {
     }
 
-    /** Built-in structured-output contract descriptor and generated JSON Schema. */
+    /** Built-in structured-output contract descriptor. */
     public record OutputContractView(
             String id,
             String name,
@@ -642,10 +528,9 @@ public final class DemoApiModels {
             Map<String, Object> schema) {
     }
 
-    /** Validated structured-output projection for one run. */
+    /** Structured-output projection returned by {@code GET .../output} and run snapshots. */
     public record StructuredOutputView(
             String runId,
-            String finalEntryId,
             String contractId,
             String contractName,
             String strategyUsed,
@@ -653,38 +538,120 @@ public final class DemoApiModels {
             boolean valid,
             Map<String, Object> value,
             Map<String, Object> schema,
-            String rawJson) {
+            String rawJson,
+            List<String> violations,
+            String finalEntryId) {
     }
 
-    /** Explicit child-run delegation request scoped to a parent session and run. */
+    /** Request body for {@code POST /api/v1/sessions/{sid}/runs/{rid}/children}. */
     public record SpawnChildRequest(
-            @NotBlank @Size(max = 128) String sessionId,
             @NotBlank @Size(max = 20_000) String task,
+            @Size(max = 128) String profileId,
             @Size(max = 2_000) String backgroundSummary,
-            Boolean inheritContext) {
+            Boolean inheritContext,
+            @Size(max = 128) String outputContractId) {
     }
 
-    /** Child-run projection for collaboration cards and reconnect recovery. */
+    /** Child-run summary view. */
     public record ChildRunView(
             String childSessionId,
             String childRunId,
             String parentSessionId,
             String parentRunId,
+            String profileId,
             String title,
             String state,
-            int turns,
             String summary,
             String errorMessage,
             long durationMillis,
             Instant createdAt) {
     }
 
-    /** Aggregated Micrometer-backed observability snapshot for the Inspector metrics panel. */
+    /** Bounded wait request for {@code POST .../children/wait}. */
+    public record ChildWaitRequestBody(
+            List<String> childRunIds,
+            Boolean requireAll,
+            @Min(1) @Max(120) Integer timeoutSeconds) {
+    }
+
+    /** One awaited child outcome entry. */
+    public record ChildOutcomeView(
+            String childRunId,
+            String state,
+            String summaryText,
+            String errorMessage) {
+    }
+
+    /** Response returned by {@code POST .../children/wait}. */
+    public record ChildWaitResponse(boolean timedOut, List<ChildOutcomeView> outcomes) {
+    }
+
+    /** Request body for {@code POST .../children/{cid}/cancel}. */
+    public record ChildCancelRequest(@Size(max = 500) String reason) {
+    }
+
+    /** Response returned by {@code POST .../children/{cid}/cancel}. */
+    public record ChildCancelResponse(String childRunId, String state, boolean cancelled) {
+    }
+
+    /** Real business ledger voucher joined into {@link UnknownOutcomeView}. */
+    public record LedgerRecordView(
+            String refundId,
+            String orderId,
+            String amount,
+            String reason,
+            String executionKey,
+            Instant refundedAt) {
+    }
+
+    /** Ambiguous tool-outcome item joined with real ledger reconciliation evidence. */
+    public record UnknownOutcomeView(
+            String intentId,
+            String batchId,
+            int callIndex,
+            String toolCallId,
+            String toolName,
+            String executionKey,
+            String state,
+            long revision,
+            int attempt,
+            Map<String, Object> argumentSummary,
+            LedgerRecordView ledgerRecord,
+            String reconciliationHint) {
+    }
+
+    /** Audited resolution command for {@code POST .../outcomes/{intentId}}. */
+    public record ResolveOutcomeRequest(
+            @NotBlank @Size(max = 128) String batchId,
+            @Min(0) int callIndex,
+            @Min(0) long expectedRevision,
+            @NotBlank @Size(max = 32) String disposition,
+            @NotBlank @Size(max = 500) String reason,
+            @NotBlank @Size(max = 256) String operationKey,
+            @Size(max = 4_000) String confirmedResultText) {
+    }
+
+    /** Redacted diagnostic snapshot returned by {@code GET /api/v1/runtime/diagnostics}. */
+    public record RuntimeDiagnosticsView(
+            String version,
+            String instanceId,
+            String storeKind,
+            List<String> storeCapabilities,
+            int activeSessions,
+            int activeRuns,
+            List<Object> profiles,
+            List<Object> tools,
+            List<Object> extensions,
+            List<Object> validationIssues) {
+    }
+
+    /** Aggregated Micrometer + durable-store observability snapshot. */
     public record ObservabilitySummary(
             boolean available,
             Instant capturedAt,
             long activeRuns,
             long waitingRuns,
+            long unknownOutcomeRuns,
             long completedRuns,
             long failedRuns,
             long cancelledRuns,
@@ -698,30 +665,8 @@ public final class DemoApiModels {
             SubRunMetricsView subRuns,
             List<Long> recentLatenciesMs,
             long compactionsTotal,
-            long compactionTokensSaved) {
-        /** Backward-compatible summary omitting compaction counters. */
-        public ObservabilitySummary(
-                boolean available,
-                Instant capturedAt,
-                long activeRuns,
-                long waitingRuns,
-                long completedRuns,
-                long failedRuns,
-                long cancelledRuns,
-                long modelCalls,
-                double modelAvgLatencyMs,
-                double modelP95LatencyMs,
-                TokenMetricsView tokens,
-                ToolMetricsView tools,
-                ApprovalMetricsView approvals,
-                long outputCorrections,
-                SubRunMetricsView subRuns,
-                List<Long> recentLatenciesMs) {
-            this(
-                    available, capturedAt, activeRuns, waitingRuns, completedRuns, failedRuns,
-                    cancelledRuns, modelCalls, modelAvgLatencyMs, modelP95LatencyMs, tokens, tools,
-                    approvals, outputCorrections, subRuns, recentLatenciesMs, 0L, 0L);
-        }
+            long compactionTokensSaved,
+            String totalEstimatedCost) {
     }
 
     /** Token accounting counters grouped by usage kind. */

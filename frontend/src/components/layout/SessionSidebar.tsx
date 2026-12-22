@@ -32,6 +32,7 @@ const providerNames: Record<string, string> = {
   magpie: 'Magpie',
   openai: 'OpenAI',
   anthropic: 'Anthropic',
+  google: 'Google Gemini',
   deepseek: 'DeepSeek',
   demo: 'Demo',
 };
@@ -53,7 +54,7 @@ function sessionRunStatus(
   const runState = (session.runState ?? '').toUpperCase();
   const waiting = pendingCount > 0
     || (selected && selectedWaiting)
-    || runState === 'WAITING_APPROVAL'
+    || runState === 'SUSPENDED'
     || (Boolean(session.suspendedRunId) && !session.activeRunId && !runState);
   const running = !waiting && (Boolean(session.activeRunId) || (selected && selectedRunning));
   return { waiting, running, pendingCount };

@@ -1,19 +1,24 @@
 import type {
   AgentConfig,
-  ApprovalDecisionRequest,
-  ApprovalDecisionResponse,
-  ApprovalStatusResponse,
+  CancelChildResponse,
   Capabilities,
   ChildRun,
   CompactRequest,
   CompactionResult,
   ConfigTestResult,
   ConfigUpdate,
+  McpServerCapability,
   ObservabilitySummary,
   OperationInfo,
+  OutcomeDispositionRequest,
   OutputContract,
   ProblemDetail,
+  ProfileSummary,
   RunAccepted,
+  RunCommandRequest,
+  RunCommandResponse,
+  RunSnapshot,
+  RuntimeDiagnostics,
   SessionContextUsage,
   SessionDetail,
   SessionSummary,
@@ -22,6 +27,11 @@ import type {
   SpawnChildRequest,
   StartRunPayload,
   StructuredOutputResult,
+  SuspensionStatusResponse,
+  SuspensionSubmitRequest,
+  SuspensionSubmitResponse,
+  UnknownOutcome,
+  WaitChildrenResponse,
 } from '../types';
 import { isOutcomeUnknownError, isRetryableError } from './errorCodes.ts';
 
@@ -147,13 +157,19 @@ export function normalizeFileForTransport(file: File): File {
   }
 }
 
-/** Select JSON vs multipart without changing the existing two-step run contract. */
+/** Select JSON vs multipart without changing the Ja 1.0.0 run start contract. */
 function startRunRequest(sessionId: string, payload: StartRunPayload): Promise<RunAccepted> {
   const request: Record<string, unknown> = {};
   if (payload.text !== undefined) request.text = payload.text;
+  if (payload.profileId !== undefined && payload.profileId.trim()) request.profileId = payload.profileId.trim();
   if (payload.operationKey !== undefined) request.operationKey = payload.operationKey;
+  if (payload.mode !== undefined) request.mode = payload.mode;
   if (payload.outputContractId !== undefined) request.outputContractId = payload.outputContractId;
   if (payload.outputStrategy !== undefined) request.outputStrategy = payload.outputStrategy;
+  if (payload.temperature !== undefined) request.temperature = payload.temperature;
+  if (payload.maxTokens !== undefined) request.maxTokens = payload.maxTokens;
+  if (payload.thinkingLevel !== undefined) request.thinkingLevel = payload.thinkingLevel;
+  if (payload.drillOutcomeUnknown === true) request.drillOutcomeUnknown = true;
 
   const files = payload.files ?? [];
   const path = `/sessions/${segment(sessionId)}/runs`;
@@ -178,6 +194,11 @@ export const api = {
   }),
   testConfig: () => apiFetch<ConfigTestResult>('/config/test', { method: 'POST' }),
   getCapabilities: () => apiFetch<Capabilities>('/capabilities'),
+  getProfiles: () => apiFetch<ProfileSummary[]>('/profiles'),
+  getRuntimeDiagnostics: () => apiFetch<RuntimeDiagnostics>('/runtime/diagnostics'),
+  getMcpServers: () => apiFetch<McpServerCapability[]>('/mcp/servers'),
+  refreshMcpServer: (serverId: string) =>
+    apiFetch<McpServerCapability>(`/mcp/servers/${segment(serverId)}/refresh`, { method: 'POST' }),
   getSkill: (name: string) => apiFetch<SkillDetail>(`/skills/${segment(name)}`),
   getSessions: () => apiFetch<SessionSummary[]>('/sessions'),
   createSession: (title?: string) => apiFetch<SessionSummary>('/sessions', {
@@ -205,34 +226,57 @@ export const api = {
   createRun: (sessionId: string, text: string, operationKey: string) =>
     startRunRequest(sessionId, { text, operationKey }),
   startRun: (sessionId: string, payload: StartRunPayload) => startRunRequest(sessionId, payload),
-  steerRun: (runId: string, text: string) => apiFetch<void>(`/runs/${segment(runId)}/steer`, {
-    method: 'POST',
-    body: jsonBody({ text }),
-  }),
-  followUpRun: (runId: string, text: string) => apiFetch<void>(`/runs/${segment(runId)}/follow-up`, {
-    method: 'POST',
-    body: jsonBody({ text }),
-  }),
-  abortRun: (runId: string, reason: string) => apiFetch<void>(`/runs/${segment(runId)}/abort`, {
-    method: 'POST',
-    body: jsonBody({ reason }),
-  }),
-  getPendingApprovals: (sessionId: string) =>
-    apiFetch<ApprovalStatusResponse>(`/sessions/${segment(sessionId)}/approvals`),
-  submitApprovalDecision: (sessionId: string, approvalId: string, body: ApprovalDecisionRequest) =>
-    apiFetch<ApprovalDecisionResponse>(
-      `/sessions/${segment(sessionId)}/approvals/${segment(approvalId)}/decision`,
+  getRun: (sessionId: string, runId: string) =>
+    apiFetch<RunSnapshot>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}`),
+  sendRunCommand: (sessionId: string, runId: string, command: RunCommandRequest) =>
+    apiFetch<RunCommandResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/commands`, {
+      method: 'POST',
+      body: jsonBody(command),
+    }),
+  getSuspension: (sessionId: string, runId: string) =>
+    apiFetch<SuspensionStatusResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/suspension`),
+  submitSuspensionItem: (
+    sessionId: string,
+    runId: string,
+    itemId: string,
+    body: SuspensionSubmitRequest,
+  ) =>
+    apiFetch<SuspensionSubmitResponse>(
+      `/sessions/${segment(sessionId)}/runs/${segment(runId)}/suspension/items/${segment(itemId)}`,
       { method: 'POST', body: jsonBody(body) },
     ),
-  resumeRun: (sessionId: string, runId: string) =>
-    apiFetch<RunAccepted>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/resume`, { method: 'POST' }),
+  getUnknownOutcomes: (sessionId: string, runId: string) =>
+    apiFetch<UnknownOutcome[]>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/outcomes`),
+  resolveUnknownOutcome: (
+    sessionId: string,
+    runId: string,
+    intentId: string,
+    body: OutcomeDispositionRequest,
+  ) =>
+    apiFetch<RunSnapshot>(
+      `/sessions/${segment(sessionId)}/runs/${segment(runId)}/outcomes/${segment(intentId)}`,
+      { method: 'POST', body: jsonBody(body) },
+    ),
+  getRunOutput: (sessionId: string, runId: string) =>
+    apiFetch<StructuredOutputResult | null>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/output`),
+  listRunChildren: (sessionId: string, runId: string) =>
+    apiFetch<ChildRun[]>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children`),
+  spawnRunChild: (sessionId: string, runId: string, body: SpawnChildRequest) =>
+    apiFetch<ChildRun>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children`, {
+      method: 'POST',
+      body: jsonBody(body),
+    }),
+  waitRunChildren: (sessionId: string, runId: string, timeoutSeconds = 30, requireAll = true) =>
+    apiFetch<WaitChildrenResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children/wait`, {
+      method: 'POST',
+      body: jsonBody({ timeoutSeconds, requireAll }),
+    }),
+  cancelRunChild: (sessionId: string, runId: string, childRunId: string) =>
+    apiFetch<CancelChildResponse>(
+      `/sessions/${segment(sessionId)}/runs/${segment(runId)}/children/${segment(childRunId)}/cancel`,
+      { method: 'POST' },
+    ),
   getOutputContracts: () => apiFetch<OutputContract[]>('/output-contracts'),
-  getRunStructuredOutput: (runId: string) =>
-    apiFetch<StructuredOutputResult>(`/runs/${segment(runId)}/output`),
-  spawnChildRun: (runId: string, body: SpawnChildRequest) =>
-    apiFetch<ChildRun>(`/runs/${segment(runId)}/children`, { method: 'POST', body: jsonBody(body) }),
-  listChildRuns: (runId: string, sessionId: string) =>
-    apiFetch<ChildRun[]>(`/runs/${segment(runId)}/children?sessionId=${segment(sessionId)}`),
   getObservabilitySummary: (signal?: AbortSignal) => apiFetch<ObservabilitySummary>('/observability/summary', { signal }),
   attachmentPreviewUrl: (sessionId: string, attachmentId: string) =>
     `${API_BASE}/sessions/${segment(sessionId)}/attachments/${segment(attachmentId)}`,

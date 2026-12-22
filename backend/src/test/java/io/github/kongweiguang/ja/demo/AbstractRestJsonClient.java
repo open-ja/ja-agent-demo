@@ -14,7 +14,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
 /**
- * Shared real-HTTP JSON fixtures for integration tests; contains no test methods or mocks.
+ * Shared real-HTTP JSON fixtures for Ja 1.0 integration tests; contains no test methods or mocks.
  *
  * @author kongweiguang
  */
@@ -31,10 +31,14 @@ abstract class AbstractRestJsonClient {
         return postJson("/api/v1/sessions", body).path("sessionId").asText();
     }
 
-    /** Starts one run and returns the accepted handle. */
-    protected final JsonNode startRun(String sessionId, String text, String operationKey) {
+    /** Starts one run with an optional profile override and returns the HTTP 202 handle. */
+    protected final JsonNode startRun(
+            String sessionId, String text, String profileId, String operationKey) {
         Map<String, Object> body = new HashMap<>();
         body.put("text", text);
+        if (profileId != null) {
+            body.put("profileId", profileId);
+        }
         if (operationKey != null) {
             body.put("operationKey", operationKey);
         }
@@ -43,10 +47,17 @@ abstract class AbstractRestJsonClient {
         return accepted;
     }
 
+    /** Starts one run using the server's default profile. */
+    protected final JsonNode startRun(String sessionId, String text, String operationKey) {
+        return startRun(sessionId, text, null, operationKey);
+    }
+
     /** Performs a GET and asserts a successful JSON response. */
     protected final JsonNode getJson(String path, Object... variables) {
         ResponseEntity<JsonNode> response = rest.getForEntity(path, JsonNode.class, variables);
-        assertThat(response.getStatusCode().is2xxSuccessful()).isTrue();
+        assertThat(response.getStatusCode().is2xxSuccessful())
+                .as("GET %s returned %s: %s", path, response.getStatusCode(), response.getBody())
+                .isTrue();
         return response.getBody();
     }
 

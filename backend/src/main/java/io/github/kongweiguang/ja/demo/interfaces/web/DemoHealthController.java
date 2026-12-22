@@ -8,7 +8,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Lightweight application health adapter; Actuator separately exposes infrastructure health.
+ * Lightweight application health endpoint exposing authoritative durable run counts.
  *
  * @author kongweiguang
  */
@@ -17,12 +17,12 @@ import org.springframework.web.bind.annotation.RestController;
 public class DemoHealthController {
     private final DemoRuntimeManager manager;
 
-    /** Creates the health endpoint with the active-run owner. */
+    /** Creates the health endpoint around the shared runtime coordinator. */
     public DemoHealthController(DemoRuntimeManager manager) {
         this.manager = manager;
     }
 
-    /** Returns the frozen health shape without exposing host or database connection details. */
+    /** Returns safe runtime health including active, waiting, and unknown-outcome run counts. */
     @GetMapping("/health")
     public HealthResponse health() {
         return new HealthResponse(
@@ -30,6 +30,7 @@ public class DemoHealthController {
                 System.getProperty("java.version", "unknown"),
                 "jdbc",
                 manager.activeRunCount(),
-                manager.waitingRunCount());
+                manager.waitingRunCount(),
+                manager.unknownOutcomeRunCount());
     }
 }

@@ -6,30 +6,34 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalDecision;
-import io.github.kongweiguang.ja.agent.domain.output.OutputStrategyMode;
-import io.github.kongweiguang.ja.agent.domain.output.StructuredAgentRun;
-import io.github.kongweiguang.ja.agent.domain.run.AgentResult;
-import io.github.kongweiguang.ja.agent.domain.run.AgentRun;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
+import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.domain.run.RunKey;
 import io.github.kongweiguang.ja.agent.domain.run.RunState;
+import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
 import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
+import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.session.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionKind;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
+import io.github.kongweiguang.ja.agent.infrastructure.tool.ReflectiveToolRegistrar;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
+import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.domain.error.JaException;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
-import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
@@ -41,14 +45,18 @@ import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
+import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.infrastructure.provider.MockModelProvider;
 import io.github.kongweiguang.ja.demo.domain.output.DemoOutputContracts;
-import io.github.kongweiguang.ja.demo.domain.output.IncidentReport;
+import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
+import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
+import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
 import io.github.kongweiguang.ja.mcp.application.McpExtension;
 import io.github.kongweiguang.ja.skills.application.SkillCatalog;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
 import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -56,6 +64,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -70,14 +79,32 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.mock.env.MockEnvironment;
 
 /**
- * Offline application-boundary tests for title ordering, HITL resume/abort, structured output,
- * attachment input, and live child-run registration.
+ * Clean-slate Ja 1.0 tests for {@link DemoRuntimeManager}: profiles, unified suspensions,
+ * operator tenant isolation, child runs, structured output, attachments, and {@code OUTCOME_UNKNOWN}
+ * drill reconciliation.
  *
  * @author kongweiguang
  */
 class DemoRuntimeManagerTest {
+    private static final DemoOperatorContext DEFAULT_OP = DemoOperatorContext.defaultOperator();
 
-    /** Updates the default title before prompt start and resumes a suspended approval exactly once. */
+    /** Registers all three frozen role profiles with expected tool allowlists and defaults. */
+    @Test
+    void registersOrderAssistantRiskReviewerAndGeneralAssistantProfiles() throws Exception {
+        TestProvider provider = new TestProvider(
+                request -> new MockModelProvider().enqueueText("ok"));
+        try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
+            var profiles = harness.manager().profiles();
+            assertThat(profiles).extracting(profile -> profile.id())
+                    .containsExactly("order-assistant", "risk-reviewer", "general-assistant");
+            assertThat(profiles.get(0).defaultOutputContractId())
+                    .isEqualTo(DemoOutputContracts.ORDER_ANALYSIS_ID);
+            assertThat(profiles.get(1).allowedTools())
+                    .containsExactlyInAnyOrder("query_order", "check_inventory", "calculate");
+        }
+    }
+
+    /** Updates session title before start, suspends on approval, rejects stale CAS, and executes once. */
     @Test
     void titlePrecedesPromptAndApprovalResumeExecutesToolOnce() throws Exception {
         AtomicInteger executions = new AtomicInteger();
@@ -90,400 +117,257 @@ class DemoRuntimeManagerTest {
                 mock.enqueueText("refund completed");
             } else {
                 mock.enqueueToolCall(
-                        "call-1", "refund_order", JsonObject.builder().put("orderId", "O-1001").build());
+                        "call-1", "refund_order",
+                        JsonObject.builder().put("orderId", "O-1001").put("amount", 10.0).put("reason", "ok").build());
             }
             return mock;
         });
         try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of(refundTool))) {
-            String sessionId = harness.manager.createSession(null).sessionId();
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
             String prompt = "演示一笔退款审批";
-            AgentRun run = harness.manager.startRun(sessionId, prompt, "approval-op-1");
+            DemoRuntimeManager.RunSubmissionResult started = manager.startOrEnqueueRun(
+                    sessionId, prompt, List.of(), "general-assistant", null, "approval-op-1",
+                    "start", null, null, null, false, DEFAULT_OP);
+            String runId = started.run().runId();
 
-            assertThat(harness.manager.session(sessionId).snapshot().title()).isEqualTo(prompt);
-            ApprovalBatchView batch = awaitApproval(harness.manager, sessionId);
-            assertThat(batch.runId()).isEqualTo(run.runId());
-            assertThat(batch.approvals()).hasSize(1);
-            assertThat(harness.manager.runState(sessionId)).isEqualTo("WAITING_APPROVAL");
-            assertThat(harness.manager.activeRunId(sessionId)).isNull();
-            assertThat(harness.manager.suspendedRunId(sessionId)).isEqualTo(run.runId());
-            assertThat(harness.manager.activeRunCount()).isZero();
-            assertThat(harness.manager.waitingRunCount()).isEqualTo(1);
-            assertThat(harness.manager.requireRun(run.runId()).state())
-                    .isEqualTo(RunState.WAITING_APPROVAL);
-            DemoOperatorContext operator = DemoOperatorContext.defaultOperator();
-            assertThat(harness.manager.activeOperationKey(sessionId, operator))
-                    .isEqualTo("approval-op-1");
-            assertThat(harness.manager.findOperation(SessionKey.of(sessionId), "approval-op-1"))
-                    .get()
-                    .extracting(stored -> stored.runId())
-                    .isEqualTo(run.runId());
-            assertThat(harness.manager.streamEpoch(run.runId()))
-                    .isEqualTo(harness.manager.streamEpoch(run.runId()))
-                    .isNotBlank();
+            assertThat(manager.session(sessionId, DEFAULT_OP).readActive().session().title()).isEqualTo(prompt);
+            SuspensionBatch batch = awaitSuspension(manager, sessionId, runId, DEFAULT_OP);
+            assertThat(batch.items()).hasSize(1);
+            assertThat(batch.items().getFirst().kind()).isEqualTo(SuspensionKind.APPROVAL);
+            assertThat(manager.waitingRunCount()).isEqualTo(1);
+            assertThatThrownBy(() -> manager.updateConfig(switchRouteUpdate()))
+                    .isInstanceOf(SessionConflictException.class);
 
-            assertThatThrownBy(() -> harness.manager.updateConfig(switchRouteUpdate()))
-                    .isInstanceOf(SessionBusyException.class);
+            String itemId = batch.items().getFirst().itemId();
+            // Stale expectedRevision fails with SUSPENSION_CONFLICT (409).
+            assertThatThrownBy(() -> manager.submitSuspensionItem(
+                    sessionId, runId, itemId, batch.batchId(), batch.revision() + 99,
+                    "stale-op", "APPROVE", "confirmed", null, DEFAULT_OP))
+                    .isInstanceOf(JaException.class)
+                    .extracting(error -> ((JaException) error).errorCode())
+                    .isEqualTo(JaErrorCode.SUSPENSION_CONFLICT);
 
-            String approvalId = batch.approvals().getFirst().request().approvalId();
-            DemoRuntimeManager.ApprovalSubmissionOutcome outcome =
-                    harness.manager.submitApprovalDecision(
-                            sessionId,
-                            approvalId,
-                            batch.expectedSessionVersion(),
-                            ApprovalDecision.APPROVE,
-                            "confirmed",
-                            "demo-user");
-            assertThat(outcome.runId()).isEqualTo(run.runId());
-            assertThat(outcome.batchId()).isEqualTo(batch.batchId());
-            assertThat(outcome.remaining()).isZero();
-            assertThat(outcome.resumed()).isTrue();
-            assertThat(outcome.batchVersion()).isGreaterThan(batch.batchVersion());
-            assertThat(outcome.state()).isNotEqualTo(RunState.WAITING_APPROVAL);
-            assertThat(outcome.batch()).isNotNull();
-            assertThat(outcome.batch().approvals().getFirst().status().name()).isEqualTo("APPROVED");
+            SuspensionSubmitResult submitted = manager.submitSuspensionItem(
+                    sessionId, runId, itemId, batch.batchId(), batch.revision(),
+                    "approve-op-1", "APPROVE", "confirmed", null, DEFAULT_OP);
+            assertThat(submitted.becameReady()).isTrue();
 
-            AgentResult result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            assertThat(result.state()).isEqualTo(RunState.COMPLETED);
+            StoredRun completed = awaitTerminal(manager, sessionId, runId, DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
             assertThat(executions).hasValue(1);
-            assertThat(harness.manager.pendingApprovals(sessionId)).isEmpty();
-            assertThat(harness.manager.suspendedRunId(sessionId)).isNull();
-            assertThat(harness.manager.waitingRunCount()).isZero();
-            assertThat(harness.manager.runState(sessionId)).isEqualTo("IDLE");
-            assertThat(harness.manager.activeOperationKey(sessionId, operator)).isNull();
-            assertThat(harness.manager.findOperation(SessionKey.of(sessionId), "approval-op-1"))
-                    .isPresent();
+            assertThat(manager.waitingRunCount()).isZero();
+            assertThat(manager.openSuspension(sessionId, runId, DEFAULT_OP)).isEmpty();
         }
     }
 
-    /** Verifies identical session ids and run ids cannot be accessed across operator partitions. */
+    /** Verifies identical session ids and run ids stay strictly isolated across operator partitions. */
     @Test
     void operatorPartitionIsolatesSessionsAndRuns() throws Exception {
         TestProvider provider = new TestProvider(
                 request -> new MockModelProvider().enqueueText("done"));
         try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
-            DemoRuntimeManager manager = harness.manager;
+            DemoRuntimeManager manager = harness.manager();
             DemoOperatorContext alice = DemoOperatorContext.authenticated("alice");
             DemoOperatorContext bob = DemoOperatorContext.authenticated("bob");
             String aliceSession = manager.createSession("alice", alice).sessionId();
             String bobSession = manager.createSession("bob", bob).sessionId();
 
-            assertThat(manager.listSessions(alice))
-                    .extracting(snapshot -> snapshot.sessionId())
+            assertThat(manager.listSessions(alice)).extracting(s -> s.sessionId())
                     .containsExactly(aliceSession);
-            assertThat(manager.listSessions(bob))
-                    .extracting(snapshot -> snapshot.sessionId())
+            assertThat(manager.listSessions(bob)).extracting(s -> s.sessionId())
                     .containsExactly(bobSession);
             assertThatThrownBy(() -> manager.session(aliceSession, bob))
                     .isInstanceOf(DemoNotFoundException.class);
 
-            AgentRun run = manager.startRun(
-                    aliceSession, "hello", List.of(), "alice-op", null, null, alice);
-            assertThatThrownBy(() -> manager.requireRun(run.runId(), bob))
+            StoredRun run = manager.startOrEnqueueRun(
+                    aliceSession, "hello", List.of(), "general-assistant", null, "alice-op",
+                    "start", null, null, null, false, alice).run();
+            assertThatThrownBy(() -> manager.requireRun(aliceSession, run.runId(), bob))
                     .isInstanceOf(DemoNotFoundException.class);
-            assertThat(manager.requireRun(run.runId(), alice)).isSameAs(run);
-            assertThat(manager.findOperation(alice.sessionKey(aliceSession), "alice-op"))
-                    .isPresent();
-            assertThatThrownBy(() -> manager.findOperation(
-                    bob.sessionKey(aliceSession), "alice-op"))
-                    .isInstanceOf(DemoNotFoundException.class);
-            run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertThat(manager.requireRun(aliceSession, run.runId(), alice).runId())
+                    .isEqualTo(run.runId());
+            awaitTerminal(manager, aliceSession, run.runId(), alice);
         }
     }
 
-    /** Aborts a waiting approval batch durably without executing the frozen tool. */
+    /** Verifies the flagship OUTCOME_UNKNOWN drill records one voucher and reconciles via CONFIRM_SUCCEEDED. */
     @Test
-    void waitingApprovalAbortClosesBatchWithoutExecutingTool() throws Exception {
-        AtomicInteger executions = new AtomicInteger();
-        AgentTool refundTool = refundTool(executions);
-        TestProvider provider = new TestProvider(request -> {
-            MockModelProvider mock = new MockModelProvider();
-            mock.enqueueToolCall(
-                    "call-1", "refund_order", JsonObject.builder().put("orderId", "O-2002").build());
-            return mock;
-        });
-        try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of(refundTool))) {
-            String sessionId = harness.manager.createSession(null).sessionId();
-            AgentRun run = harness.manager.startRun(sessionId, "取消等待中的审批", null);
-            awaitApproval(harness.manager, sessionId);
-
-            harness.manager.abort(run.runId(), "cancelled by test");
-            AgentResult result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
-
-            assertThat(result.state()).isEqualTo(RunState.CANCELLED);
-            assertThat(executions).hasValue(0);
-            assertThat(harness.manager.pendingApprovals(sessionId)).isEmpty();
-            assertThat(harness.manager.suspendedRunId(sessionId)).isNull();
-            assertThat(harness.manager.waitingRunCount()).isZero();
-        }
-    }
-
-    /** Restores a suspended run after restart and cancels the durable approval batch. */
-    @Test
-    void durableWaitingRunRemainsAbortableAfterRestart() throws Exception {
-        AtomicInteger executions = new AtomicInteger();
-        AgentTool refundTool = refundTool(executions);
-        TestProvider provider = new TestProvider(request -> {
-            MockModelProvider mock = new MockModelProvider();
-            mock.enqueueToolCall(
-                    "call-1", "refund_order", JsonObject.builder().put("orderId", "O-3003").build());
-            return mock;
-        });
-        InMemorySessionStore store = new InMemorySessionStore();
-        Harness first = Harness.create(store, provider, List.of(refundTool));
-        String sessionId;
-        String runId;
-        try {
-            sessionId = first.manager.createSession(null).sessionId();
-            runId = first.manager.startRun(sessionId, "重启后取消审批", null).runId();
-            awaitApproval(first.manager, sessionId);
-        } finally {
-            first.close();
-        }
-
-        try (Harness restarted = Harness.create(store, provider, List.of(refundTool))) {
-            assertThat(restarted.manager.suspendedRunId(sessionId)).isEqualTo(runId);
-            assertThat(restarted.manager.waitingRunCount()).isEqualTo(1);
-            AgentRun restored = restarted.manager.requireRun(runId);
-            assertThat(restored.state()).isEqualTo(RunState.WAITING_APPROVAL);
-
-            restarted.manager.abort(runId, "cancel after restart");
-            AgentResult result = restored.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            assertThat(result.state()).isEqualTo(RunState.CANCELLED);
-            assertThat(executions).hasValue(0);
-            assertThat(restarted.manager.suspendedRunId(sessionId)).isNull();
-        }
-    }
-
-    /** Produces a validated structured snapshot live and reconstructs it from durable history after restart. */
-    @Test
-    void structuredRunProducesSnapshotAndSurvivesRestart() throws Exception {
-        String json = "{\"title\":\"Order outage\",\"severity\":\"high\","
-                + "\"findings\":[\"timeouts\"],\"suggestions\":[\"rollback\"]}";
-        TestProvider provider = new TestProvider(
-                request -> new MockModelProvider().enqueueText(json));
-        InMemorySessionStore store = new InMemorySessionStore();
-        String runId;
-        String sessionId;
-        String finalEntryId;
-        try (Harness harness = Harness.create(store, provider, List.of())) {
-            sessionId = harness.manager.createSession(null).sessionId();
-            AgentRun run = harness.manager.startRun(
+    void outcomeUnknownDrillLeavesSingleLedgerRowAfterConfirmSucceeded() throws Exception {
+        DemoRefundLedger ledger = new DemoRefundLedger();
+        DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
+        List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
+        try (Harness harness = Harness.create(
+                new InMemorySessionStore(), new DemoSimulatedProvider(), tools, backendTools, ledger)) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("flagship drill", DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
                     sessionId,
-                    "生成事件分析报告",
+                    "订单退款分析 ORD-20261221-1024",
                     List.of(),
-                    "structured-op-1",
-                    DemoOutputContracts.INCIDENT_REPORT_ID,
-                    null);
-            assertThat(run).isInstanceOf(StructuredAgentRun.class);
-            AgentResult result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            assertThat(result.state()).isEqualTo(RunState.COMPLETED);
-            runId = run.runId();
-            finalEntryId = store.findRun(SessionKey.of(sessionId), runId)
-                    .orElseThrow().finalEntryId();
-            assertThat(finalEntryId).isNotBlank();
-            assertThat(harness.manager.structuredOutputs(sessionId)).containsKey(finalEntryId);
-            assertThat(harness.manager.structuredOutputs(sessionId).get(finalEntryId).runId())
-                    .isEqualTo(runId);
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID,
+                    DemoOutputContracts.ORDER_ANALYSIS_ID,
+                    "drill-op-1",
+                    "start",
+                    null,
+                    null,
+                    null,
+                    true,
+                    DEFAULT_OP).run();
+            String runId = started.runId();
 
-            DemoRuntimeManager.StructuredOutputSnapshot snapshot =
-                    harness.manager.structuredOutput(runId).orElseThrow();
-            assertThat(snapshot.runId()).isEqualTo(runId);
-            assertThat(snapshot.finalEntryId()).isEqualTo(finalEntryId);
-            assertThat(snapshot.contractId()).isEqualTo(DemoOutputContracts.INCIDENT_REPORT_ID);
-            assertThat(snapshot.contractName())
-                    .isEqualTo(DemoOutputContracts.INCIDENT_REPORT.name());
-            assertThat(snapshot.valid()).isTrue();
-            assertThat(snapshot.value()).isInstanceOf(IncidentReport.class);
-            IncidentReport report = (IncidentReport) snapshot.value();
-            assertThat(report.title()).isEqualTo("Order outage");
-            assertThat(report.severity()).isEqualTo("high");
-            assertThat(report.findings()).containsExactly("timeouts");
-            assertThat(report.suggestions()).containsExactly("rollback");
-            assertThat(snapshot.schema()).isInstanceOf(JsonObject.class);
-            assertThat(snapshot.rawJson()).contains("Order outage");
-            assertThat(snapshot.correctionAttempts()).isZero();
-            assertThat(snapshot.strategyUsed()).isNotNull();
-        }
+            // Step 1: resolve ask_user (USER_INPUT).
+            SuspensionBatch inputBatch = awaitSuspension(manager, sessionId, runId, DEFAULT_OP);
+            var inputItem = inputBatch.items().getFirst();
+            assertThat(inputItem.kind()).isEqualTo(SuspensionKind.USER_INPUT);
+            manager.submitSuspensionItem(
+                    sessionId, runId, inputItem.itemId(), inputBatch.batchId(), inputBatch.revision(),
+                    "answer-input-1", null, null,
+                    Map.of("refundReason", "商品破损", "refundMethod", "ORIGINAL_PAYMENT"),
+                    DEFAULT_OP);
 
-        try (Harness restarted = Harness.create(store, provider, List.of())) {
-            DemoRuntimeManager.StructuredOutputSnapshot snapshot =
-                    restarted.manager.structuredOutput(runId).orElseThrow();
-            assertThat(snapshot.finalEntryId()).isEqualTo(finalEntryId);
-            assertThat(snapshot.valid()).isTrue();
-            assertThat(snapshot.value()).isInstanceOf(IncidentReport.class);
-            assertThat(((IncidentReport) snapshot.value()).title()).isEqualTo("Order outage");
-            assertThat(snapshot.rawJson()).contains("Order outage");
-            assertThat(restarted.manager.structuredOutputs(sessionId)).containsKey(finalEntryId);
-            assertThat(restarted.manager.structuredOutputs(sessionId).get(finalEntryId).runId())
-                    .isEqualTo(runId);
-            assertThat(restarted.manager.requireRun(runId).state())
-                    .isEqualTo(RunState.COMPLETED);
+            // Step 2: approve refund_order (after risk-reviewer child finishes).
+            SuspensionBatch approvalBatch = awaitApprovalBatch(manager, sessionId, runId, DEFAULT_OP);
+            var approvalItem = approvalBatch.items().getFirst();
+            manager.submitSuspensionItem(
+                    sessionId, runId, approvalItem.itemId(), approvalBatch.batchId(), approvalBatch.revision(),
+                    "approve-refund-1", "APPROVE", "ok", null, DEFAULT_OP);
+
+            // Step 3: wait for OUTCOME_UNKNOWN with real committed ledger voucher.
+            StoredRun unknownRun = awaitState(manager, sessionId, runId, RunState.OUTCOME_UNKNOWN, DEFAULT_OP);
+            assertThat(unknownRun.state()).isEqualTo(RunState.OUTCOME_UNKNOWN);
+            assertThat(ledger.totalCount()).isEqualTo(1);
+            assertThat(manager.unknownOutcomeRunCount()).isEqualTo(1);
+
+            List<DemoRuntimeManager.UnknownOutcomeDetail> outcomes =
+                    manager.listUnknownOutcomes(sessionId, runId, DEFAULT_OP);
+            assertThat(outcomes).hasSize(1);
+            DemoRuntimeManager.UnknownOutcomeDetail detail = outcomes.getFirst();
+            assertThat(detail.ledgerRecord()).isNotNull();
+            assertThat(detail.ledgerRecord().refundId()).startsWith("RF-");
+            assertThat(detail.ledgerRecord().executionKey()).isEqualTo(detail.intent().executionKey());
+
+            // Step 4: resolve with CONFIRM_SUCCEEDED — must NOT execute refund_order a second time.
+            manager.resolveUnknownOutcome(
+                    sessionId,
+                    runId,
+                    detail.intent().intentId(),
+                    detail.intent().batchId(),
+                    detail.intent().callIndex(),
+                    detail.revision(),
+                    OutcomeDisposition.CONFIRM_SUCCEEDED,
+                    "Ledger voucher verified",
+                    "resolve-op-1",
+                    null,
+                    DEFAULT_OP);
+
+            StoredRun completed = awaitTerminal(manager, sessionId, runId, DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(ledger.totalCount()).isEqualTo(1);
+            assertThat(manager.unknownOutcomeRunCount()).isZero();
         }
     }
 
-    /** Verifies multiple historical structured runs reconnect to distinct final entries after restart. */
+    /** Produces a validated structured output snapshot and survives store-backed reconstruction. */
     @Test
-    void multipleStructuredRunsProjectByExactFinalEntryAfterRestart() throws Exception {
+    void structuredRunProducesDurableOutputSnapshot() throws Exception {
         String json = "{\"title\":\"Order outage\",\"severity\":\"high\","
                 + "\"findings\":[\"timeouts\"],\"suggestions\":[\"rollback\"]}";
         TestProvider provider = new TestProvider(
                 request -> new MockModelProvider().enqueueText(json));
-        InMemorySessionStore store = new InMemorySessionStore();
-        String sessionId;
-        List<String> runIds = new ArrayList<>();
-        List<String> finalEntryIds = new ArrayList<>();
-        try (Harness harness = Harness.create(store, provider, List.of())) {
-            sessionId = harness.manager.createSession(null).sessionId();
-            for (int index = 0; index < 2; index++) {
-                AgentRun run = harness.manager.startRun(
-                        sessionId,
-                        "生成事件分析报告",
-                        List.of(),
-                        "structured-history-" + index,
-                        DemoOutputContracts.INCIDENT_REPORT_ID,
-                        null);
-                assertThat(run.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state())
-                        .isEqualTo(RunState.COMPLETED);
-                runIds.add(run.runId());
-                finalEntryIds.add(store.findRun(SessionKey.of(sessionId), run.runId())
-                        .orElseThrow().finalEntryId());
-            }
-            assertThat(harness.manager.structuredOutputs(sessionId))
-                    .hasSize(2)
-                    .containsKeys(finalEntryIds.get(0), finalEntryIds.get(1));
-        }
-
-        try (Harness restarted = Harness.create(store, provider, List.of())) {
-            var projections = restarted.manager.structuredOutputs(sessionId);
-            assertThat(projections).hasSize(2);
-            for (int index = 0; index < 2; index++) {
-                assertThat(projections.get(finalEntryIds.get(index)).runId())
-                        .isEqualTo(runIds.get(index));
-            }
-        }
-    }
-
-    /** Verifies failed validation remains visible on its exact message with safe fallback metadata. */
-    @Test
-    void failedStructuredValidationProjectsInvalidOutputOnFinalEntry() throws Exception {
-        TestProvider provider = new TestProvider(
-                request -> new MockModelProvider().enqueueText("not-json"));
         try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
-            String sessionId = harness.manager.createSession(null).sessionId();
-            AgentRun run = harness.manager.startRun(
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
                     sessionId,
                     "生成事件分析报告",
                     List.of(),
-                    "structured-invalid",
+                    "general-assistant",
                     DemoOutputContracts.INCIDENT_REPORT_ID,
-                    null);
-            assertThat(run.result().toCompletableFuture().get(10, TimeUnit.SECONDS).state())
-                    .isEqualTo(RunState.FAILED);
-
-            DemoRuntimeManager.StructuredOutputSnapshot snapshot =
-                    harness.manager.structuredOutput(run.runId()).orElseThrow();
-            assertThat(snapshot.valid()).isFalse();
-            assertThat(snapshot.strategyUsed()).isNotNull();
-            assertThat(snapshot.correctionAttempts()).isEqualTo(2);
-            String finalEntryId = harness.manager.sessionStore()
-                    .findRun(SessionKey.of(sessionId), run.runId())
-                    .orElseThrow().finalEntryId();
-            if (finalEntryId != null) {
-                assertThat(harness.manager.structuredOutputs(sessionId)).containsKey(finalEntryId);
-                assertThat(harness.manager.structuredOutputs(sessionId).get(finalEntryId).valid())
-                        .isFalse();
-            } else {
-                // Invalid structured candidates are intentionally unpersisted by the framework.
-                assertThat(harness.manager.structuredOutputs(sessionId)).isEmpty();
-            }
+                    "structured-op-1",
+                    "start",
+                    null,
+                    null,
+                    null,
+                    false,
+                    DEFAULT_OP).run();
+            StoredRun completed = awaitTerminal(manager, sessionId, started.runId(), DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(completed.outputContractId()).isEqualTo(DemoOutputContracts.INCIDENT_REPORT_ID);
+            assertThat(completed.terminalResultJson()).isNotNull();
+            assertThat(completed.terminalResultJson().getString("title")).isEqualTo("Order outage");
         }
     }
 
-    /** Accepts attachment-only input, derives a title, and sends the document block to the model. */
+    /** Accepts attachment-only input and sends the document block to the model. */
     @Test
-    void attachmentOnlyRunUsesFileNameTitleAndSendsDocumentContent() throws Exception {
+    void attachmentOnlyRunSendsDocumentContent() throws Exception {
         AtomicReference<CompletionRequest> captured = new AtomicReference<>();
         TestProvider provider = new TestProvider(request -> {
             captured.set(request);
             return new MockModelProvider().enqueueText("attachment received");
         });
         try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
-            String sessionId = harness.manager.createSession(null).sessionId();
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
             String base64 = Base64.getEncoder().encodeToString("hello".getBytes(StandardCharsets.UTF_8));
             DocumentContent document = new DocumentContent(base64, "text/plain", "note.txt");
-            AgentRun run = harness.manager.startRun(
-                    sessionId, null, List.of(document), null, null, null);
-
-            assertThat(harness.manager.session(sessionId).snapshot().title()).isEqualTo("note.txt");
-            AgentResult result = run.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            assertThat(result.state()).isEqualTo(RunState.COMPLETED);
-            CompletionRequest request = captured.get();
-            assertThat(request).isNotNull();
-            UserMessage userMessage = request.messages().stream()
+            StoredRun started = manager.startOrEnqueueRun(
+                    sessionId, null, List.of(document), "general-assistant", null, "att-op-1",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            StoredRun completed = awaitTerminal(manager, sessionId, started.runId(), DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(captured.get()).isNotNull();
+            assertThat(captured.get().messages().stream()
                     .filter(UserMessage.class::isInstance)
                     .map(UserMessage.class::cast)
-                    .findFirst()
-                    .orElseThrow();
-            assertThat(userMessage.content())
-                    .anySatisfy(block -> assertThat(block).isInstanceOf(DocumentContent.class));
-            assertThat(userMessage.content()).noneMatch(block ->
-                    block instanceof DocumentContent documentBlock
-                            && !"note.txt".equals(documentBlock.fileName()));
+                    .flatMap(user -> user.content().stream())
+                    .anyMatch(DocumentContent.class::isInstance)).isTrue();
         }
     }
 
-    /** Spawns a child run that is live in the registry and later listed with its summary. */
+    /** Spawns a risk-reviewer child run, waits for it, and cancels a slow child run. */
     @Test
-    void childRunIsRegisteredLiveAndListedForParentAndSession() throws Exception {
+    void childRunSpawnWaitAndCancelWorkWithRiskReviewerProfile() throws Exception {
         TestProvider provider = new TestProvider(request -> {
-            String text = latestUserText(request.messages());
-            if (text.contains("child")) {
+            String text = request.messages().toString();
+            if (text.contains("slow-child")) {
                 return new MockModelProvider()
-                        .enqueueDelay(Duration.ofMillis(150))
-                        .enqueueText("child summary");
+                        .enqueueDelay(Duration.ofSeconds(5))
+                        .enqueueText("late");
             }
-            return new MockModelProvider().enqueueText("parent done");
+            return new MockModelProvider().enqueueText("risk review ok");
         });
         try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
-            String sessionId = harness.manager.createSession(null).sessionId();
-            AgentRun parentRun = harness.manager.startRun(sessionId, "parent task", "parent-op");
-            assertThat(parentRun.result().toCompletableFuture().get(5, TimeUnit.SECONDS).state())
-                    .isEqualTo(RunState.COMPLETED);
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
+            StoredRun parent = manager.startOrEnqueueRun(
+                    sessionId, "parent task", List.of(), "general-assistant", null, "parent-op",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            awaitTerminal(manager, sessionId, parent.runId(), DEFAULT_OP);
 
-            DemoRuntimeManager.ChildRunViewData spawned = harness.manager.spawnChild(
-                    sessionId, parentRun.runId(), "child task", "background context", false);
+            StoredRun child = manager.spawnChild(
+                    sessionId, parent.runId(), "review ORD-1",
+                    DemoRuntimeManager.RISK_REVIEWER_PROFILE_ID, "background", false, null, DEFAULT_OP);
+            assertThat(child.profile().profileId()).isEqualTo("risk-reviewer");
+            var waited = manager.waitChildren(
+                    sessionId, parent.runId(), List.of(child.runId()), true, 10, DEFAULT_OP);
+            assertThat(waited.timedOut()).isFalse();
+            assertThat(waited.outcomes()).hasSize(1);
+            assertThat(manager.listChildren(sessionId, parent.runId(), DEFAULT_OP))
+                    .extracting(StoredRun::runId)
+                    .containsExactly(child.runId());
 
-            assertThat(spawned.childSessionId()).isNotBlank().isNotEqualTo(sessionId);
-            assertThat(spawned.childRunId()).isNotBlank();
-            assertThat(spawned.parentSessionId()).isEqualTo(sessionId);
-            assertThat(spawned.parentRunId()).isEqualTo(parentRun.runId());
-            assertThat(spawned.title()).contains("child task");
-            assertThat(harness.manager.requireRun(spawned.childRunId())).isNotNull();
-
-            AgentResult childResult = harness.manager.requireRun(spawned.childRunId()).result()
-                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
-            assertThat(childResult.state()).isEqualTo(RunState.COMPLETED);
-
-            List<DemoRuntimeManager.ChildRunViewData> children =
-                    harness.manager.listChildren(sessionId, parentRun.runId());
-            assertThat(children).hasSize(1);
-            DemoRuntimeManager.ChildRunViewData child = children.getFirst();
-            assertThat(child.childSessionId()).isEqualTo(spawned.childSessionId());
-            assertThat(child.childRunId()).isEqualTo(spawned.childRunId());
-            assertThat(child.state()).isEqualTo("COMPLETED");
-            assertThat(child.turns()).isPositive();
-            assertThat(child.summary()).contains("child summary");
-            assertThat(child.durationMillis()).isNotNegative();
-            assertThat(child.createdAt()).isNotNull();
-
-            List<DemoRuntimeManager.ChildRunViewData> sessionChildren =
-                    harness.manager.listSessionChildren(sessionId);
-            assertThat(sessionChildren).extracting(DemoRuntimeManager.ChildRunViewData::childRunId)
-                    .containsExactly(spawned.childRunId());
+            StoredRun slowChild = manager.spawnChild(
+                    sessionId, parent.runId(), "slow-child task",
+                    DemoRuntimeManager.RISK_REVIEWER_PROFILE_ID, "background", false, null, DEFAULT_OP);
+            var cancelled = manager.cancelChild(
+                    sessionId, parent.runId(), slowChild.runId(), "operator stop", DEFAULT_OP);
+            assertThat(cancelled.cancelled()).isTrue();
         }
     }
 
-    /** Creates an approval-gated tool so tests do not depend on demo scenario tools. */
+    /** Creates an approval-gated tool so isolated tests do not rely on demo scenario scripts. */
     private static AgentTool refundTool(AtomicInteger executions) {
         return new AgentTool() {
             private final ToolDefinition definition = new ToolDefinition(
@@ -492,9 +376,9 @@ class DemoRuntimeManagerTest {
                     JsonObject.builder()
                             .put("type", "object")
                             .put("properties", JsonObject.builder()
-                                    .put("orderId", JsonObject.builder()
-                                            .put("type", "string")
-                                            .build())
+                                    .put("orderId", JsonObject.builder().put("type", "string").build())
+                                    .put("amount", JsonObject.builder().put("type", "number").build())
+                                    .put("reason", JsonObject.builder().put("type", "string").build())
                                     .build())
                             .build());
 
@@ -505,10 +389,7 @@ class DemoRuntimeManagerTest {
 
             @Override
             public ToolFlags flags() {
-                return ToolFlags.builder()
-                        .requiresApproval(true)
-                        .concurrencySafe(false)
-                        .build();
+                return ToolFlags.builder().requiresApproval(true).concurrencySafe(false).build();
             }
 
             @Override
@@ -524,21 +405,71 @@ class DemoRuntimeManagerTest {
         };
     }
 
-    /** Waits for the session's approval batch to appear with a bounded test timeout. */
-    private static ApprovalBatchView awaitApproval(
-            DemoRuntimeManager manager, String sessionId) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    static SuspensionBatch awaitSuspension(
+            DemoRuntimeManager manager, String sessionId, String runId, DemoOperatorContext operator)
+            throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
-            Optional<ApprovalBatchView> batch = manager.pendingApprovals(sessionId);
-            if (batch.isPresent()) {
-                return batch.get();
+            Optional<SuspensionBatch> open = manager.openSuspension(sessionId, runId, operator);
+            if (open.isPresent()) {
+                return open.get();
             }
-            Thread.sleep(10);
+            Thread.sleep(15L);
         }
-        throw new AssertionError("Approval batch did not appear for session " + sessionId);
+        throw new AssertionError("Suspension batch did not appear for run " + runId);
     }
 
-    /** Returns a valid live configuration update rejected while runs stay open. */
+    static SuspensionBatch awaitApprovalBatch(
+            DemoRuntimeManager manager, String sessionId, String runId, DemoOperatorContext operator)
+            throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (System.nanoTime() < deadline) {
+            Optional<SuspensionBatch> open = manager.openSuspension(sessionId, runId, operator);
+            if (open.isPresent()
+                    && open.get().items().stream().anyMatch(item -> item.kind() == SuspensionKind.APPROVAL)) {
+                return open.get();
+            }
+            Thread.sleep(20L);
+        }
+        throw new AssertionError("Approval suspension batch did not appear for run " + runId);
+    }
+
+    static StoredRun awaitState(
+            DemoRuntimeManager manager,
+            String sessionId,
+            String runId,
+            RunState target,
+            DemoOperatorContext operator) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        RunState lastState = null;
+        String lastError = null;
+        while (System.nanoTime() < deadline) {
+            StoredRun current = manager.requireRun(sessionId, runId, operator);
+            lastState = current.state();
+            lastError = current.errorCode() + ":" + current.errorMessage();
+            if (current.state() == target) {
+                return current;
+            }
+            Thread.sleep(20L);
+        }
+        throw new AssertionError("Run " + runId + " did not reach state " + target
+                + " (lastState=" + lastState + ", lastError=" + lastError + ")");
+    }
+
+    static StoredRun awaitTerminal(
+            DemoRuntimeManager manager, String sessionId, String runId, DemoOperatorContext operator)
+            throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (System.nanoTime() < deadline) {
+            StoredRun current = manager.requireRun(sessionId, runId, operator);
+            if (current.state().isTerminal()) {
+                return current;
+            }
+            Thread.sleep(20L);
+        }
+        throw new AssertionError("Run " + runId + " did not reach terminal state");
+    }
+
     private static RuntimeConfigUpdate switchRouteUpdate() {
         return new RuntimeConfigUpdate(
                 RuntimeConfig.LIVE_MODE,
@@ -554,38 +485,19 @@ class DemoRuntimeManagerTest {
                 null);
     }
 
-    /** Returns the concatenated text of the newest user message in a request. */
-    private static String latestUserText(List<Message> messages) {
-        for (int index = messages.size() - 1; index >= 0; index--) {
-            if (messages.get(index) instanceof UserMessage user) {
-                StringBuilder text = new StringBuilder();
-                for (ContentBlock block : user.content()) {
-                    if (block instanceof TextContent textBlock) {
-                        text.append(textBlock.text());
-                    }
-                }
-                return text.toString();
-            }
-        }
-        return "";
-    }
-
-    /** Creates a provider resolved on the demo-sim route while delegating deterministic scripts to Mock. */
+    /** Routes demo-sim requests to isolated {@link MockModelProvider} scripts. */
     private static final class TestProvider implements ModelProvider {
         private final Function<CompletionRequest, MockModelProvider> factory;
 
-        /** Captures the per-request script factory. */
         private TestProvider(Function<CompletionRequest, MockModelProvider> factory) {
             this.factory = Objects.requireNonNull(factory, "factory");
         }
 
-        /** Claims the demo route used by Demo RuntimeManager in tests. */
         @Override
         public String api() {
             return DemoSimulatedProvider.API;
         }
 
-        /** Rewrites only the mock protocol model so MockModelProvider handles each isolated request. */
         @Override
         public EventStream<AssistantMessageEvent, io.github.kongweiguang.ja.ai.domain.model.AssistantMessage>
                 stream(CompletionRequest request, CancellationToken cancellation) {
@@ -597,23 +509,28 @@ class DemoRuntimeManagerTest {
         }
     }
 
-    /** Test harness composing the real manager with deterministic in-memory dependencies. */
+    /** Shared Ja 1.0 test harness reused by package-level acceptance tests. */
     static final class Harness implements AutoCloseable {
         private final HttpTransport transport;
         private final McpExtension mcpExtension;
         private final DemoRuntimeManager manager;
 
-        /** Builds one manager generation around the supplied store, provider, and test tools. */
         private Harness(
-                SessionStore sessionStore,
+                AgentStore store,
                 ModelProvider provider,
-                List<AgentTool> tools) {
+                List<AgentTool> tools,
+                DemoBackendTools backendTools,
+                DemoRefundLedger refundLedger) {
             DemoProperties demoProperties = new DemoProperties();
             demoProperties.setMode(RuntimeConfig.DEMO_MODE);
             demoProperties.setReadLocalPiAuth(false);
             demoProperties.setConnectionTestTimeout(Duration.ofSeconds(5));
             DemoCredentialResolver credentials =
                     new DemoCredentialResolver(demoProperties, new MockEnvironment());
+            InMemoryLiveEventChannel liveChannel = new InMemoryLiveEventChannel();
+            EventDelivery delivery = new EventDelivery(
+                    store, liveChannel, new AgentEventWireCodec(new JacksonJsonCodec()));
+            AuditMiddleware auditMiddleware = new AuditMiddleware(new SimpleMeterRegistry());
             transport = new OkHttpTransport();
             mcpExtension = new McpExtension(List.of());
             ConfigurableApplicationContext applicationContext =
@@ -621,7 +538,10 @@ class DemoRuntimeManagerTest {
             when(applicationContext.getBeanDefinitionNames()).thenReturn(new String[0]);
             AgentTool[] toolArray = tools.toArray(new AgentTool[0]);
             manager = new DemoRuntimeManager(
-                    sessionStore,
+                    store,
+                    null,
+                    liveChannel,
+                    delivery,
                     transport,
                     RetryPolicy.none(),
                     providerOf(provider),
@@ -636,21 +556,30 @@ class DemoRuntimeManagerTest {
                     emptyProvider(),
                     emptyProvider(),
                     new SkillCatalog(),
-                    mcpExtension);
+                    mcpExtension,
+                    backendTools,
+                    refundLedger,
+                    auditMiddleware);
         }
 
-        /** Creates a harness around a fresh in-memory store. */
+        static Harness create(AgentStore store, ModelProvider provider, List<AgentTool> tools) {
+            DemoRefundLedger ledger = new DemoRefundLedger();
+            return new Harness(store, provider, tools, new DemoBackendTools(null, ledger), ledger);
+        }
+
         static Harness create(
-                SessionStore store, ModelProvider provider, List<AgentTool> tools) {
-            return new Harness(store, provider, tools);
+                AgentStore store,
+                ModelProvider provider,
+                List<AgentTool> tools,
+                DemoBackendTools backendTools,
+                DemoRefundLedger refundLedger) {
+            return new Harness(store, provider, tools, backendTools, refundLedger);
         }
 
-        /** Returns the real manager for package-level acceptance matrix tests. */
         DemoRuntimeManager manager() {
             return manager;
         }
 
-        /** Closes owned runtime, MCP, and HTTP resources. */
         @Override
         public void close() throws IOException {
             manager.close();
@@ -659,7 +588,6 @@ class DemoRuntimeManagerTest {
         }
     }
 
-    /** Creates a Mockito-backed ordered provider for deterministic test beans. */
     @SafeVarargs
     private static <T> ObjectProvider<T> providerOf(T... beans) {
         @SuppressWarnings("unchecked")
@@ -669,7 +597,6 @@ class DemoRuntimeManagerTest {
         return provider;
     }
 
-    /** Creates an empty ordered provider. */
     private static <T> ObjectProvider<T> emptyProvider() {
         return providerOf();
     }

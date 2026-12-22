@@ -120,7 +120,7 @@ test('epoch mismatch on first payload resets cursor to 0 and notifies', async ()
   ]);
 
   // After suspend + resume with the new epoch, afterSequence must be 0 (cursor was reset).
-  stream.options.onEvent('run_suspended', { type: 'run_suspended', sequence: 1, streamEpoch: 'epoch-new' });
+  stream.options.onEvent('run.suspended', { type: 'run.suspended', sequence: 1, streamEpoch: 'epoch-new' });
   stream.resolve('suspended');
   await flush(8);
 

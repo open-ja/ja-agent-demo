@@ -18,7 +18,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
-import type { AttachmentMeta, ChatMessage, ChildRun, ComposerMode, InspectorTab } from '../../types';
+import type { AttachmentMeta, ChatMessage, ChildRun, ComposerMode, InspectorTab, ToolCall, UnknownOutcome } from '../../types';
 import { resolveAttachmentPolicy } from '../../lib/attachmentValidation';
 import { splitAtLatestCompactionBoundary } from '../../lib/contextBudget';
 import { cn } from '../../lib/utils';
@@ -32,7 +32,10 @@ import { MessageItem } from './MessageItem';
 import { Composer } from './Composer';
 import { AttachmentDropZone } from './AttachmentDropZone';
 import { AttachmentPreview } from './AttachmentPreview';
-import { ApprovalBatchCard } from './ApprovalBatchCard';
+import { SuspensionCard } from './SuspensionCard';
+import { RunBudgetIndicator } from './RunBudgetIndicator';
+import { LoopGuardNotice } from './LoopGuardNotice';
+import { OutcomeRecoveryDrawer } from './OutcomeRecoveryDrawer';
 import { ChildRunList } from './ChildRunList';
 import { SpawnChildDialog } from './SpawnChildDialog';
 
@@ -69,17 +72,24 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     detailLoading,
     detailError,
     config,
+    profiles,
     isRunning,
     isWaitingApproval,
     isCompacting,
     compacting,
     activeRunId,
     suspendedRunId,
+    runBudget,
+    suspension,
+    unknownOutcomes,
+    loopGuardNotices,
+    streamGap,
     pendingApproval,
     connection,
     submit,
-    submitApprovalDecision,
-    resumeApprovalRun,
+    submitSuspensionItem,
+    resolveUnknownOutcome,
+    manualResync,
     refreshApprovals,
     abortRun,
     branchTo,
@@ -89,12 +99,16 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     attachments,
     children,
     spawnChild,
+    waitChildren,
+    cancelChild,
     selectSession,
   } = useStudio();
   const { theme, toggleTheme } = useTheme();
   const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
   const [submitting, setSubmitting] = useState(false);
   const [spawnOpen, setSpawnOpen] = useState(false);
+  const [resyncing, setResyncing] = useState(false);
+  const [activeOutcome, setActiveOutcome] = useState<UnknownOutcome | null>(null);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentMeta | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [showCompactedHistory, setShowCompactedHistory] = useState(false);
@@ -112,13 +126,15 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   const branchView = Boolean(tipEntryId && (
     nodes.some((node) => node.parentId === tipEntryId)
     || (latestNode && latestNode.id !== tipEntryId && !latestNode.onActivePath)
-    || (detail && tree && detail.tipEntryId !== tree.tipEntryId)
   ));
-  const pendingCount = pendingApproval?.approvals.filter((item) => item.status === 'PENDING').length ?? 0;
+  const pendingCount = suspension
+    ? suspension.items.filter((item) => item.state === 'PENDING' || item.state === 'WAITING' || item.state === 'OPEN').length
+    : (pendingApproval?.approvals.filter((item) => item.status === 'PENDING').length ?? 0);
   const runStatus = isWaitingApproval ? 'waiting' : isRunning ? 'working' : 'idle';
+  const showReconnectBanner = connection === 'reconnecting' || streamGap;
   const contentVersion = `${messages.map((message) =>
     `${message.entryId}:${message.text?.length ?? 0}:${message.thinking?.length ?? 0}:${message.toolCalls?.map((call) => `${call.id}-${call.status}-${call.progress?.length ?? 0}`).join(',')}:${message.structuredOutput?.runId ?? ''}:${message.attachments?.map((item) => item.attachmentId).join(',') ?? ''}`,
-  ).join('|')}|approval:${pendingApproval ? `${pendingApproval.batchId}:${pendingApproval.batchVersion}:${pendingApproval.approvals.map((item) => `${item.approvalId}-${item.status}`).join(',')}` : ''}|children:${children.map((child) => `${child.childRunId}-${child.state}-${child.turns}`).join(',')}`;
+  ).join('|')}|suspension:${suspension ? `${suspension.batchId}:${suspension.revision}:${suspension.items.map((item) => `${item.itemId}-${item.state}`).join(',')}` : ''}|outcomes:${unknownOutcomes.map((o) => `${o.intentId}-${o.revision}-${o.state}`).join(',')}|lg:${loopGuardNotices.length}|children:${children.map((child) => `${child.childRunId}-${child.state}`).join(',')}`;
 
   function scrollToBottom(behavior: ScrollBehavior = 'smooth'): void {
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -172,13 +188,36 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     task: string,
     backgroundSummary?: string,
     inheritContext = true,
+    profileId?: string,
   ): Promise<ChildRun | false> {
-    const created = await spawnChild(task, backgroundSummary, inheritContext);
+    const created = await spawnChild(task, backgroundSummary, inheritContext, profileId);
     return created ?? false;
+  }
+
+  async function handleManualResync(): Promise<void> {
+    if (resyncing) return;
+    setResyncing(true);
+    try {
+      await manualResync();
+    } finally {
+      setResyncing(false);
+    }
+  }
+
+  function handleInspectOutcome(call: ToolCall): void {
+    const matched = unknownOutcomes.find((item) =>
+      (call.intentId && item.intentId === call.intentId)
+      || item.toolCallId === call.id);
+    if (matched) {
+      setActiveOutcome(matched);
+    } else if (unknownOutcomes[0]) {
+      setActiveOutcome(unknownOutcomes[0]);
+    }
   }
 
   useEffect(() => {
     setSpawnOpen(false);
+    setActiveOutcome(null);
     setPreviewAttachment(null);
     setShowCompactedHistory(false);
     setHighlightedEntryId(null);
@@ -189,7 +228,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       if (!element) return;
       // UX: the empty Welcome hero must start at the TOP — scrolling to bottom would clip
       // the Ja logo and hero heading on shorter desktop viewports.
-      const showWelcome = messages.length === 0 && !pendingApproval && children.length === 0;
+      const showWelcome = messages.length === 0 && !suspension && !pendingApproval && children.length === 0;
       element.scrollTo({ top: showWelcome ? 0 : element.scrollHeight, behavior: 'auto' });
     });
     return () => cancelAnimationFrame(frame);
@@ -258,6 +297,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
           onBranch={branchTo}
           onPreviewAttachment={setPreviewAttachment}
           onJumpToEntry={handleJumpToEntry}
+          onInspectOutcome={handleInspectOutcome}
         />
       </div>
     );
@@ -320,10 +360,12 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
           </div>
           <p className="mt-0.5 truncate text-[10px] text-faint">
             {selectedSessionId
-              ? `${messages.length} 条消息${children.length > 0 ? ` · ${children.length} 个子任务` : ''} · ${isWaitingApproval ? '等待审批决策' : isRunning ? 'Agent 运行中' : '就绪'}`
+              ? `${messages.length} 条消息${children.length > 0 ? ` · ${children.length} 个子任务` : ''} · ${isWaitingApproval ? '等待人工处理' : isRunning ? 'Agent 运行中' : '就绪'}`
               : '发送第一条消息以创建会话'}
           </p>
         </div>
+
+        <RunBudgetIndicator budget={runBudget} placement="header" className="hidden sm:inline-flex" />
 
         <Button
           variant="ghost"
@@ -396,6 +438,32 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
         </IconButton>
       </header>
 
+      {showReconnectBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="z-10 flex shrink-0 items-center justify-between gap-3 border-b border-warning/25 bg-warning/[0.08] px-4 py-2 text-xs text-warning"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            <span className="truncate">
+              {streamGap ? '检测到事件缺口，正在恢复连接并同步最新状态…' : '正在恢复连接…'}
+            </span>
+          </span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            loading={resyncing}
+            disabled={resyncing}
+            onClick={() => void handleManualResync()}
+            className="h-7 shrink-0 px-2.5 text-[11px]"
+          >
+            立即同步
+          </Button>
+        </div>
+      )}
+
       <AttachmentDropZone
         disabled={isWaitingApproval || isRunning || submitting}
         onFiles={attachments.addFiles}
@@ -435,7 +503,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                   </Button>
                 </div>
               </div>
-            ) : messages.length === 0 && !pendingApproval && children.length === 0 ? (
+            ) : messages.length === 0 && !suspension && !pendingApproval && children.length === 0 ? (
               // UX: a plain flex column + `my-auto` on the hero avoids the justify-center
               // overflow clipping that hid the logo/heading on shorter desktop viewports.
               <div className="flex min-h-full flex-col px-4 py-6 sm:px-6">
@@ -490,17 +558,46 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                     </span>
                   </div>
                 )}
-                {pendingApproval && (
+                {unknownOutcomes.length > 0 && (
+                  <div className="space-y-2">
+                    {unknownOutcomes.map((item) => (
+                      <div
+                        key={item.intentId}
+                        role="alert"
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger/[0.06] px-4 py-3 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="font-semibold text-danger">执行结果未知 · {item.toolName}</p>
+                          <p className="mt-0.5 truncate font-mono text-[11px] text-danger/80">
+                            {item.reconciliationHint ?? `执行键 ${item.executionKey} · 禁止自动重试，请先人工核对账本凭证`}
+                          </p>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="danger"
+                          size="sm"
+                          onClick={() => setActiveOutcome(item)}
+                        >
+                          需要核对执行结果
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {loopGuardNotices.length > 0 && (
+                  <div className="space-y-2">
+                    {loopGuardNotices.map((notice, idx) => (
+                      <LoopGuardNotice key={`${notice.turnIndex}-${notice.kind}-${idx}`} notice={notice} />
+                    ))}
+                  </div>
+                )}
+                {suspension && (
                   <div className="animate-fade-slide">
-                    <ApprovalBatchCard
-                      batch={pendingApproval}
-                      sessionId={selectedSessionId ?? undefined}
-                      onDecision={submitApprovalDecision}
+                    <SuspensionCard
+                      batch={suspension}
+                      onSubmitItem={submitSuspensionItem}
                       onExpired={refreshApprovals}
                       onAbort={abortRun}
-                      // P1-07: return the ACTUAL promise so ApprovalBatchCard's await onResume(...)
-                      // keeps its in-flight lock until the resume request fully settles.
-                      onResume={(sid, rid) => resumeApprovalRun(sid, rid)}
                     />
                   </div>
                 )}
@@ -509,6 +606,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                     children={children}
                     onOpenSession={selectSession}
                     onSpawnClick={() => setSpawnOpen(true)}
+                    onWaitChildren={() => waitChildren(30, true)}
+                    onCancelChild={cancelChild}
                   />
                 )}
                 <div className="h-2" aria-hidden="true" />
@@ -532,8 +631,16 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
 
       <SpawnChildDialog
         open={spawnOpen}
+        profiles={profiles}
         onClose={() => setSpawnOpen(false)}
         onSubmit={handleSpawnChild}
+      />
+      <OutcomeRecoveryDrawer
+        outcome={activeOutcome
+          ? (unknownOutcomes.find((item) => item.intentId === activeOutcome.intentId) ?? activeOutcome)
+          : null}
+        onClose={() => setActiveOutcome(null)}
+        onResolve={resolveUnknownOutcome}
       />
       <AttachmentPreview
         open={Boolean(previewAttachment)}

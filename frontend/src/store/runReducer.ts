@@ -1,0 +1,433 @@
+import type {
+  AgentStreamEvent,
+  LoopGuardNotice,
+  RunBudgetView,
+  RunSnapshot,
+  SessionContextUsage,
+  SuspensionBatch,
+  UnknownOutcome,
+} from '../types.ts';
+import { compareDualCursor, isStreamGapEvent, normalizeDualCursor } from '../lib/dualCursor.ts';
+import { mergeContextUsagePayload } from '../lib/contextBudget.ts';
+
+/**
+ * Pure Ja 1.0.0 run-snapshot reducer.
+ *
+ * Applies one server event onto an immutable `RunSnapshot`, enforcing:
+ * - dual-cursor idempotency & epoch reset awareness (`journalCursor:epoch:liveSeq`);
+ * - monotonic snapshot `revision` guards so stale frames never regress state;
+ * - zero optimistic completion on `run.accepted` or `suspension.*` transitions.
+ *
+ * Kept free of DOM/React imports so Node 24 executes unit tests directly.
+ *
+ * @author kongweiguang
+ */
+
+function normalizeEventType(event: AgentStreamEvent, explicitName?: string): string {
+  const raw = explicitName ?? event.type ?? '';
+  return raw.trim().toLowerCase();
+}
+
+function isSameNotice(a: LoopGuardNotice, b: LoopGuardNotice): boolean {
+  return a.turnIndex === b.turnIndex && a.kind === b.kind && a.at === b.at && a.reason === b.reason;
+}
+
+function extractLoopGuardNotice(event: AgentStreamEvent, fallbackTurn: number): LoopGuardNotice | null {
+  if (event.notice && typeof event.notice === 'object') {
+    const notice = event.notice;
+    return {
+      turnIndex: typeof notice.turnIndex === 'number' && Number.isFinite(notice.turnIndex) ? notice.turnIndex : fallbackTurn,
+      kind: typeof notice.kind === 'string' && notice.kind.trim() ? notice.kind.trim() : 'LOOP_GUARD',
+      reason: typeof notice.reason === 'string' ? notice.reason : '',
+      action: typeof notice.action === 'string' ? notice.action : '',
+      at: typeof notice.at === 'string' && notice.at ? notice.at : (event.timestamp ?? new Date().toISOString()),
+    };
+  }
+  const reason = typeof event.reason === 'string' ? event.reason.trim() : '';
+  const action = typeof event.action === 'string' ? event.action.trim() : '';
+  const kind = typeof event.kind === 'string' && event.kind.trim() ? event.kind.trim() : 'LOOP_GUARD';
+  if (!reason && !action) return null;
+  return {
+    turnIndex: typeof event.turnIndex === 'number' && Number.isFinite(event.turnIndex) ? event.turnIndex : fallbackTurn,
+    kind,
+    reason,
+    action,
+    at: typeof event.at === 'string' && event.at ? event.at : (event.timestamp ?? new Date().toISOString()),
+  };
+}
+
+function shouldApplySuspension(current: SuspensionBatch | null, incoming: SuspensionBatch | null): boolean {
+  if (!incoming) return true;
+  if (!current) return true;
+  if (incoming.batchId !== current.batchId) return true;
+  return incoming.revision >= current.revision;
+}
+
+function upsertUnknownOutcome(list: UnknownOutcome[], incoming: UnknownOutcome): UnknownOutcome[] {
+  const index = list.findIndex((item) => item.intentId === incoming.intentId);
+  if (index < 0) return [...list, incoming];
+  if (incoming.revision < list[index].revision) return list;
+  const next = [...list];
+  next[index] = incoming;
+  return next;
+}
+
+function mergeBudget(current: RunBudgetView | null, incoming: unknown): RunBudgetView | null {
+  if (!incoming || typeof incoming !== 'object') return current;
+  const candidate = incoming as Partial<RunBudgetView>;
+  const num = (value: unknown, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  const nullableNum = (value: unknown, fallback: number | null): number | null => {
+    if (value === null) return null;
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  };
+  const nullableStr = (value: unknown, fallback: string | null): string | null => {
+    if (value === null) return null;
+    return typeof value === 'string' && value.trim() ? value.trim() : fallback;
+  };
+
+  return {
+    maxModelCalls: nullableNum(candidate.maxModelCalls, current?.maxModelCalls ?? null),
+    maxToolCalls: nullableNum(candidate.maxToolCalls, current?.maxToolCalls ?? null),
+    maxTotalTokens: nullableNum(candidate.maxTotalTokens, current?.maxTotalTokens ?? null),
+    maxWallTimeSeconds: nullableNum(candidate.maxWallTimeSeconds, current?.maxWallTimeSeconds ?? null),
+    maxCostAmount: nullableNum(candidate.maxCostAmount, current?.maxCostAmount ?? null),
+    maxCostCurrency: nullableStr(candidate.maxCostCurrency, current?.maxCostCurrency ?? null),
+    usedModelCalls: num(candidate.usedModelCalls, current?.usedModelCalls ?? 0),
+    usedToolCalls: num(candidate.usedToolCalls, current?.usedToolCalls ?? 0),
+    usedInputTokens: num(candidate.usedInputTokens, current?.usedInputTokens ?? 0),
+    usedOutputTokens: num(candidate.usedOutputTokens, current?.usedOutputTokens ?? 0),
+    usedTotalTokens: num(candidate.usedTotalTokens, current?.usedTotalTokens ?? 0),
+    elapsedMillis: num(candidate.elapsedMillis, current?.elapsedMillis ?? 0),
+    estimatedCostAmount: nullableNum(candidate.estimatedCostAmount, current?.estimatedCostAmount ?? null),
+    estimatedCostCurrency: nullableStr(candidate.estimatedCostCurrency, current?.estimatedCostCurrency ?? null),
+    unknownUsagePresent: typeof candidate.unknownUsagePresent === 'boolean'
+      ? candidate.unknownUsagePresent
+      : (current?.unknownUsagePresent ?? false),
+    exhausted: typeof candidate.exhausted === 'boolean'
+      ? candidate.exhausted
+      : (current?.exhausted ?? false),
+  };
+}
+
+/** Creates a minimal accepted snapshot immediately after HTTP 202 without fabricating completion. */
+export function createAcceptedRunSnapshot(input: {
+  sessionId: string;
+  runId: string;
+  state?: string;
+  streamEpoch?: string | null;
+  cursor?: string | number | null;
+  profileId?: string | null;
+  timestamp?: string;
+}): RunSnapshot {
+  const now = input.timestamp ?? new Date().toISOString();
+  const streamEpoch = typeof input.streamEpoch === 'string' && input.streamEpoch.trim()
+    ? input.streamEpoch.trim()
+    : null;
+  return {
+    sessionId: input.sessionId,
+    runId: input.runId,
+    state: input.state || 'ACCEPTED',
+    phase: 'ACCEPTED',
+    revision: 0,
+    profileId: input.profileId ?? null,
+    model: null,
+    streamEpoch,
+    lastCursor: normalizeDualCursor(input.cursor, streamEpoch),
+    activeTurn: 0,
+    turnCount: 0,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: null,
+    errorCode: null,
+    errorMessage: null,
+    budget: null,
+    contextUsage: null,
+    suspension: null,
+    children: [],
+    unknownOutcomes: [],
+    output: null,
+    loopGuardNotices: [],
+  };
+}
+
+/**
+ * Reduces a single Ja 1.0.0 SSE event into the authoritative `RunSnapshot` projection.
+ * Handles `run.*`, `turn.*`, `model.*`, `message.*`, `draft.reset`, `tool.*`,
+ * `suspension.*`, `budget.updated`, `loop_guard.*`, `context.*`, and `stream.gap`.
+ */
+export function reduceRunEvent(
+  snapshot: RunSnapshot,
+  event: AgentStreamEvent,
+  explicitEventName?: string,
+): RunSnapshot {
+  const type = normalizeEventType(event, explicitEventName);
+  if (!type) return snapshot;
+
+  const incomingEpoch = typeof event.streamEpoch === 'string' && event.streamEpoch.trim()
+    ? event.streamEpoch.trim()
+    : null;
+
+  // Dual-cursor duplicate/epoch guard runs before any field mutation.
+  const currentCursor = normalizeDualCursor(snapshot.lastCursor, snapshot.streamEpoch);
+  const incomingCursor = normalizeDualCursor(event.cursor, incomingEpoch ?? snapshot.streamEpoch);
+  if (incomingCursor) {
+    const cmp = compareDualCursor(currentCursor, incomingCursor);
+    if (cmp === 'duplicate') return snapshot;
+  }
+
+  // Revision guard prevents stale snapshots/events from regressing authoritative state.
+  const incomingRevision = typeof event.revision === 'number' && Number.isFinite(event.revision)
+    ? event.revision
+    : null;
+  if (incomingRevision !== null && incomingRevision < snapshot.revision) {
+    return snapshot;
+  }
+
+  const updatedAt = typeof event.timestamp === 'string' && event.timestamp ? event.timestamp : snapshot.updatedAt;
+
+  let next: RunSnapshot = {
+    ...snapshot,
+    updatedAt,
+    ...(incomingEpoch ? { streamEpoch: incomingEpoch } : {}),
+    ...(incomingCursor ? { lastCursor: incomingCursor } : {}),
+    ...(incomingRevision !== null ? { revision: incomingRevision } : {}),
+  };
+
+  if (isStreamGapEvent(type)) {
+    return { ...next, phase: 'RESYNC_REQUIRED' };
+  }
+
+  // run.* lifecycle events
+  if (type === 'run.accepted') {
+    return {
+      ...next,
+      state: event.state || 'ACCEPTED',
+      phase: event.phase ?? 'ACCEPTED',
+      errorCode: null,
+      errorMessage: null,
+    };
+  }
+  if (type === 'run.started') {
+    return {
+      ...next,
+      state: event.state || 'RUNNING',
+      phase: event.phase ?? 'RUNNING',
+      errorCode: null,
+      errorMessage: null,
+    };
+  }
+  if (type === 'run.suspended') {
+    const incomingSuspension = event.suspension ?? null;
+    return {
+      ...next,
+      state: event.state || 'SUSPENDED',
+      phase: event.phase ?? 'SUSPENDED',
+      suspension: shouldApplySuspension(next.suspension, incomingSuspension)
+        ? (incomingSuspension ?? next.suspension)
+        : next.suspension,
+    };
+  }
+  if (type === 'run.resumed') {
+    return {
+      ...next,
+      state: event.state || 'RUNNING',
+      phase: event.phase ?? 'RUNNING',
+      suspension: null,
+      errorCode: null,
+      errorMessage: null,
+    };
+  }
+  if (type === 'run.outcome_unknown') {
+    const unknownOutcomes = event.unknownOutcome
+      ? upsertUnknownOutcome(next.unknownOutcomes, event.unknownOutcome)
+      : next.unknownOutcomes;
+    return {
+      ...next,
+      state: 'OUTCOME_UNKNOWN',
+      phase: 'OUTCOME_UNKNOWN',
+      unknownOutcomes,
+      errorCode: event.errorCode ?? next.errorCode,
+      errorMessage: event.errorMessage ?? event.error ?? next.errorMessage,
+    };
+  }
+  if (type === 'run.completed') {
+    return {
+      ...next,
+      state: event.state || 'COMPLETED',
+      phase: 'COMPLETED',
+      suspension: null,
+      completedAt: updatedAt,
+      output: event.structuredOutput ?? next.output,
+    };
+  }
+  if (type === 'run.cancelled' || type === 'run.aborted') {
+    return {
+      ...next,
+      state: event.state || 'CANCELLED',
+      phase: 'CANCELLED',
+      suspension: null,
+      completedAt: updatedAt,
+      errorMessage: event.reason ?? event.errorMessage ?? next.errorMessage,
+    };
+  }
+  if (type === 'run.failed') {
+    return {
+      ...next,
+      state: event.state || 'FAILED',
+      phase: 'FAILED',
+      suspension: null,
+      completedAt: updatedAt,
+      errorCode: event.errorCode ?? next.errorCode,
+      errorMessage: event.errorMessage ?? event.error ?? next.errorMessage,
+    };
+  }
+  if (type === 'run.state_changed') {
+    return {
+      ...next,
+      state: event.state || next.state,
+      phase: event.phase ?? event.state ?? next.phase,
+    };
+  }
+
+  // turn.* events
+  if (type === 'turn.started') {
+    const turnIndex = typeof event.turnIndex === 'number' && Number.isFinite(event.turnIndex)
+      ? event.turnIndex
+      : next.activeTurn + 1;
+    return {
+      ...next,
+      phase: 'TURN_RUNNING',
+      activeTurn: turnIndex,
+      turnCount: Math.max(next.turnCount, turnIndex + 1),
+    };
+  }
+  if (type === 'turn.completed' || type === 'turn.end') {
+    const turnIndex = typeof event.turnIndex === 'number' && Number.isFinite(event.turnIndex)
+      ? event.turnIndex
+      : next.activeTurn;
+    return {
+      ...next,
+      phase: 'TURN_COMPLETED',
+      turnCount: Math.max(next.turnCount, turnIndex + 1),
+    };
+  }
+  if (type === 'turn.failed') {
+    return {
+      ...next,
+      phase: 'TURN_FAILED',
+      errorMessage: event.errorMessage ?? event.error ?? next.errorMessage,
+    };
+  }
+
+  // model.* events
+  if (type === 'model.started' || type === 'model.call_started') {
+    return {
+      ...next,
+      phase: 'MODEL_STREAMING',
+      model: typeof event.model === 'string' && event.model.trim() ? event.model.trim() : next.model,
+    };
+  }
+  if (type === 'model.completed' || type === 'model.call_ended') {
+    return {
+      ...next,
+      phase: event.phase ?? 'MODEL_COMPLETED',
+      model: typeof event.model === 'string' && event.model.trim() ? event.model.trim() : next.model,
+    };
+  }
+  if (type === 'model.failed') {
+    return {
+      ...next,
+      phase: 'MODEL_FAILED',
+      errorMessage: event.errorMessage ?? event.error ?? next.errorMessage,
+    };
+  }
+
+  // message.* & draft.reset events
+  if (type === 'message.start') {
+    return { ...next, phase: 'GENERATING' };
+  }
+  if (type === 'message.delta') {
+    return { ...next, phase: 'STREAMING' };
+  }
+  if (type === 'message.end') {
+    return { ...next, phase: 'MESSAGE_COMPLETE' };
+  }
+  if (type === 'draft.reset') {
+    return { ...next, phase: 'DRAFT_RESET' };
+  }
+
+  // tool.* events
+  if (type === 'tool.started' || type === 'tool.execution_start') {
+    return { ...next, phase: 'TOOL_EXECUTING' };
+  }
+  if (type === 'tool.progress' || type === 'tool.execution_update') {
+    return { ...next, phase: 'TOOL_EXECUTING' };
+  }
+  if (type === 'tool.completed' || type === 'tool.execution_end') {
+    return { ...next, phase: event.isError ? 'TOOL_FAILED' : 'TOOL_COMPLETED' };
+  }
+  if (type === 'tool.failed') {
+    return { ...next, phase: 'TOOL_FAILED' };
+  }
+  if (type === 'tool.outcome_unknown') {
+    const unknownOutcomes = event.unknownOutcome
+      ? upsertUnknownOutcome(next.unknownOutcomes, event.unknownOutcome)
+      : next.unknownOutcomes;
+    return {
+      ...next,
+      state: 'OUTCOME_UNKNOWN',
+      phase: 'OUTCOME_UNKNOWN',
+      unknownOutcomes,
+    };
+  }
+
+  // suspension.* events
+  if (type === 'suspension.opened' || type === 'suspension.updated' || type === 'suspension.resolved') {
+    const incomingSuspension = event.suspension ?? null;
+    if (!shouldApplySuspension(next.suspension, incomingSuspension)) return next;
+    return {
+      ...next,
+      state: event.state || (type === 'suspension.resolved' ? 'RUNNING' : 'SUSPENDED'),
+      phase: type.replace('.', '_').toUpperCase(),
+      suspension: incomingSuspension ?? next.suspension,
+    };
+  }
+  if (type === 'suspension.closed' || type === 'suspension.expired') {
+    return {
+      ...next,
+      suspension: null,
+      phase: type.replace('.', '_').toUpperCase(),
+    };
+  }
+
+  // budget.updated event
+  if (type === 'budget.updated') {
+    const payload = event.budget ?? (event as Record<string, unknown>);
+    const budget = mergeBudget(next.budget, payload);
+    return budget ? { ...next, budget } : next;
+  }
+
+  // loop_guard.* events
+  if (type.startsWith('loop_guard.')) {
+    const notice = extractLoopGuardNotice(event, next.activeTurn);
+    if (!notice) return next;
+    const exists = next.loopGuardNotices.some((item) => isSameNotice(item, notice));
+    if (exists) return next;
+    return { ...next, loopGuardNotices: [...next.loopGuardNotices, notice] };
+  }
+
+  // context.* events
+  if (type === 'context.usage_updated') {
+    const contextUsage = mergeContextUsagePayload(event, next.contextUsage) as SessionContextUsage;
+    return { ...next, contextUsage };
+  }
+  if (type === 'context.compacted' || type === 'context.compaction_ended') {
+    return { ...next, phase: 'CONTEXT_COMPACTED' };
+  }
+  if (type === 'context.compaction_skipped') {
+    return { ...next, phase: 'CONTEXT_COMPACTION_SKIPPED' };
+  }
+
+  return next;
+}

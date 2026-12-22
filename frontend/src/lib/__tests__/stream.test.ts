@@ -1,32 +1,35 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyStream, mergeMessages, reduceStreamEvent } from '../stream.ts';
-import type { ApprovalBatch, ApprovalItem, ChatMessage, StreamState } from '../../types.ts';
+import type { ChatMessage, StreamState, SuspensionBatch, SuspensionItem } from '../../types.ts';
 
-function pendingApproval(overrides: Partial<ApprovalItem> = {}): ApprovalItem {
+function pendingSuspensionItem(overrides: Partial<SuspensionItem> = {}): SuspensionItem {
   return {
-    approvalId: 'ap-1',
-    batchId: 'batch-1',
-    toolCallId: 'tc-1',
-    toolName: 'refund_order',
-    reason: '此操作将向用户原支付账户发起退款。',
-    argumentSummary: { orderId: 'ORD-1', amount: 128 },
-    status: 'PENDING',
-    createdAt: '2026-12-21T10:00:00Z',
-    expiresAt: '2026-12-21T10:02:00Z',
-    resolution: null,
+    itemId: 'item-1',
+    callIndex: 0,
+    intentId: 'intent-1',
+    kind: 'APPROVAL',
+    state: 'PENDING',
+    approval: {
+      toolCallId: 'tc-1',
+      toolName: 'refund_order',
+      argumentSummary: { orderId: 'ORD-1', amount: 128 },
+      reason: '此操作将向用户原支付账户发起退款。',
+    },
     ...overrides,
   };
 }
 
-function makeBatch(approvals: ApprovalItem[], batchVersion = 1): ApprovalBatch {
+function makeSuspensionBatch(items: SuspensionItem[], revision = 1, state = 'OPEN'): SuspensionBatch {
   return {
     batchId: 'batch-1',
     runId: 'run-1',
-    batchVersion,
-    expectedSessionVersion: 7,
+    revision,
+    state,
+    createdAt: '2026-12-21T10:00:00Z',
+    readyAt: null,
     serverTime: '2026-12-21T10:00:00Z',
-    approvals,
+    items,
   };
 }
 
@@ -49,97 +52,51 @@ function stateWithTools(): StreamState {
   return { ...emptyStream('sess-1', 'run-1'), messages: [assistantWithTools()] };
 }
 
-test('approval_requested stores the batch and marks matching tool cards awaiting approval', () => {
-  const batch = makeBatch([pendingApproval()]);
-  const next = reduceStreamEvent(stateWithTools(), 'approval_requested', {
-    type: 'approval_requested',
+test('suspension.opened stores the batch and marks matching tool cards awaiting approval', () => {
+  const suspension = makeSuspensionBatch([pendingSuspensionItem()]);
+  const next = reduceStreamEvent(stateWithTools(), 'suspension.opened', {
+    type: 'suspension.opened',
     sequence: 1,
     streamEpoch: 'epoch-1',
     sessionId: 'sess-1',
     runId: 'run-1',
-    batch,
+    suspension,
   });
-  assert.equal(next.pendingApproval?.batchId, 'batch-1');
-  assert.equal(next.pendingApproval?.approvals.length, 1);
+  assert.equal(next.suspension?.batchId, 'batch-1');
+  assert.equal(next.suspension?.items.length, 1);
+  assert.equal(next.suspended, true);
   assert.equal(next.messages[0].toolCalls?.[0].status, 'awaiting_approval');
-  assert.equal(next.messages[0].toolCalls?.[0].approvalId, 'ap-1');
-  assert.equal(next.messages[0].toolCalls?.[0].approvalStatus, 'PENDING');
+  assert.equal(next.messages[0].toolCalls?.[0].intentId, 'intent-1');
+  assert.equal(next.messages[0].toolCalls?.[0].batchId, 'batch-1');
   assert.equal(next.messages[0].toolCalls?.[1].status, 'success');
   assert.equal(next.streamEpoch, 'epoch-1');
   assert.equal(next.lastSequence, 1);
 });
 
-test('approval_resolved updates the matching item, batchVersion and tool status', () => {
-  const batch = makeBatch([pendingApproval()]);
-  let state = reduceStreamEvent(stateWithTools(), 'approval_requested', {
+test('suspension.item_resolved updates the matching item revision and tool status', () => {
+  let state = reduceStreamEvent(stateWithTools(), 'suspension.opened', {
     sequence: 1,
     streamEpoch: 'epoch-1',
-    batch,
+    suspension: makeSuspensionBatch([pendingSuspensionItem()], 1),
   });
-  const resolved: ApprovalItem = pendingApproval({
-    status: 'DENIED',
-    resolution: {
-      approvalId: 'ap-1',
-      decision: 'DENY',
-      decidedBy: 'user',
-      reason: '金额有误',
-      decidedAt: '2026-12-21T10:00:20Z',
-    },
-  });
-  state = reduceStreamEvent(state, 'approval_resolved', {
+  state = reduceStreamEvent(state, 'suspension.item_resolved', {
     sequence: 2,
     streamEpoch: 'epoch-1',
-    approval: resolved,
-    batchVersion: 2,
+    suspension: makeSuspensionBatch([pendingSuspensionItem({ state: 'DENIED' })], 2),
   });
-  assert.equal(state.pendingApproval?.batchVersion, 2);
-  assert.equal(state.pendingApproval?.approvals[0].status, 'DENIED');
-  assert.equal(state.pendingApproval?.approvals[0].resolution?.decision, 'DENY');
-  assert.equal(state.pendingApproval?.approvals[0].resolution?.reason, '金额有误');
+  assert.equal(state.suspension?.revision, 2);
+  assert.equal(state.suspension?.items[0].state, 'DENIED');
   assert.equal(state.messages[0].toolCalls?.[0].status, 'denied');
-  assert.equal(state.messages[0].toolCalls?.[0].approvalStatus, 'DENIED');
 });
 
-test('P1-06: approval_resolved rejects a foreign batchId or approvalId BEFORE batchVersion mutation', () => {
-  const batch = makeBatch([pendingApproval()], 1);
-  const state = reduceStreamEvent(stateWithTools(), 'approval_requested', {
+test('run.suspended pauses without becoming terminal and keeps the suspension batch', () => {
+  const suspension = makeSuspensionBatch([pendingSuspensionItem()]);
+  let state = reduceStreamEvent(stateWithTools(), 'suspension.opened', {
     sequence: 1,
     streamEpoch: 'epoch-1',
-    batch,
+    suspension,
   });
-
-  const foreignBatch = reduceStreamEvent(state, 'approval_resolved', {
-    sequence: 2,
-    streamEpoch: 'epoch-1',
-    batchId: 'batch-2',
-    approval: pendingApproval({ batchId: 'batch-2', status: 'APPROVED' }),
-    batchVersion: 99,
-  });
-  assert.equal(foreignBatch.pendingApproval?.batchVersion, 1);
-  assert.equal(foreignBatch.pendingApproval?.approvals[0].status, 'PENDING');
-  assert.equal(foreignBatch.messages[0].toolCalls?.[0].status, 'awaiting_approval');
-
-  const foreignApproval = reduceStreamEvent(state, 'approval_resolved', {
-    sequence: 2,
-    streamEpoch: 'epoch-1',
-    batchId: 'batch-1',
-    approval: pendingApproval({ approvalId: 'ap-2', toolCallId: 'tc-2', status: 'APPROVED' }),
-    batchVersion: 99,
-  });
-  assert.equal(foreignApproval.pendingApproval?.batchVersion, 1);
-  assert.equal(foreignApproval.pendingApproval?.approvals.length, 1);
-  assert.equal(foreignApproval.pendingApproval?.approvals[0].status, 'PENDING');
-  assert.equal(foreignApproval.messages[0].toolCalls?.[1].status, 'success');
-});
-
-test('run_suspended pauses without becoming terminal and keeps the approval batch', () => {
-  const batch = makeBatch([pendingApproval()]);
-  let state = reduceStreamEvent(stateWithTools(), 'approval_requested', {
-    sequence: 1,
-    streamEpoch: 'epoch-1',
-    batch,
-  });
-  state = reduceStreamEvent(state, 'run_suspended', {
+  state = reduceStreamEvent(state, 'run.suspended', {
     sequence: 2,
     streamEpoch: 'epoch-1',
     batchId: 'batch-1',
@@ -148,72 +105,62 @@ test('run_suspended pauses without becoming terminal and keeps the approval batc
   assert.equal(state.suspended, true);
   assert.equal(state.connection, 'closed');
   assert.equal(state.terminal, false);
-  assert.equal(state.pendingApproval?.batchId, 'batch-1');
+  assert.equal(state.suspension?.batchId, 'batch-1');
 });
 
-test('run_resumed clears pendingApproval and starts only approved tools', () => {
-  const approvals = [
-    pendingApproval(),
-    pendingApproval({ approvalId: 'ap-2', toolCallId: 'tc-2', toolName: 'query_orders' }),
+test('run.resumed clears suspension and starts only approved tools', () => {
+  const items = [
+    pendingSuspensionItem(),
+    pendingSuspensionItem({
+      itemId: 'item-2',
+      callIndex: 1,
+      intentId: 'intent-2',
+      approval: {
+        toolCallId: 'tc-2',
+        toolName: 'query_orders',
+        argumentSummary: {},
+      },
+    }),
   ];
-  let state = reduceStreamEvent(stateWithTools(), 'approval_requested', {
+  let state = reduceStreamEvent(stateWithTools(), 'suspension.opened', {
     sequence: 1,
     streamEpoch: 'epoch-1',
-    batch: makeBatch(approvals),
+    suspension: makeSuspensionBatch(items, 1),
   });
-  state = reduceStreamEvent(state, 'approval_resolved', {
+  state = reduceStreamEvent(state, 'suspension.item_resolved', {
     sequence: 2,
     streamEpoch: 'epoch-1',
-    batchVersion: 2,
-    approval: {
-      ...approvals[0],
-      status: 'APPROVED',
-      resolution: {
-        approvalId: 'ap-1',
-        decision: 'APPROVE',
-        decidedBy: 'user',
-        decidedAt: '2026-12-21T10:00:30Z',
-      },
-    },
+    suspension: makeSuspensionBatch([
+      { ...items[0], state: 'APPROVED' },
+      { ...items[1], state: 'DENIED' },
+    ], 2),
   });
   assert.equal(state.messages[0].toolCalls?.[0].status, 'pending');
-  state = reduceStreamEvent(state, 'approval_resolved', {
+  assert.equal(state.messages[0].toolCalls?.[1].status, 'denied');
+
+  state = reduceStreamEvent(state, 'run.suspended', {
     sequence: 3,
     streamEpoch: 'epoch-1',
-    batchVersion: 3,
-    approval: {
-      ...approvals[1],
-      status: 'DENIED',
-      resolution: {
-        approvalId: 'ap-2',
-        decision: 'DENY',
-        decidedBy: 'user',
-        decidedAt: '2026-12-21T10:00:40Z',
-      },
-    },
+    batchId: 'batch-1',
+    turnIndex: 0,
   });
-  state = reduceStreamEvent(state, 'run_suspended', {
+  state = reduceStreamEvent(state, 'run.resumed', {
     sequence: 4,
     streamEpoch: 'epoch-1',
     batchId: 'batch-1',
     turnIndex: 0,
   });
-  state = reduceStreamEvent(state, 'run_resumed', {
-    sequence: 5,
-    streamEpoch: 'epoch-1',
-    batchId: 'batch-1',
-    turnIndex: 0,
-  });
   assert.equal(state.suspended, false);
+  assert.equal(state.suspension, null);
   assert.equal(state.pendingApproval, null);
   assert.equal(state.connection, 'connected');
   assert.equal(state.messages[0].toolCalls?.[0].status, 'running');
   assert.equal(state.messages[0].toolCalls?.[1].status, 'denied');
 });
 
-test('output_correction_requested sets status and run_completed clears it', () => {
+test('output.correction_requested sets status and run.completed clears it', () => {
   let state = emptyStream('sess-1', 'run-1');
-  state = reduceStreamEvent(state, 'output_correction_requested', {
+  state = reduceStreamEvent(state, 'output.correction_requested', {
     sequence: 1,
     streamEpoch: 'epoch-1',
     turnIndex: 1,
@@ -222,7 +169,7 @@ test('output_correction_requested sets status and run_completed clears it', () =
     reason: 'schema mismatch',
   });
   assert.equal(state.correctionStatus, '正在校验并重新生成结构化结果（第 2 次）');
-  state = reduceStreamEvent(state, 'model_call_started', {
+  state = reduceStreamEvent(state, 'model.call_started', {
     sequence: 2,
     streamEpoch: 'epoch-1',
     turnIndex: 1,
@@ -231,7 +178,7 @@ test('output_correction_requested sets status and run_completed clears it', () =
     api: 'openai-completions',
     model: 'demo-sim',
   });
-  state = reduceStreamEvent(state, 'model_call_ended', {
+  state = reduceStreamEvent(state, 'model.call_ended', {
     sequence: 3,
     streamEpoch: 'epoch-1',
     turnIndex: 1,
@@ -240,7 +187,7 @@ test('output_correction_requested sets status and run_completed clears it', () =
     durationMs: 12,
     outcome: 'success',
   });
-  state = reduceStreamEvent(state, 'sub_run_ended', {
+  state = reduceStreamEvent(state, 'sub_run.ended', {
     sequence: 4,
     streamEpoch: 'epoch-1',
     childSessionId: 'child-session',
@@ -249,7 +196,7 @@ test('output_correction_requested sets status and run_completed clears it', () =
   });
   assert.equal(state.messages.length, 0);
   assert.equal(state.correctionStatus, '正在校验并重新生成结构化结果（第 2 次）');
-  state = reduceStreamEvent(state, 'run_completed', {
+  state = reduceStreamEvent(state, 'run.completed', {
     sequence: 5,
     streamEpoch: 'epoch-1',
     state: 'COMPLETED',
@@ -260,15 +207,15 @@ test('output_correction_requested sets status and run_completed clears it', () =
   assert.equal(state.suspended, false);
 });
 
-test('run_failed clears correctionStatus and records the error', () => {
+test('run.failed clears correctionStatus and records the error', () => {
   let state = emptyStream('sess-1', 'run-1');
-  state = reduceStreamEvent(state, 'output_correction_requested', {
+  state = reduceStreamEvent(state, 'output.correction_requested', {
     sequence: 1,
     streamEpoch: 'epoch-1',
     turnIndex: 1,
     attempt: 1,
   });
-  state = reduceStreamEvent(state, 'run_failed', {
+  state = reduceStreamEvent(state, 'run.failed', {
     sequence: 2,
     streamEpoch: 'epoch-1',
     error: '纠正次数已耗尽',
@@ -278,91 +225,50 @@ test('run_failed clears correctionStatus and records the error', () => {
   assert.equal(state.terminal, true);
 });
 
-test('P1-06: stale approval_requested snapshots never regress the stream batch', () => {
-  const batch = makeBatch([pendingApproval()], 5);
-  const state = reduceStreamEvent(stateWithTools(), 'approval_requested', {
+test('stale suspension snapshots never regress the stream batch', () => {
+  const state = reduceStreamEvent(stateWithTools(), 'suspension.opened', {
     sequence: 1,
     streamEpoch: 'epoch-1',
-    batch,
+    suspension: makeSuspensionBatch([pendingSuspensionItem()], 5),
   });
-  const stale = reduceStreamEvent(state, 'approval_requested', {
+  const stale = reduceStreamEvent(state, 'suspension.updated', {
     sequence: 2,
     streamEpoch: 'epoch-1',
-    batch: makeBatch([pendingApproval({ status: 'APPROVED' })], 4),
+    suspension: makeSuspensionBatch([pendingSuspensionItem({ state: 'APPROVED' })], 4),
   });
-  assert.equal(stale.pendingApproval?.batchVersion, 5);
-  assert.equal(stale.pendingApproval?.approvals[0].status, 'PENDING');
+  assert.equal(stale.suspension?.revision, 5);
+  assert.equal(stale.suspension?.items[0].state, 'PENDING');
   assert.equal(stale.messages[0].toolCalls?.[0].status, 'awaiting_approval');
 });
 
-test('P1-06: stale approval_resolved versions are rejected before any mutation', () => {
-  const batch = makeBatch([pendingApproval()], 5);
-  const state = reduceStreamEvent(stateWithTools(), 'approval_requested', {
+test('equal-revision suspension snapshots cannot clear a locked OUTCOME_UNKNOWN batch', () => {
+  const state = reduceStreamEvent(stateWithTools(), 'suspension.opened', {
     sequence: 1,
     streamEpoch: 'epoch-1',
-    batch,
+    suspension: makeSuspensionBatch([pendingSuspensionItem()], 2, 'OUTCOME_UNKNOWN'),
   });
-  const stale = reduceStreamEvent(state, 'approval_resolved', {
+  assert.equal(state.suspension?.state, 'OUTCOME_UNKNOWN');
+
+  const stale = reduceStreamEvent(state, 'suspension.item_resolved', {
     sequence: 2,
     streamEpoch: 'epoch-1',
-    approval: pendingApproval({ status: 'DENIED' }),
-    batchId: 'batch-1',
-    batchVersion: 4,
+    suspension: makeSuspensionBatch([pendingSuspensionItem({ state: 'APPROVED' })], 2, 'OPEN'),
   });
-  assert.equal(stale.pendingApproval?.batchVersion, 5);
-  assert.equal(stale.pendingApproval?.approvals[0].status, 'PENDING');
-  assert.equal(stale.messages[0].toolCalls?.[0].status, 'awaiting_approval');
-
-  // A newer version is still applied normally.
-  const fresh = reduceStreamEvent(state, 'approval_resolved', {
-    sequence: 2,
-    streamEpoch: 'epoch-1',
-    approval: pendingApproval({ status: 'DENIED' }),
-    batchId: 'batch-1',
-    batchVersion: 6,
-  });
-  assert.equal(fresh.pendingApproval?.batchVersion, 6);
-  assert.equal(fresh.pendingApproval?.approvals[0].status, 'DENIED');
-});
-
-test('P1-07: equal-version snapshots cannot clear a locked OUTCOME_UNKNOWN batch', () => {
-  const locked: ApprovalBatch = { ...makeBatch([pendingApproval()], 2), state: 'OUTCOME_UNKNOWN' };
-  const state = reduceStreamEvent(stateWithTools(), 'approval_requested', {
-    sequence: 1,
-    streamEpoch: 'epoch-1',
-    batch: locked,
-  });
-  assert.equal(state.pendingApproval?.state, 'OUTCOME_UNKNOWN');
-
-  const stale = reduceStreamEvent(state, 'approval_requested', {
-    sequence: 2,
-    streamEpoch: 'epoch-1',
-    batch: makeBatch([pendingApproval()], 2),
-  });
-  assert.equal(stale.pendingApproval?.state, 'OUTCOME_UNKNOWN');
-
-  const staleResolution = reduceStreamEvent(state, 'approval_resolved', {
-    sequence: 2,
-    streamEpoch: 'epoch-1',
-    approval: pendingApproval({ status: 'APPROVED' }),
-    batchId: 'batch-1',
-    batchVersion: 2,
-  });
-  assert.equal(staleResolution.pendingApproval?.state, 'OUTCOME_UNKNOWN');
-  assert.equal(staleResolution.pendingApproval?.approvals[0].status, 'PENDING');
+  assert.equal(stale.suspension?.state, 'OUTCOME_UNKNOWN');
+  assert.equal(stale.suspension?.items[0].state, 'PENDING');
 });
 
 test('duplicate sequences in the same epoch are ignored idempotently', () => {
   let state = emptyStream('sess-1', 'run-1');
-  state = reduceStreamEvent(state, 'message_start', {
-    type: 'message_start',
+  state = reduceStreamEvent(state, 'message.start', {
+    type: 'message.start',
     sequence: 1,
     streamEpoch: 'epoch-1',
     messageType: 'assistant',
     timestamp: '2026-12-21T10:00:00Z',
   });
-  state = reduceStreamEvent(state, 'message_delta', {
-    type: 'message_delta',
+  state = reduceStreamEvent(state, 'message.delta', {
+    type: 'message.delta',
     sequence: 2,
     streamEpoch: 'epoch-1',
     deltaType: 'text_delta',
@@ -371,8 +277,8 @@ test('duplicate sequences in the same epoch are ignored idempotently', () => {
   assert.equal(state.messages.length, 1);
   assert.equal(state.messages[0].text, 'hello');
 
-  const duplicate = reduceStreamEvent(state, 'message_delta', {
-    type: 'message_delta',
+  const duplicate = reduceStreamEvent(state, 'message.delta', {
+    type: 'message.delta',
     sequence: 2,
     streamEpoch: 'epoch-1',
     deltaType: 'text_delta',
@@ -381,21 +287,21 @@ test('duplicate sequences in the same epoch are ignored idempotently', () => {
   assert.equal(duplicate, state);
   assert.equal(duplicate.messages[0].text, 'hello');
 
-  const batch = makeBatch([pendingApproval()]);
-  const approvalState = reduceStreamEvent(state, 'approval_requested', {
+  const suspension = makeSuspensionBatch([pendingSuspensionItem()]);
+  const suspendedState = reduceStreamEvent(state, 'suspension.opened', {
     sequence: 3,
     streamEpoch: 'epoch-1',
-    batch,
+    suspension,
   });
-  const duplicatedApproval = reduceStreamEvent(approvalState, 'approval_requested', {
+  const duplicatedSuspension = reduceStreamEvent(suspendedState, 'suspension.opened', {
     sequence: 3,
     streamEpoch: 'epoch-1',
-    batch: { ...batch, batchVersion: 99 },
+    suspension: { ...suspension, revision: 99 },
   });
-  assert.equal(duplicatedApproval, approvalState);
-  assert.equal(duplicatedApproval.pendingApproval?.batchVersion, 1);
+  assert.equal(duplicatedSuspension, suspendedState);
+  assert.equal(duplicatedSuspension.suspension?.revision, 1);
 
-  const newEpoch = reduceStreamEvent(approvalState, 'output_correction_requested', {
+  const newEpoch = reduceStreamEvent(suspendedState, 'output.correction_requested', {
     sequence: 1,
     streamEpoch: 'epoch-2',
     attempt: 1,
@@ -405,9 +311,9 @@ test('duplicate sequences in the same epoch are ignored idempotently', () => {
   assert.equal(newEpoch.correctionStatus, '正在校验并重新生成结构化结果（第 1 次）');
 });
 
-test('context_usage_updated updates live context usage while preserving server flags', () => {
+test('context.usage_updated updates live context usage while preserving server flags', () => {
   let state = emptyStream('sess-1', 'run-1');
-  state = reduceStreamEvent(state, 'context_usage_updated', {
+  state = reduceStreamEvent(state, 'context.usage_updated', {
     sequence: 1,
     streamEpoch: 'epoch-1',
     systemTokens: 1200,
@@ -435,7 +341,7 @@ test('context_usage_updated updates live context usage while preserving server f
 
 test('context compaction lifecycle toggles isCompacting and captures compaction metadata', () => {
   let state = emptyStream('sess-1', 'run-1');
-  state = reduceStreamEvent(state, 'context_compaction_started', {
+  state = reduceStreamEvent(state, 'context.compaction_started', {
     sequence: 1,
     streamEpoch: 'epoch-1',
     trigger: 'auto',
@@ -445,7 +351,7 @@ test('context compaction lifecycle toggles isCompacting and captures compaction 
   assert.equal(state.compactingTrigger, 'auto');
   assert.equal(state.compactingTokensBefore, 85000);
 
-  state = reduceStreamEvent(state, 'context_compacted', {
+  state = reduceStreamEvent(state, 'context.compacted', {
     sequence: 2,
     streamEpoch: 'epoch-1',
     firstKeptEntryId: 'entry-keep',
@@ -469,7 +375,7 @@ test('context compaction lifecycle toggles isCompacting and captures compaction 
   assert.equal(state.messages[0].compaction?.removedMessages, 12);
   assert.equal(state.messages[0].compaction?.durationMillis, 1450);
 
-  state = reduceStreamEvent(state, 'context_compaction_started', {
+  state = reduceStreamEvent(state, 'context.compaction_started', {
     sequence: 3,
     streamEpoch: 'epoch-1',
     trigger: 'overflow',
@@ -477,7 +383,7 @@ test('context compaction lifecycle toggles isCompacting and captures compaction 
   });
   assert.equal(state.isCompacting, true);
 
-  state = reduceStreamEvent(state, 'context_compaction_failed', {
+  state = reduceStreamEvent(state, 'context.compaction_failed', {
     sequence: 4,
     streamEpoch: 'epoch-1',
     trigger: 'overflow',

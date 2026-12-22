@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, GitBranch } from 'lucide-react';
-import type { AttachmentMeta, ChatMessage } from '../../types';
+import type { AttachmentMeta, ChatMessage, ToolCall } from '../../types';
 import { cn, copyText } from '../../lib/utils';
 import { useToast } from '../ui/ToastProvider';
 import { BrandMark } from '../ui/BrandMark';
@@ -17,6 +17,7 @@ interface MessageItemProps {
   onBranch: (entryId: string) => Promise<boolean>;
   onPreviewAttachment: (item: AttachmentMeta) => void;
   onJumpToEntry?: (entryId: string) => void;
+  onInspectOutcome?: (call: ToolCall) => void;
 }
 
 function messageTime(value: string): string {
@@ -51,7 +52,7 @@ function isRawBase64Dump(text: string): boolean {
 }
 
 /** Persistent messages expose copy/branch on hover and keyboard focus; ephemeral frames cannot be branched. */
-export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttachment, onJumpToEntry }: MessageItemProps) {
+export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttachment, onJumpToEntry, onInspectOutcome }: MessageItemProps) {
   const { pushToast } = useToast();
   const [copied, setCopied] = useState(false);
   const [branching, setBranching] = useState(false);
@@ -185,7 +186,9 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
         </header>
 
         {message.thinking && <ThinkingBlock thinking={message.thinking} active={Boolean(message.streaming && !visibleText)} />}
-        {message.toolCalls?.map((call) => <ToolCallCard key={call.id} toolCall={call} />)}
+        {message.toolCalls?.map((call) => (
+          <ToolCallCard key={call.id} toolCall={call} onInspectOutcome={onInspectOutcome} />
+        ))}
         {visibleText && (
           <div className="relative">
             <MarkdownView content={visibleText} />

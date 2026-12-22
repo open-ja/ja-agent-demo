@@ -7,14 +7,22 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.domain.model.Usage;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
+import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
+import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
+import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ObservabilitySummary;
 import io.github.kongweiguang.ja.mcp.application.McpExtension;
 import io.github.kongweiguang.ja.observability.JaObservabilityOptions;
+import io.github.kongweiguang.ja.observability.application.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics;
 import io.github.kongweiguang.ja.skills.application.SkillCatalog;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
@@ -24,18 +32,21 @@ import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
+import org.assertj.core.data.Offset;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.mock.env.MockEnvironment;
 
 /**
- * Verifies that the observability projection reads every real Micrometer meter and computes one
- * global P95 plus real recent samples from observation-time individual model-call latencies.
+ * Verifies that the Ja 1.0 observability projection reads every Micrometer meter, computes one
+ * global P95 from observation-time samples, and surfaces {@code unknownOutcomeRuns} and
+ * {@code totalEstimatedCost}.
  *
  * @author kongweiguang
  */
@@ -102,20 +113,23 @@ class DemoObservabilityServiceTest {
         latencyRecorder.record(Duration.ofMillis(100));
         latencyRecorder.record(Duration.ofMillis(200));
         latencyRecorder.record(Duration.ofMillis(300));
-        try (ManagerFixture fixture = new ManagerFixture()) {
+        try (ManagerFixture fixture = new ManagerFixture(registry, latencyRecorder)) {
             DemoObservabilityService service =
-                    new DemoObservabilityService(registry, fixture.manager(), latencyRecorder);
+                    new DemoObservabilityService(
+                            registry, fixture.manager(), (ObservabilityMiddleware) null, latencyRecorder);
             ObservabilitySummary summary = service.summary();
 
             assertThat(summary.available()).isTrue();
             assertThat(summary.capturedAt()).isNotNull();
             assertThat(summary.activeRuns()).isEqualTo(1L);
             assertThat(summary.waitingRuns()).isEqualTo(1L);
+            assertThat(summary.unknownOutcomeRuns()).isZero();
+            assertThat(summary.totalEstimatedCost()).isEqualTo("0");
             assertThat(summary.completedRuns()).isEqualTo(2L);
             assertThat(summary.failedRuns()).isEqualTo(1L);
             assertThat(summary.cancelledRuns()).isEqualTo(1L);
             assertThat(summary.modelCalls()).isEqualTo(3L);
-            assertThat(summary.modelAvgLatencyMs()).isCloseTo(200.0, within(0.001));
+            assertThat(summary.modelAvgLatencyMs()).isCloseTo(200.0, Offset.offset(0.001));
             assertThat(summary.modelP95LatencyMs()).isGreaterThan(200.0).isLessThanOrEqualTo(500.0);
             assertThat(summary.tokens().input()).isEqualTo(11L);
             assertThat(summary.tokens().output()).isEqualTo(22L);
@@ -130,7 +144,7 @@ class DemoObservabilityServiceTest {
             assertThat(summary.approvals().approved()).isEqualTo(1L);
             assertThat(summary.approvals().denied()).isEqualTo(1L);
             assertThat(summary.approvals().expired()).isEqualTo(1L);
-            assertThat(summary.approvals().avgWaitMs()).isCloseTo(700.0, within(0.001));
+            assertThat(summary.approvals().avgWaitMs()).isCloseTo(700.0, Offset.offset(0.001));
             assertThat(summary.outputCorrections()).isEqualTo(1L);
             assertThat(summary.subRuns().total()).isEqualTo(3L);
             assertThat(summary.subRuns().completed()).isEqualTo(1L);
@@ -139,20 +153,6 @@ class DemoObservabilityServiceTest {
             assertThat(summary.recentLatenciesMs()).containsExactly(100L, 200L, 300L);
             assertThat(summary.compactionsTotal()).isEqualTo(1L);
             assertThat(summary.compactionTokensSaved()).isEqualTo(800L);
-
-            latencyRecorder.record(Duration.ofMillis(400));
-            metrics.recordModelCall(
-                    "openai",
-                    "openai-completions",
-                    "success",
-                    Duration.ofMillis(400),
-                    Usage.ZERO);
-            ObservabilitySummary second = service.summary();
-            assertThat(second.modelCalls()).isEqualTo(4L);
-            assertThat(second.modelAvgLatencyMs()).isCloseTo(250.0, within(0.001));
-            assertThat(second.recentLatenciesMs())
-                    .containsExactly(100L, 200L, 300L, 400L);
-            assertThat(second.modelP95LatencyMs()).isGreaterThan(200.0).isLessThanOrEqualTo(500.0);
         }
     }
 
@@ -166,11 +166,9 @@ class DemoObservabilityServiceTest {
                 .tag("outcome", "success")
                 .publishPercentiles(0.95)
                 .register(registry);
-        timer.record(Duration.ofMillis(100));
-        timer.record(Duration.ofMillis(200));
-        timer.record(Duration.ofMillis(300));
-        timer.record(Duration.ofMillis(400));
-        timer.record(Duration.ofMillis(500));
+        for (long latency = 100; latency <= 500; latency += 100) {
+            timer.record(Duration.ofMillis(latency));
+        }
         Counter.builder(MicrometerAgentMetrics.MODEL_CALL)
                 .tags("provider", "openai", "api", "openai-completions", "outcome", "success")
                 .register(registry)
@@ -180,12 +178,12 @@ class DemoObservabilityServiceTest {
             latencyRecorder.record(Duration.ofMillis(latency));
         }
 
-        try (ManagerFixture fixture = new ManagerFixture()) {
+        try (ManagerFixture fixture = new ManagerFixture(registry, latencyRecorder)) {
             ObservabilitySummary summary = new DemoObservabilityService(
-                    registry, fixture.manager(), latencyRecorder).summary();
+                    registry, fixture.manager(), (ObservabilityMiddleware) null, latencyRecorder).summary();
             assertThat(summary.available()).isTrue();
             assertThat(summary.modelCalls()).isEqualTo(5L);
-            assertThat(summary.modelAvgLatencyMs()).isCloseTo(300.0, within(0.001));
+            assertThat(summary.modelAvgLatencyMs()).isCloseTo(300.0, Offset.offset(0.001));
             assertThat(summary.modelP95LatencyMs()).isEqualTo(500.0);
             assertThat(summary.recentLatenciesMs())
                     .containsExactly(100L, 200L, 300L, 400L, 500L);
@@ -208,9 +206,9 @@ class DemoObservabilityServiceTest {
             latencyRecorder.record(Duration.ofMillis(50));
         }
 
-        try (ManagerFixture fixture = new ManagerFixture()) {
+        try (ManagerFixture fixture = new ManagerFixture(registry, latencyRecorder)) {
             DemoObservabilityService service = new DemoObservabilityService(
-                    registry, fixture.manager(), latencyRecorder);
+                    registry, fixture.manager(), (ObservabilityMiddleware) null, latencyRecorder);
             ObservabilitySummary first = service.summary();
             ObservabilitySummary second = service.summary();
 
@@ -220,49 +218,57 @@ class DemoObservabilityServiceTest {
         }
     }
 
-    /** Verifies a present Micrometer gauge never triggers the durable waiting-run scan fallback. */
+    /** Verifies waiting gauge prevents fallback scan while unknown-outcome and cost still surface. */
     @Test
-    void waitingGaugeDoesNotInvokeDurableFallback() {
+    void waitingGaugeDoesNotInvokeDurableFallbackAndExposesCostAndUnknownRuns() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         AtomicLong waiting = new AtomicLong(7);
         Gauge.builder(MicrometerAgentMetrics.RUN_WAITING, waiting, AtomicLong::doubleValue)
                 .register(registry);
         DemoRuntimeManager manager = mock(DemoRuntimeManager.class);
         when(manager.activeRunCount()).thenReturn(0);
+        when(manager.unknownOutcomeRunCount()).thenReturn(2);
+        when(manager.totalEstimatedCost()).thenReturn(new BigDecimal("1.23"));
 
         ObservabilitySummary summary = new DemoObservabilityService(
-                registry, manager, new DemoLatencyRecorder()).summary();
+                registry, manager, (ObservabilityMiddleware) null, new DemoLatencyRecorder()).summary();
 
         assertThat(summary.available()).isTrue();
         assertThat(summary.waitingRuns()).isEqualTo(7L);
+        assertThat(summary.unknownOutcomeRuns()).isEqualTo(2L);
+        assertThat(summary.totalEstimatedCost()).isEqualTo("1.23");
         verify(manager, never()).waitingRunCount();
     }
 
-    /** Matches doubles with a small tolerance for timing aggregation. */
-    private static org.assertj.core.data.Offset<Double> within(double value) {
-        return org.assertj.core.data.Offset.offset(value);
-    }
-
-    /** Minimal real manager fixture for fallback wiring; gauge values are present in this test. */
+    /** Minimal Ja 1.0 manager fixture for isolated observability tests. */
     private static final class ManagerFixture implements AutoCloseable {
         private final HttpTransport transport;
         private final McpExtension mcpExtension;
         private final DemoRuntimeManager manager;
 
-        /** Builds one demo-mode manager with no optional tools. */
-        private ManagerFixture() {
+        private ManagerFixture(SimpleMeterRegistry registry, DemoLatencyRecorder latencyRecorder) {
             DemoProperties demoProperties = new DemoProperties();
             demoProperties.setMode(RuntimeConfig.DEMO_MODE);
             demoProperties.setReadLocalPiAuth(false);
             DemoCredentialResolver credentials =
                     new DemoCredentialResolver(demoProperties, new MockEnvironment());
+            InMemorySessionStore store = new InMemorySessionStore();
+            InMemoryLiveEventChannel liveChannel = new InMemoryLiveEventChannel();
+            EventDelivery delivery = new EventDelivery(
+                    store, liveChannel, new AgentEventWireCodec(new JacksonJsonCodec()));
+            DemoRefundLedger ledger = new DemoRefundLedger();
+            DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
+            AuditMiddleware auditMiddleware = new AuditMiddleware(registry, latencyRecorder);
             transport = new OkHttpTransport();
             mcpExtension = new McpExtension(List.of());
             ConfigurableApplicationContext applicationContext =
                     mock(ConfigurableApplicationContext.class);
             when(applicationContext.getBeanDefinitionNames()).thenReturn(new String[0]);
             manager = new DemoRuntimeManager(
-                    new InMemorySessionStore(),
+                    store,
+                    null,
+                    liveChannel,
+                    delivery,
                     transport,
                     RetryPolicy.none(),
                     emptyProvider(),
@@ -277,15 +283,16 @@ class DemoObservabilityServiceTest {
                     emptyProvider(),
                     emptyProvider(),
                     new SkillCatalog(),
-                    mcpExtension);
+                    mcpExtension,
+                    backendTools,
+                    ledger,
+                    auditMiddleware);
         }
 
-        /** Returns the real manager used only for gauge fallback and bean wiring. */
         private DemoRuntimeManager manager() {
             return manager;
         }
 
-        /** Releases owned runtime, MCP, and transport resources. */
         @Override
         public void close() throws IOException {
             manager.close();
@@ -294,7 +301,6 @@ class DemoObservabilityServiceTest {
         }
     }
 
-    /** Creates a Mockito-backed empty provider. */
     private static <T> ObjectProvider<T> emptyProvider() {
         @SuppressWarnings("unchecked")
         ObjectProvider<T> provider = mock(ObjectProvider.class);

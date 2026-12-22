@@ -2,16 +2,24 @@
 package io.github.kongweiguang.ja.demo.application;
 
 import io.github.kongweiguang.ja.agent.application.AgentRuntime;
+import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
-import io.github.kongweiguang.ja.agent.domain.session.SessionStore;
+import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
+import io.github.kongweiguang.ja.agent.domain.session.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
+import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
+import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
+import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
 import io.github.kongweiguang.ja.mcp.application.McpExtension;
 import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
 import io.github.kongweiguang.ja.skills.application.SkillCatalog;
@@ -34,11 +42,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
 /**
- * Demo composition root for JDBC persistence, classpath Skills, optional MCP, and runtime swaps.
- *
- * <p>Beans use the Starter's conditional extension points rather than modifying reusable modules.
- * The single AgentRuntime handle delegates to {@link DemoRuntimeManager}, which owns generation
- * replacement while the JDBC store and all session data remain shared.
+ * Clean-slate Ja 1.0 composition root for JDBC 10-table persistence, shared live event delivery,
+ * Skills, optional MCP, and hot-swappable runtime generations.
  *
  * @author kongweiguang
  */
@@ -48,31 +53,52 @@ public class DemoConfiguration {
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoConfiguration.class);
     private static final List<String> SKILL_NAMES = List.of("incident-triage", "java-backend-review");
 
-    /** Installs the idempotent JDBC schema and overrides the Starter's default in-memory store. */
+    /** Installs the idempotent Ja 1.0 10-table schema and provides the unified {@link AgentStore}. */
     @Bean
     public JdbcSessionStore jdbcSessionStore(DataSource dataSource) {
         JdbcSessionSchema.install(dataSource);
         return new JdbcSessionStore(dataSource);
     }
 
-    /** Loads exactly the two packaged skills through the lazy classpath source. */
+    /** Shared transient live channel preserved across configuration hot swaps. */
+    @Bean
+    public LiveEventChannel liveEventChannel() {
+        return new InMemoryLiveEventChannel();
+    }
+
+    /** Shared wire codec reused by the Starter SSE bridge and demo event delivery. */
+    @Bean
+    public AgentEventWireCodec agentEventWireCodec() {
+        return new AgentEventWireCodec(new JacksonJsonCodec());
+    }
+
+    /** Shared dual-cursor {@link EventDelivery} spanning runtime generations over the same store. */
+    @Bean
+    public EventDelivery eventDelivery(
+            AgentStore agentStore,
+            LiveEventChannel liveEventChannel,
+            AgentEventWireCodec wireCodec) {
+        return new EventDelivery(
+                agentStore,
+                liveEventChannel,
+                wireCodec,
+                EventDelivery.DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+                Math.max(1L, System.currentTimeMillis()));
+    }
+
+    /** Loads the two packaged skills through the lazy classpath source. */
     @Bean
     public SkillCatalog skillCatalog() {
         return new SkillCatalog(new ClasspathSkillSource("classpath", "skills", SKILL_NAMES));
     }
 
-    /** Contributes the skill directory and on-demand read_skill tool to every runtime generation. */
+    /** Contributes the skill directory and on-demand {@code read_skill} tool to every generation. */
     @Bean
     public SkillsExtension skillsExtension(SkillCatalog skillCatalog) {
         return new SkillsExtension(skillCatalog);
     }
 
-    /**
-     * Creates optional MCP integrations without allowing a bad optional definition to prevent startup.
-     *
-     * <p>Connection failures are represented by McpExtension status snapshots; headers are never
-     * logged or projected into demo configuration responses.
-     */
+    /** Creates optional MCP integrations without letting an invalid entry block startup. */
     @Bean(destroyMethod = "close")
     public McpExtension mcpExtension(DemoProperties properties) {
         List<McpServerConfig> configs = new ArrayList<>();
@@ -93,23 +119,26 @@ public class DemoConfiguration {
         return new McpExtension(configs);
     }
 
-    /** Creates the sole in-memory credential owner used by real provider generations. */
+    /** Creates the sole in-memory credential resolver bound to active provider routes. */
     @Bean
     public DemoCredentialResolver demoCredentialResolver(
             DemoProperties properties, Environment environment) {
         return new DemoCredentialResolver(properties, environment);
     }
 
-    /** Registers the credential-free provider with the Starter-created ProviderRegistry. */
+    /** Registers the credential-free simulated provider. */
     @Bean
     public DemoSimulatedProvider demoSimulatedProvider() {
         return new DemoSimulatedProvider();
     }
 
-    /** Creates the application coordinator after all optional extension ports are available. */
+    /** Creates the single application coordinator owning runtime generations and profile registry. */
     @Bean(destroyMethod = "close")
     public DemoRuntimeManager demoRuntimeManager(
-            SessionStore sessionStore,
+            AgentStore agentStore,
+            DataSource dataSource,
+            LiveEventChannel liveEventChannel,
+            EventDelivery eventDelivery,
             HttpTransport httpTransport,
             RetryPolicy retryPolicy,
             ObjectProvider<ModelProvider> modelProviders,
@@ -124,9 +153,15 @@ public class DemoConfiguration {
             ObjectProvider<ToolGuardrail> guardrails,
             ObjectProvider<PromptSection> promptSections,
             SkillCatalog skillCatalog,
-            McpExtension mcpExtension) {
+            McpExtension mcpExtension,
+            DemoBackendTools backendTools,
+            DemoRefundLedger refundLedger,
+            AuditMiddleware auditMiddleware) {
         return new DemoRuntimeManager(
-                sessionStore,
+                agentStore,
+                dataSource,
+                liveEventChannel,
+                eventDelivery,
                 httpTransport,
                 retryPolicy,
                 modelProviders,
@@ -141,16 +176,13 @@ public class DemoConfiguration {
                 guardrails,
                 promptSections,
                 skillCatalog,
-                mcpExtension);
+                mcpExtension,
+                backendTools,
+                refundLedger,
+                auditMiddleware);
     }
 
-    /**
-     * Exposes the current generation to Spring without letting the Starter create a second runtime.
-     *
-     * <p>This startup handle satisfies the Starter's conditional boundary; it is not stable across
-     * hot swaps, so application entry points must inject DemoRuntimeManager. Destruction remains
-     * owned by the manager so a replaced generation is not closed twice by the container.
-     */
+    /** Exposes the startup generation without letting the Starter build a competing runtime. */
     @Bean(destroyMethod = "")
     public AgentRuntime agentRuntime(DemoRuntimeManager manager) {
         return manager.currentRuntime();

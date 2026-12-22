@@ -36,6 +36,7 @@ public final class DemoCredentialResolver implements CredentialResolver {
     private static final String OPENAI_ORIGIN = "https://api.openai.com:443";
     private static final String ANTHROPIC_ORIGIN = "https://api.anthropic.com:443";
     private static final String DEEPSEEK_ORIGIN = "https://api.deepseek.com:443";
+    private static final String GEMINI_ORIGIN = "https://generativelanguage.googleapis.com:443";
     private static final String DEFAULT_MAGPIE_ORIGIN = "http://127.0.0.1:3425";
 
     private final DemoProperties properties;
@@ -278,6 +279,7 @@ public final class DemoCredentialResolver implements CredentialResolver {
             case "openai" -> OPENAI_ORIGIN.equals(origin);
             case "anthropic" -> ANTHROPIC_ORIGIN.equals(origin);
             case "deepseek" -> DEEPSEEK_ORIGIN.equals(origin);
+            case "google", "gemini" -> GEMINI_ORIGIN.equals(origin);
             case "magpie" -> isTrustedMagpieOrigin(config);
             default -> false;
         };

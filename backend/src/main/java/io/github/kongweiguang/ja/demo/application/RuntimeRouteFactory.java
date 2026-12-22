@@ -37,6 +37,8 @@ final class RuntimeRouteFactory {
     private static final String ANTHROPIC_ORIGIN = "https://api.anthropic.com:443";
     /** Exact normalized origin of the official DeepSeek API (including effective port). */
     private static final String DEEPSEEK_ORIGIN = "https://api.deepseek.com:443";
+    /** Exact normalized origin of the official Google Gemini API (including effective port). */
+    private static final String GEMINI_ORIGIN = "https://generativelanguage.googleapis.com:443";
     /** Non-PDF text document MIME types permitted under {@link MediaModality#TEXT_DOCUMENT}. */
     private static final Set<String> TEXT_DOCUMENT_MIME_TYPES = Set.of(
             "text/plain",
@@ -88,7 +90,8 @@ final class RuntimeRouteFactory {
             case ModelApi.OPENAI_COMPLETIONS -> "deepseek".equals(provider)
                     ? CompatibilityProfile.deepSeek()
                     : CompatibilityProfile.standard();
-            case ModelApi.OPENAI_RESPONSES, ModelApi.ANTHROPIC_MESSAGES -> CompatibilityProfile.standard();
+            case ModelApi.OPENAI_RESPONSES, ModelApi.ANTHROPIC_MESSAGES, ModelApi.GOOGLE_GEMINI ->
+                    CompatibilityProfile.standard();
             default -> CompatibilityProfile.openAiCompatible();
         };
         ModelCapabilities capabilities = resolveCapabilities(config, endpoint, demoProperties);
@@ -127,6 +130,11 @@ final class RuntimeRouteFactory {
         }
         if (ANTHROPIC_ORIGIN.equals(origin)) {
             return anthropicOfficialCapabilities(model, config.api());
+        }
+        if (GEMINI_ORIGIN.equals(origin) && ModelApi.GOOGLE_GEMINI.equals(config.api())) {
+            Set<MediaModality> modalities = Set.of(
+                    MediaModality.TEXT, MediaModality.IMAGE, MediaModality.PDF, MediaModality.TEXT_DOCUMENT);
+            return capabilities(true, true, true, true, modalities, mimeTypesFor(modalities));
         }
         if (DEEPSEEK_ORIGIN.equals(origin) || isConfiguredMagpieOrigin(origin)) {
             return conservativeTextCapabilities();
@@ -395,7 +403,8 @@ final class RuntimeRouteFactory {
         if (!DemoSimulatedProvider.API.equals(api)
                 && !ModelApi.OPENAI_COMPLETIONS.equals(api)
                 && !ModelApi.OPENAI_RESPONSES.equals(api)
-                && !ModelApi.ANTHROPIC_MESSAGES.equals(api)) {
+                && !ModelApi.ANTHROPIC_MESSAGES.equals(api)
+                && !ModelApi.GOOGLE_GEMINI.equals(api)) {
             throw new IllegalArgumentException("Unsupported api: " + api);
         }
         boolean routeChanged = !api.equals(current.api());
@@ -453,7 +462,8 @@ final class RuntimeRouteFactory {
             String path = uri.getPath() == null ? "" : uri.getPath();
             if (path.endsWith("/chat/completions")
                     || path.endsWith("/responses")
-                    || path.endsWith("/messages")) {
+                    || path.endsWith("/messages")
+                    || ModelApi.GOOGLE_GEMINI.equals(config.api())) {
                 return uri;
             }
             String suffix = switch (config.api()) {

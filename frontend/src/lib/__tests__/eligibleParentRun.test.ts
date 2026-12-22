@@ -61,7 +61,7 @@ function makeMessage(overrides: Partial<SessionDetail['messages'][number]> = {})
 test('Fix1: isEligibleParentRunState accepts genuinely eligible non-cancelled states', () => {
   assert.equal(isEligibleParentRunState('ACCEPTED'), true);
   assert.equal(isEligibleParentRunState('RUNNING'), true);
-  assert.equal(isEligibleParentRunState('WAITING_APPROVAL'), true);
+  assert.equal(isEligibleParentRunState('SUSPENDED'), true);
   assert.equal(isEligibleParentRunState('COMPLETED'), true);
   assert.equal(isEligibleParentRunState('FAILED'), true);
   assert.equal(isEligibleParentRunState('INTERRUPTED'), true);
@@ -81,7 +81,7 @@ test('Fix1: isEligibleParentRunState rejects cancelled and unknown/missing state
 test('Fix1: resolveOptimisticEligibleParentRunId adopts candidate for active/suspended states', () => {
   assert.equal(resolveOptimisticEligibleParentRunId(null, 'run-new', 'ACCEPTED'), 'run-new');
   assert.equal(resolveOptimisticEligibleParentRunId(null, 'run-new', 'RUNNING'), 'run-new');
-  assert.equal(resolveOptimisticEligibleParentRunId(null, 'run-new', 'WAITING_APPROVAL'), 'run-new');
+  assert.equal(resolveOptimisticEligibleParentRunId(null, 'run-new', 'SUSPENDED'), 'run-new');
   // Replaces an older eligible parent with a newer active run.
   assert.equal(resolveOptimisticEligibleParentRunId('run-old', 'run-new', 'RUNNING'), 'run-new');
 });
@@ -239,12 +239,12 @@ test('10.5: eligibleParentRunId works after ordinary chat with NO children', () 
   assert.equal(delegationDisabledReason(detail), null);
 });
 
-test('10.5: eligibleParentRunId works while a run is suspended (WAITING_APPROVAL)', () => {
+test('10.5: eligibleParentRunId works while a run is suspended (SUSPENDED)', () => {
   const detail = makeDetail({
     eligibleParentRunId: 'run-suspended',
     activeRunId: null,
     suspendedRunId: 'run-suspended',
-    runState: 'WAITING_APPROVAL',
+    runState: 'SUSPENDED',
   });
   assert.equal(resolveDelegationParentRunId(detail), 'run-suspended');
   assert.equal(delegationDisabledReason(detail), null);

@@ -161,9 +161,13 @@ public final class DemoSimulatedProvider implements ModelProvider {
             DemoScenario scenario,
             CancellationToken cancellation) {
         switch (scenario) {
+            case ORDER_REFUND_FLAGSHIP -> emitOrderRefundFlagship(
+                    accumulator, stream, request, script, cancellation);
             case INCIDENT, CALC, LONG -> {
-                if (script.turn() == 1) {
+                if (!script.toolBatchEmitted()
+                        && DemoStructuredPayloads.currentToolResults(request).isEmpty()) {
                     emitFirstTurn(accumulator, script, scenario, cancellation);
+                    script.state().markToolBatchEmitted();
                     complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
                 } else {
                     emitFinalReport(accumulator, stream, request, script, scenario, cancellation);
@@ -180,6 +184,122 @@ public final class DemoSimulatedProvider implements ModelProvider {
             case SUBRUN -> emitSubrun(accumulator, stream, request, script, cancellation);
             case COMBINED -> emitCombined(accumulator, stream, request, script, cancellation);
         }
+    }
+
+    /**
+     * Executes the flagship multi-step order refund analysis loop using real Ja 1.0 tools:
+     * {@code query_order}/{@code check_inventory} -> {@code ask_user} -> {@code delegate_subtask}
+     * ({@code risk-reviewer}) -> {@code wait_subtasks} -> {@code refund_order} -> {@code OrderAnalysis}.
+     */
+    private void emitOrderRefundFlagship(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        String orderId = "ORD-20261221-1024";
+        if (hasTool(request, "query_order")
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "query_order") == null) {
+            emitThinking(accumulator,
+                    "开始执行旗舰订单退款分析：先并行查询订单详情与仓库库存。",
+                    cancellation);
+            emitToolCall(accumulator, script, "query_order",
+                    JsonObject.builder().put("orderId", orderId).build(), cancellation);
+            if (hasTool(request, "check_inventory")) {
+                emitToolCall(accumulator, script, "check_inventory",
+                        JsonObject.builder().put("orderId", orderId).build(), cancellation);
+            }
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        ToolResultMessage askResult = DemoStructuredPayloads.lastCurrentToolResult(request, "ask_user");
+        if (hasTool(request, "ask_user") && askResult == null) {
+            emitThinking(accumulator,
+                    "订单与库存已核对。现在通过 ask_user 挂起并请操作员补充退款原因与退款方式。",
+                    cancellation);
+            JsonObject schema = JsonObject.builder()
+                    .put("type", "object")
+                    .put("properties", JsonObject.builder()
+                            .put("refundReason", JsonObject.builder()
+                                    .put("type", "string")
+                                    .put("title", "退款原因")
+                                    .put("minLength", 1)
+                                    .put("maxLength", 200)
+                                    .build())
+                            .put("refundMethod", JsonObject.builder()
+                                    .put("type", "string")
+                                    .put("title", "退款方式")
+                                    .put("enum", io.github.kongweiguang.ja.ai.domain.json.JsonArray.of(
+                                            new io.github.kongweiguang.ja.ai.domain.json.JsonString("ORIGINAL_PAYMENT"),
+                                            new io.github.kongweiguang.ja.ai.domain.json.JsonString("STORE_CREDIT")))
+                                    .build())
+                            .build())
+                    .put("required", io.github.kongweiguang.ja.ai.domain.json.JsonArray.of(
+                            new io.github.kongweiguang.ja.ai.domain.json.JsonString("refundReason")))
+                    .build();
+            JsonObject askArgs = JsonObject.builder()
+                    .put("title", "待补充退款信息")
+                    .put("description", "请填写退款原因并选择退款方式，提交后将继续执行风险审核与退款审批。")
+                    .put("schema", schema)
+                    .build();
+            emitToolCall(accumulator, script, "ask_user", askArgs, cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        ToolResultMessage delegate = DemoStructuredPayloads.lastCurrentToolResult(request, "delegate_subtask");
+        if (hasTool(request, "delegate_subtask") && delegate == null) {
+            emitThinking(accumulator,
+                    "已收集操作员补充信息，现在派生只读风险审核子任务 risk-reviewer。",
+                    cancellation);
+            JsonObject args = JsonObject.builder()
+                    .put("profileId", "risk-reviewer")
+                    .put("task", "核验订单 " + orderId + " 的退款风险与库存状态，给出简短审核意见")
+                    .put("backgroundSummary", "主流程订单退款分析派生只读审核")
+                    .put("inheritContext", false)
+                    .build();
+            emitToolCall(accumulator, script, "delegate_subtask", args, cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        if (hasTool(request, "wait_subtasks")
+                && delegate != null
+                && !delegate.isError()
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "wait_subtasks") == null) {
+            String childRunId = extractChildRunId(delegate);
+            if (childRunId != null) {
+                emitThinking(accumulator,
+                        "等待只读风险审核子任务完成并汇总结果。",
+                        cancellation);
+                JsonObject waitArgs = JsonObject.builder()
+                        .put("childRunIds", io.github.kongweiguang.ja.ai.domain.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.domain.json.JsonString(childRunId)))
+                        .put("requireAll", true)
+                        .put("timeoutSeconds", 15)
+                        .build();
+                emitToolCall(accumulator, script, "wait_subtasks", waitArgs, cancellation);
+                complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+                return;
+            }
+        }
+        if (hasTool(request, "refund_order")
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "refund_order") == null) {
+            String reason = extractRefundReason(askResult);
+            emitThinking(accumulator,
+                    "风险审核已结束，现在发起需人工批准的 refund_order；审批通过后写入 DemoRefundLedger。",
+                    cancellation);
+            emitToolCall(accumulator, script, "refund_order",
+                    refundArgs(orderId, "128.00", reason), cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        if (DemoStructuredPayloads.isStructured(request)) {
+            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            emitStructuredPayload(accumulator, stream, request, script, payload,
+                    "全部工具、审核与退款步骤已完成，按 OrderAnalysis 合同输出结构化结论。",
+                    cancellation);
+            return;
+        }
+        emitFinalReport(accumulator, stream, request, script, DemoScenario.ORDER_REFUND_FLAGSHIP, cancellation);
     }
 
     /** Emits one approval-gated refund request, then summarizes the real approval result. */
@@ -370,7 +490,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                         "这是一个计算与知识汇总请求。我先用安全表达式求值器计算，同时检索内置 Ja 知识库，"
                                 + "再核对结果和口径。",
                         cancellation);
-                emitToolCall(accumulator, script, "calculator",
+                emitToolCall(accumulator, script, "calculate",
                         JsonObject.builder()
                                 .put("expression", DemoReportRenderer.extractExpression(script.latestUserText()))
                                 .build(),
@@ -429,6 +549,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
     private static String finalThinking(DemoScenario scenario, String guidance) {
         String steering = guidance == null ? "" : " 用户刚刚发送了新的引导，我会先引用并落实它。";
         return switch (scenario) {
+            case ORDER_REFUND_FLAGSHIP -> "订单查询、库存核验、用户补充、风险审核与退款结果已齐备，正在汇总最终结论。" + steering;
             case INCIDENT -> "三类工具结果已经返回。我要交叉检查指标、时间和 SOP，区分已证实事实与待验证假设。" + steering;
             case CALC -> "计算和知识检索结果已齐备，接下来汇总数值、依据与注意事项。" + steering;
             case LONG -> "批处理结果已返回，我会结合任务状态和用户最新引导调整后续方案。" + steering;
@@ -505,7 +626,9 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 turn,
                 latest,
                 snapshot.guidance(),
-                snapshot.originalPrompt());
+                snapshot.originalPrompt(),
+                snapshot.toolBatchEmitted(),
+                existing);
     }
 
     /** Resolves the effective scenario from real request shape before prompt-only fallback. */
@@ -519,6 +642,14 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 && hasAttachments
                 && DemoStructuredPayloads.mentionsOrderOrRefund(prompt)) {
             return DemoScenario.COMBINED;
+        }
+        if (stored == DemoScenario.ORDER_REFUND_FLAGSHIP) {
+            return DemoScenario.ORDER_REFUND_FLAGSHIP;
+        }
+        if (stored == DemoScenario.APPROVAL_SINGLE
+                || stored == DemoScenario.APPROVAL_BATCH
+                || stored == DemoScenario.APPROVAL_EXPIRY) {
+            return stored;
         }
         if (structured) {
             return DemoScenario.STRUCTURED_RETRY;
@@ -583,13 +714,40 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 .build();
     }
 
-    /** Builds a deterministic subtask request that cannot recursively trigger the subrun scenario. */
+    /** Builds a deterministic subtask request matching Ja 1.0 {@code DelegateSubtaskTool} schema. */
     private static JsonObject delegateArgs() {
         return JsonObject.builder()
+                .put("profileId", "risk-reviewer")
                 .put("task", "分析订单数据库查询性能与索引健康状态，列出主要风险与优化建议")
-                .put("background", "来自父会话的独立分析请求")
+                .put("backgroundSummary", "来自父会话的独立分析请求")
                 .put("inheritContext", true)
                 .build();
+    }
+
+    /** Extracts the child run identifier from a {@code delegate_subtask} JSON result. */
+    private String extractChildRunId(ToolResultMessage delegate) {
+        JsonObject handle = childHandle(delegate);
+        return handle == null ? null : handle.getString("childRunId");
+    }
+
+    /** Extracts the operator-supplied refund reason from an {@code ask_user} result. */
+    private String extractRefundReason(ToolResultMessage askResult) {
+        if (askResult == null || askResult.isError()) {
+            return "商品运输破损";
+        }
+        try {
+            String raw = textOf(askResult.content());
+            if (raw.stripLeading().startsWith("{")) {
+                JsonObject parsed = codec.parseObject(raw);
+                String reason = parsed.getString("refundReason");
+                if (reason != null && !reason.isBlank()) {
+                    return reason.strip();
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall through to deterministic default reason.
+        }
+        return "商品运输破损";
     }
 
     /** Extracts childSessionId and childRunId from a real delegate_subtask result. */
@@ -695,6 +853,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
             int turn,
             String latestUserText,
             String guidance,
-            String originalPrompt) {
+            String originalPrompt,
+            boolean toolBatchEmitted,
+            DemoScriptState state) {
     }
 }

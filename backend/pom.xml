@@ -15,7 +15,7 @@
     <artifactId>ja-agent-demo-backend</artifactId>
     <version>1.0.0-SNAPSHOT</version>
     <name>Ja Agent Demo Backend</name>
-    <description>Production-oriented Spring Boot reference application for the Ja Agent framework.</description>
+    <description>Production-oriented Spring Boot reference application for the Ja 1.0 Agent framework.</description>
 
     <licenses>
         <license>
@@ -31,7 +31,7 @@
         <maven.compiler.parameters>true</maven.compiler.parameters>
         <jackson-bom.version>2.19.4</jackson-bom.version>
         <junit-jupiter.version>5.12.2</junit-jupiter.version>
-        <ja.version>0.3.2</ja.version>
+        <ja.version>1.0.0</ja.version>
         <okhttp.version>4.12.0</okhttp.version>
     </properties>
 
@@ -90,6 +90,12 @@
             <optional>true</optional>
         </dependency>
 
+        <dependency>
+            <groupId>io.github.kongweiguang</groupId>
+            <artifactId>ja-agent-testkit</artifactId>
+            <version>${ja.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>

@@ -91,7 +91,7 @@ function emit(
   return result;
 }
 
-test('run_suspended closes SSE without reconnecting and keeps the cursor for same-epoch resume', async () => {
+test('run.suspended closes SSE without reconnecting and keeps the cursor for same-epoch resume', async () => {
   const harness = createHarness();
   harness.manager.ensure('sess-1', 'run-1', { streamEpoch: 'epoch-1' });
   await flush();
@@ -102,8 +102,8 @@ test('run_suspended closes SSE without reconnecting and keeps the cursor for sam
   assert.equal(stream.options.afterSequence, 0);
   assert.equal(stream.options.streamEpoch, 'epoch-1');
 
-  emit(stream, 'approval_requested', { sequence: 1, streamEpoch: 'epoch-1' });
-  assert.equal(emit(stream, 'run_suspended', { sequence: 2, streamEpoch: 'epoch-1' }), true);
+  emit(stream, 'suspension.opened', { sequence: 1, streamEpoch: 'epoch-1' });
+  assert.equal(emit(stream, 'run.suspended', { sequence: 2, streamEpoch: 'epoch-1' }), true);
   stream.resolve('suspended');
   await flush(8);
 
@@ -153,15 +153,15 @@ test('epoch change notifies the store and resets the cursor; a new epoch resumes
   await flush();
   const first = harness.streams[0];
 
-  emit(first, 'approval_requested', { sequence: 5, streamEpoch: 'epoch-1' });
+  emit(first, 'suspension.opened', { sequence: 5, streamEpoch: 'epoch-1' });
   assert.equal(harness.epochChanges.length, 0);
 
   // Server restarted: the epoch advances and sequences begin again from 1.
   first.options.onEpochChange?.('epoch-2');
-  emit(first, 'message_start', { sequence: 1, streamEpoch: 'epoch-2', messageType: 'assistant' });
+  emit(first, 'message.start', { sequence: 1, streamEpoch: 'epoch-2', messageType: 'assistant' });
   assert.deepEqual(harness.epochChanges, [{ sessionId: 'sess-1', runId: 'run-1', epoch: 'epoch-2' }]);
 
-  emit(first, 'run_suspended', { sequence: 2, streamEpoch: 'epoch-2' });
+  emit(first, 'run.suspended', { sequence: 2, streamEpoch: 'epoch-2' });
   first.resolve('suspended');
   await flush(8);
   assert.equal(harness.streams.length, 1);
@@ -249,11 +249,11 @@ test('terminal event converges without reconnect and later ensure does not resta
   await flush();
   const stream = harness.streams[0];
 
-  emit(stream, 'message_start', { sequence: 1, streamEpoch: 'epoch-1', messageType: 'assistant' });
-  assert.equal(emit(stream, 'run_completed', { sequence: 2, streamEpoch: 'epoch-1', state: 'COMPLETED' }), false);
+  emit(stream, 'message.start', { sequence: 1, streamEpoch: 'epoch-1', messageType: 'assistant' });
+  assert.equal(emit(stream, 'run.completed', { sequence: 2, streamEpoch: 'epoch-1', state: 'COMPLETED' }), false);
   await flush(8);
 
-  assert.deepEqual(harness.terminals, [{ sessionId: 'sess-1', runId: 'run-1', eventName: 'run_completed' }]);
+  assert.deepEqual(harness.terminals, [{ sessionId: 'sess-1', runId: 'run-1', eventName: 'run.completed' }]);
   assert.equal(harness.streams.length, 1);
   assert.equal(harness.waitCalls, 0);
   assert.equal(harness.unrecoverable.length, 0);

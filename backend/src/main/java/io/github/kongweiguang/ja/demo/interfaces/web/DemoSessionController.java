@@ -2,25 +2,26 @@
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
 import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
 import io.github.kongweiguang.ja.agent.domain.context.CompactionTrigger;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.domain.session.SessionReadView;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
+import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
 import io.github.kongweiguang.ja.demo.application.DemoObservabilityService;
 import io.github.kongweiguang.ja.demo.application.DemoOperatorContext;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.BranchRequest;
-import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ChildRunView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactResponse;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ContextUsageView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CreateSessionRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.OperationLookupResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RenameSessionRequest;
-import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionContextView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionDetail;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionSummary;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.StructuredOutputView;
@@ -30,6 +31,8 @@ import jakarta.validation.Valid;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -42,10 +45,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * REST adapter for durable sessions, active-path details, tree branches, and compaction.
- *
- * <p>Every session-scoped read and mutation derives its full {@link SessionKey} from the same
- * resolved operator used by run, approval, attachment, SSE, output, and child-run adapters.
+ * REST adapter for durable Ja 1.0 sessions, active-path views, tree branching, and compaction.
  *
  * @author kongweiguang
  */
@@ -57,21 +57,13 @@ public class DemoSessionController {
     private final DemoStreamEpochResolver epochResolver;
     private final DemoObservabilityService observabilityService;
 
-    /** Creates the session controller with shared runtime, ownership, and epoch boundaries. */
-    public DemoSessionController(
-            DemoRuntimeManager manager,
-            DemoOperatorPrincipalResolver principalResolver,
-            DemoStreamEpochResolver epochResolver) {
-        this(manager, principalResolver, epochResolver, (DemoObservabilityService) null);
-    }
-
-    /** Creates the session controller with optional observability recording for manual compactions. */
-    @org.springframework.beans.factory.annotation.Autowired
+    /** Creates the session controller with optional observability recording. */
+    @Autowired
     public DemoSessionController(
             DemoRuntimeManager manager,
             DemoOperatorPrincipalResolver principalResolver,
             DemoStreamEpochResolver epochResolver,
-            org.springframework.beans.factory.ObjectProvider<DemoObservabilityService> observabilityProvider) {
+            ObjectProvider<DemoObservabilityService> observabilityProvider) {
         this(
                 manager,
                 principalResolver,
@@ -79,7 +71,7 @@ public class DemoSessionController {
                 observabilityProvider == null ? null : observabilityProvider.getIfAvailable());
     }
 
-    /** Creates the session controller with explicit observability recording. */
+    /** Creates the session controller with explicit dependencies for unit testing. */
     public DemoSessionController(
             DemoRuntimeManager manager,
             DemoOperatorPrincipalResolver principalResolver,
@@ -91,18 +83,16 @@ public class DemoSessionController {
         this.observabilityService = observabilityService;
     }
 
-    /** Lists only durable session summaries in the caller's ownership partition. */
+    /** Lists durable session summaries owned by the resolved operator. */
     @GetMapping
     public List<SessionSummary> sessions(HttpServletRequest request) {
         DemoOperatorContext operator = principalResolver.resolve(request);
         return manager.listSessions(operator).stream()
-                .map(SessionSnapshot::sessionId)
-                .map(sessionId -> manager.session(sessionId, operator))
-                .map(session -> summary(session, operator))
+                .map(snapshot -> summary(snapshot.key()))
                 .toList();
     }
 
-    /** Creates a session and returns its initial version-zero summary. */
+    /** Creates a durable session inside the resolved operator's partition. */
     @PostMapping
     public ResponseEntity<SessionSummary> create(
             @Valid @RequestBody(required = false) CreateSessionRequest request,
@@ -110,25 +100,21 @@ public class DemoSessionController {
         DemoOperatorContext operator = principalResolver.resolve(servletRequest);
         SessionSnapshot created = manager.createSession(
                 request == null ? null : request.title(), operator);
-        AgentSession session = manager.session(created.sessionId(), operator);
-        return ResponseEntity.status(HttpStatus.CREATED).body(summary(session, operator));
+        return ResponseEntity.status(HttpStatus.CREATED).body(summary(created.key()));
     }
 
-    /** Renames a session through the optimistic-version application boundary. */
+    /** Renames an owned session via optimistic metadata CAS. */
     @PatchMapping("/{sessionId}")
     public SessionSummary rename(
             @PathVariable String sessionId,
             @Valid @RequestBody RenameSessionRequest request,
             HttpServletRequest servletRequest) {
-        if (request == null) {
-            throw new IllegalArgumentException("Request body is required");
-        }
         DemoOperatorContext operator = principalResolver.resolve(servletRequest);
-        manager.renameSession(sessionId, request.title(), operator);
-        return summary(manager.session(sessionId, operator), operator);
+        SessionSnapshot updated = manager.renameSession(sessionId, request.title(), operator);
+        return summary(updated.key());
     }
 
-    /** Deletes an idle session and all of its durable entries. */
+    /** Permanently deletes an idle session owned by the caller. */
     @DeleteMapping("/{sessionId}")
     public ResponseEntity<Void> delete(
             @PathVariable String sessionId, HttpServletRequest request) {
@@ -136,14 +122,25 @@ public class DemoSessionController {
         return ResponseEntity.noContent().build();
     }
 
-    /** Returns the current active root-to-tip conversation path with recovery projections. */
+    /** Returns the active conversation path and authoritative run/suspension state. */
     @GetMapping("/{sessionId}")
-    public SessionDetail detail(
-            @PathVariable String sessionId, HttpServletRequest request) {
+    public SessionDetail detail(@PathVariable String sessionId, HttpServletRequest request) {
         return renderDetail(sessionId, principalResolver.resolve(request));
     }
 
-    /** Resolves one exact durable operation key without adopting an unrelated active run. */
+    /** Returns the planner-calibrated context window usage for an owned session. */
+    @GetMapping("/{sessionId}/context")
+    public ContextUsageView context(@PathVariable String sessionId, HttpServletRequest request) {
+        DemoRuntimeManager.ContextUsageSnapshot snapshot =
+                manager.contextUsageSnapshot(sessionId, principalResolver.resolve(request));
+        return DemoViewMapper.contextUsage(
+                snapshot.usage(),
+                snapshot.config(),
+                snapshot.activeMessageCount(),
+                snapshot.compactedMessageCount());
+    }
+
+    /** Resolves one durable operation key inside the caller's session partition. */
     @GetMapping("/{sessionId}/operations/{operationKey}")
     public OperationLookupResponse operation(
             @PathVariable String sessionId,
@@ -152,47 +149,30 @@ public class DemoSessionController {
         DemoOperatorContext operator = principalResolver.resolve(request);
         SessionKey key = operator.sessionKey(sessionId);
         StoredRun stored = manager.findOperation(key, operationKey)
-                .orElseThrow(() -> new DemoNotFoundException(
-                        "Operation not found: " + operationKey));
+                .orElseThrow(() -> new DemoNotFoundException("Operation not found: " + operationKey));
         return new OperationLookupResponse(
-                operationKey,
-                stored.runId(),
-                stored.state().name(),
-                epochResolver.epochFor(stored.runId()));
+                operationKey, stored.runId(), stored.state().name(), epochResolver.epochFor(stored.runId()));
     }
 
-    /** Returns all branches, including nodes outside the current tip. */
+    /** Returns all tree nodes including inactive branches. */
     @GetMapping("/{sessionId}/tree")
-    public TreeResponse tree(
-            @PathVariable String sessionId, HttpServletRequest request) {
+    public TreeResponse tree(@PathVariable String sessionId, HttpServletRequest request) {
         DemoOperatorContext operator = principalResolver.resolve(request);
         return DemoViewMapper.tree(manager.session(sessionId, operator));
     }
 
-    /** Switches the tip to an existing entry without deleting any historical branch. */
+    /** Switches the session's active tip to an existing entry without deleting history. */
     @PostMapping("/{sessionId}/branch")
     public SessionDetail branch(
             @PathVariable String sessionId,
             @Valid @RequestBody BranchRequest request,
             HttpServletRequest servletRequest) {
-        if (request == null) {
-            throw new IllegalArgumentException("Request body is required");
-        }
         DemoOperatorContext operator = principalResolver.resolve(servletRequest);
         manager.branch(sessionId, request.targetEntryId(), operator);
         return renderDetail(sessionId, operator);
     }
 
-    /** Returns live context-window token accounting and active vs compacted message counts. */
-    @GetMapping("/{sessionId}/context")
-    public SessionContextView context(
-            @PathVariable String sessionId, HttpServletRequest request) {
-        DemoOperatorContext operator = principalResolver.resolve(request);
-        AgentSession session = manager.session(sessionId, operator);
-        return DemoViewMapper.sessionContext(session, manager.currentConfig());
-    }
-
-    /** Manually compacts an idle session with optional custom focus instructions. */
+    /** Manually compacts an idle session through the unified {@link CompactionOutcome} API. */
     @PostMapping("/{sessionId}/compact")
     public CompactResponse compact(
             @PathVariable String sessionId,
@@ -203,76 +183,47 @@ public class DemoSessionController {
                 ? CompactionRequest.manual()
                 : new CompactionRequest(
                         CompactionTrigger.MANUAL, body.customInstructions(), body.operationKey());
-        CompactionResult result = manager.session(sessionId, operator).compact(compactionRequest);
+        CompactionOutcome outcome = manager.session(sessionId, operator).compact(compactionRequest);
         if (observabilityService != null) {
-            observabilityService.recordManualCompaction(result);
+            observabilityService.recordManualCompaction(outcome, compactionRequest.trigger().name());
         }
-        return DemoViewMapper.compactionResult(result, compactionRequest.trigger().name());
+        return DemoViewMapper.compactionOutcome(outcome, compactionRequest.trigger().name());
     }
 
-    /** Projects one session summary including run state and only genuinely pending approvals. */
-    private SessionSummary summary(AgentSession session, DemoOperatorContext operator) {
-        String sessionId = session.sessionId();
-        int pendingApprovalCount = manager.approvalBatch(session.key())
-                .map(snapshot -> pendingApprovalCount(snapshot.view()))
+    private SessionSummary summary(SessionKey key) {
+        SessionReadView readView = manager.store().readActive(key);
+        StoredRun latestRun = manager.latestRun(key).orElse(null);
+        int pendingCount = manager.openSuspensionForSession(key)
+                .map(DemoSessionController::pendingSuspensionCount)
                 .orElse(0);
-        var runSnapshot = manager.sessionRunSnapshot(sessionId, operator);
-        return DemoViewMapper.summary(
-                session,
-                runSnapshot.activeRunId(),
-                runSnapshot.suspendedRunId(),
-                runSnapshot.runState(),
-                pendingApprovalCount);
+        return DemoViewMapper.summary(readView, latestRun, pendingCount);
     }
 
-    /** Counts only PENDING items; approved, denied, expired, and cancelled items never inflate badges. */
-    static int pendingApprovalCount(
-            io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchView batch) {
+    private static int pendingSuspensionCount(SuspensionBatch batch) {
         if (batch == null) {
             return 0;
         }
-        return (int) batch.approvals().stream()
-                .filter(item -> item.status() == ApprovalStatus.PENDING)
+        return (int) batch.items().stream()
+                .filter(item -> item.state() == ItemState.PENDING)
                 .count();
     }
 
-    /** Projects one detail with durable structured messages, epoch, operation key, and children. */
     private SessionDetail renderDetail(String sessionId, DemoOperatorContext operator) {
-        SessionKey key = operator.sessionKey(sessionId);
-        AgentSession session = manager.session(key);
-        DemoRuntimeManager.ApprovalBatchSnapshot approval = manager.approvalBatch(key).orElse(null);
-        DemoApiModels.ApprovalBatchView pendingApproval = approval == null
-                ? null
-                : DemoViewMapper.approvalBatch(approval.view(), approval.state());
-        var runSnapshot = manager.sessionRunSnapshot(sessionId, operator);
-        List<ChildRunView> children = manager.listSessionChildren(sessionId, operator).stream()
-                .map(item -> DemoViewMapper.childRun(
-                        item.childSessionId(),
-                        item.childRunId(),
-                        item.parentSessionId(),
-                        item.parentRunId(),
-                        item.title(),
-                        item.state(),
-                        item.turns(),
-                        item.summary(),
-                        item.errorMessage(),
-                        item.durationMillis(),
-                        item.createdAt()))
-                .toList();
+        AgentSession session = manager.session(sessionId, operator);
+        SessionKey key = session.key();
+        List<StoredRun> runs = manager.store().listRuns(key);
+        StoredRun latestRun = runs.isEmpty() ? null : runs.getLast();
+        SuspensionBatch suspension = manager.openSuspensionForSession(key).orElse(null);
+        List<StoredRun> children = manager.listSessionChildren(sessionId, operator);
         Map<String, StructuredOutputView> structuredOutputs = new LinkedHashMap<>();
-        manager.structuredOutputs(sessionId, operator).forEach((entryId, snapshot) ->
-                structuredOutputs.put(entryId, DemoViewMapper.structuredOutput(snapshot)));
+        for (StoredRun run : runs) {
+            StructuredOutputView output = DemoViewMapper.structuredOutput(run);
+            if (output != null && run.finalEntryId() != null) {
+                structuredOutputs.put(run.finalEntryId(), output);
+            }
+        }
+        String streamEpoch = latestRun == null ? null : epochResolver.epochFor(latestRun.runId());
         return DemoViewMapper.detail(
-                session,
-                runSnapshot.activeRunId(),
-                runSnapshot.suspendedRunId(),
-                runSnapshot.runState(),
-                pendingApproval,
-                children,
-                structuredOutputs,
-                epochResolver.epochFor(runSnapshot.recoveryRunId()),
-                runSnapshot.activeOperationKey(),
-                runSnapshot.eligibleParentRunId(),
-                runSnapshot.hasRuns());
+                session, latestRun, suspension, children, structuredOutputs, streamEpoch, !runs.isEmpty());
     }
 }

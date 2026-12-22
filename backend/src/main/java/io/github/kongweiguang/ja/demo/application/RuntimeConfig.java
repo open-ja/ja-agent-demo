@@ -57,7 +57,8 @@ public record RuntimeConfig(
             DEMO_API,
             ModelApi.OPENAI_COMPLETIONS,
             ModelApi.OPENAI_RESPONSES,
-            ModelApi.ANTHROPIC_MESSAGES);
+            ModelApi.ANTHROPIC_MESSAGES,
+            ModelApi.GOOGLE_GEMINI);
     private static final Set<String> SUPPORTED_SUMMARY_MODES = Set.of(
             "auto", "model", "deterministic");
 
@@ -273,6 +274,7 @@ public record RuntimeConfig(
             case "magpie" -> "MAGPIE_API_KEY";
             case "anthropic" -> "ANTHROPIC_API_KEY";
             case "deepseek" -> "DEEPSEEK_API_KEY";
+            case "google", "gemini" -> "GEMINI_API_KEY";
             case "demo" -> "DEMO_API_KEY";
             default -> "OPENAI_API_KEY";
         };
@@ -283,6 +285,7 @@ public record RuntimeConfig(
         return switch (api) {
             case DEMO_API -> "demo";
             case ModelApi.ANTHROPIC_MESSAGES -> "anthropic";
+            case ModelApi.GOOGLE_GEMINI -> "google";
             default -> "openai";
         };
     }
@@ -301,6 +304,9 @@ public record RuntimeConfig(
         if (ModelApi.ANTHROPIC_MESSAGES.equals(api)) {
             return "claude-3-5-sonnet-latest";
         }
+        if (ModelApi.GOOGLE_GEMINI.equals(api)) {
+            return "gemini-2.5-flash";
+        }
         return "gpt-4.1-mini";
     }
 
@@ -311,6 +317,9 @@ public record RuntimeConfig(
         }
         if (ModelApi.ANTHROPIC_MESSAGES.equals(api)) {
             return "https://api.anthropic.com/v1/messages";
+        }
+        if (ModelApi.GOOGLE_GEMINI.equals(api)) {
+            return "https://generativelanguage.googleapis.com/v1beta";
         }
         if (ModelApi.OPENAI_RESPONSES.equals(api)) {
             return "https://api.openai.com/v1/responses";

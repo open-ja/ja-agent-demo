@@ -19,7 +19,7 @@ test('P1-03: payload epoch mismatch returns before the same frame can overwrite 
   runtime.window = globalThis;
   runtime.document = { addEventListener: () => undefined, removeEventListener: () => undefined, hidden: false };
   runtime.fetch = async () => new Response(
-    'data: {"sequence":6,"streamEpoch":"epoch-new","type":"message_delta","deltaType":"text_delta","delta":"stale"}\n\n',
+    'data: {"sequence":6,"streamEpoch":"epoch-new","type":"message.delta","deltaType":"text_delta","delta":"stale"}\n\n',
     { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
   );
 
