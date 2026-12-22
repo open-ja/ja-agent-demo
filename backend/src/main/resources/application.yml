@@ -73,6 +73,21 @@ ja:
     operator-header: ${JA_DEMO_OPERATOR_HEADER:X-Ja-Operator}
     allowed-origins: ${JA_DEMO_CORS_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
     mcp-servers: []
+    capability-overrides:
+      - provider: magpie
+        origin: http://127.0.0.1:3425
+        tools: true
+        image: true
+        pdf: true
+        text-document: true
+        tool-choice: true
+      - provider: magpie
+        origin: http://localhost:3425
+        tools: true
+        image: true
+        pdf: true
+        text-document: true
+        tool-choice: true
 
 management:
   endpoints:

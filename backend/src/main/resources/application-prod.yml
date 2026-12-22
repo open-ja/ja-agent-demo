@@ -20,6 +20,7 @@ ja:
     # Production never reads developer credential files and does not enable Vite origins.
     read-local-pi-auth: false
     allowed-origins: []
+    capability-overrides: []
 
 logging:
   level:

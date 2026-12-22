@@ -294,6 +294,50 @@ class RuntimeRouteFactoryTest {
         assertThat(textOnlyCaps.allowedMimeTypes()).isEmpty();
     }
 
+    /** Local Magpie override enables image/PDF/textDocument on port 3425 only, across OpenAI APIs. */
+    @Test
+    void localMagpieOverrideEnablesMultimodalWithoutAffectingOtherOrigins() {
+        DemoProperties properties = new DemoProperties();
+        DemoProperties.CapabilityOverride magpieOverride = new DemoProperties.CapabilityOverride();
+        magpieOverride.setProvider("magpie");
+        magpieOverride.setOrigin("http://127.0.0.1:3425");
+        magpieOverride.setTools(true);
+        magpieOverride.setImage(true);
+        magpieOverride.setPdf(true);
+        magpieOverride.setTextDocument(true);
+        magpieOverride.setToolChoice(true);
+        properties.setCapabilityOverrides(List.of(magpieOverride));
+
+        ModelCapabilities completionsCaps = RuntimeRouteFactory.modelRef(live(
+                "magpie",
+                ModelApi.OPENAI_COMPLETIONS,
+                "auto/deepseek-v4.1-flash",
+                "http://127.0.0.1:3425/v1"), properties).capabilities();
+        assertThat(completionsCaps.inputModalities()).containsExactlyInAnyOrder(
+                MediaModality.TEXT, MediaModality.IMAGE, MediaModality.PDF, MediaModality.TEXT_DOCUMENT);
+        assertThat(completionsCaps.allowedMimeTypes()).containsExactlyInAnyOrder(
+                "image/png", "image/jpeg", "image/webp", "image/gif",
+                "application/pdf",
+                "text/plain", "text/markdown", "text/csv", "application/json");
+        assertThat(completionsCaps.namedToolChoice()).isTrue();
+
+        ModelCapabilities responsesCaps = RuntimeRouteFactory.modelRef(live(
+                "magpie",
+                ModelApi.OPENAI_RESPONSES,
+                "auto/deepseek-v4.1-flash",
+                "http://127.0.0.1:3425/v1"), properties).capabilities();
+        assertThat(responsesCaps.supportsModality(MediaModality.IMAGE)).isTrue();
+        assertThat(responsesCaps.supportsModality(MediaModality.PDF)).isTrue();
+
+        ModelCapabilities otherOriginCaps = RuntimeRouteFactory.modelRef(live(
+                "magpie",
+                ModelApi.OPENAI_COMPLETIONS,
+                "auto/deepseek-v4.1-flash",
+                "https://other-gateway.example.com/v1"), properties).capabilities();
+        assertThat(otherOriginCaps.supportsModality(MediaModality.IMAGE)).isFalse();
+        assertThat(otherOriginCaps.supportsModality(MediaModality.PDF)).isFalse();
+    }
+
     /**
      * Route-scoped CapabilityOverride matches ONLY its specified origin/provider/api (P1-07).
      * An override scoped to one gateway must not bleed onto a different gateway with the same
