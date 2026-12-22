@@ -33,7 +33,7 @@ import type {
   UnknownOutcome,
   WaitChildrenResponse,
 } from '../types';
-import { isOutcomeUnknownError, isRetryableError } from './errorCodes.ts';
+import { isAdmissionOutcomeUnknownError, isOutcomeUnknownError, isRetryableError } from './errorCodes.ts';
 
 const API_BASE = '/api/v1';
 
@@ -65,8 +65,8 @@ export class ApiError extends Error {
     this.problem = problem;
     this.errorCode = problem?.errorCode || problem?.code || undefined;
     // Respect explicit backend retryability metadata first; fall back to status-based defaults.
-    // B0400 (RUN_OUTCOME_UNKNOWN) is forced non-retryable even though it arrives as HTTP 409.
-    if (isOutcomeUnknownError(this)) {
+    // B0400 (RUN_OUTCOME_UNKNOWN) and C0409 (RUN_ADMISSION_OUTCOME_UNKNOWN) are forced non-retryable.
+    if (isOutcomeUnknownError(this) || isAdmissionOutcomeUnknownError(this)) {
       this.retryable = false;
     } else if (typeof problem?.retryable === 'boolean') {
       this.retryable = problem.retryable;

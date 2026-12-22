@@ -331,7 +331,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                 <ShieldAlert className="h-3 w-3" aria-hidden="true" />
               ) : interactionState.kind === 'awaiting_input' ? (
                 <HelpCircle className="h-3 w-3" aria-hidden="true" />
-              ) : interactionState.kind === 'waiting_children' ? (
+              ) : interactionState.kind === 'waiting_children' || interactionState.kind === 'cancel_requested' ? (
                 <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
               ) : interactionState.kind === 'running' ? (
                 <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
@@ -368,7 +368,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
           </div>
           <p className="mt-0.5 truncate text-[10px] text-faint">
             {selectedSessionId
-              ? `${messages.length} 条消息${children.length > 0 ? ` · ${children.length} 个子任务` : ''} · ${interactionState.isBlocked ? interactionState.headerLabel : interactionState.kind === 'running' ? 'Agent 运行中' : '就绪'}`
+              ? `${messages.length} 条消息${children.length > 0 ? ` · ${children.length} 个子任务` : ''} · ${interactionState.kind === 'cancel_requested' ? '正在取消' : interactionState.isBlocked ? interactionState.headerLabel : interactionState.kind === 'running' ? 'Agent 运行中' : '就绪'}`
               : '发送第一条消息以创建会话'}
           </p>
         </div>

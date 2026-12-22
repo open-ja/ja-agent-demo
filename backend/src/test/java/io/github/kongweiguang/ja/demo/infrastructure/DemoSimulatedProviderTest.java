@@ -26,14 +26,18 @@ import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.demo.domain.output.DemoOutputContracts;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -575,6 +579,70 @@ class DemoSimulatedProviderTest {
             assertThat(turn1.toolCalls()).isEmpty();
             assertThat(turn1.text()).contains(scenarioCase[3]);
         }
+    }
+
+    /** Verifies 3-arg stream delivers all events including Done synchronously to sink before result(). */
+    @Test
+    void modelEventSinkReceivesOrderedEventsIncludingDoneBeforeStreamCompletes() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        List<AssistantMessageEvent> sinkEvents = Collections.synchronizedList(new ArrayList<>());
+        AtomicBoolean resultDoneWhenTerminalDelivered = new AtomicBoolean();
+        AtomicReference<EventStream<AssistantMessageEvent, AssistantMessage>> streamRef =
+                new AtomicReference<>();
+        ModelEventSink sink = event -> {
+            if (event instanceof AssistantMessageEvent.Done) {
+                EventStream<AssistantMessageEvent, AssistantMessage> active = streamRef.get();
+                resultDoneWhenTerminalDelivered.set(
+                        active != null && active.result().toCompletableFuture().isDone());
+            }
+            sinkEvents.add(event);
+        };
+        CompletionRequest req = request(
+                "run-sink-done", 0, List.of(UserMessage.text("你好")), List.of(), null);
+        try (CancellationTokenSource cancellation = new CancellationTokenSource();
+                EventStream<AssistantMessageEvent, AssistantMessage> stream =
+                        provider.stream(req, cancellation, sink)) {
+            streamRef.set(stream);
+            AssistantMessage message = stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertThat(message.stopReason()).isEqualTo(StopReason.STOP);
+        }
+        assertThat(sinkEvents).isNotEmpty();
+        assertThat(sinkEvents.getFirst()).isInstanceOf(AssistantMessageEvent.Start.class);
+        assertThat(sinkEvents.getLast()).isInstanceOf(AssistantMessageEvent.Done.class);
+        assertThat(resultDoneWhenTerminalDelivered).isFalse();
+    }
+
+    /** Verifies pre-cancelled 3-arg stream delivers terminal Error to sink before failing result(). */
+    @Test
+    void modelEventSinkReceivesErrorBeforeStreamFails() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        List<AssistantMessageEvent> sinkEvents = Collections.synchronizedList(new ArrayList<>());
+        AtomicBoolean resultDoneWhenErrorDelivered = new AtomicBoolean();
+        AtomicReference<EventStream<AssistantMessageEvent, AssistantMessage>> streamRef =
+                new AtomicReference<>();
+        ModelEventSink sink = event -> {
+            if (event instanceof AssistantMessageEvent.Error) {
+                EventStream<AssistantMessageEvent, AssistantMessage> active = streamRef.get();
+                resultDoneWhenErrorDelivered.set(
+                        active != null && active.result().toCompletableFuture().isDone());
+            }
+            sinkEvents.add(event);
+        };
+        CompletionRequest req = request(
+                "run-sink-error", 0, List.of(UserMessage.text("你好")), List.of(), null);
+        try (CancellationTokenSource cancellation = new CancellationTokenSource()) {
+            cancellation.cancel("test pre-cancel");
+            try (EventStream<AssistantMessageEvent, AssistantMessage> stream =
+                    provider.stream(req, cancellation, sink)) {
+                streamRef.set(stream);
+                assertThat(org.assertj.core.api.Assertions.catchThrowable(
+                        () -> stream.result().toCompletableFuture().get(5, TimeUnit.SECONDS)))
+                        .isNotNull();
+            }
+        }
+        assertThat(sinkEvents).isNotEmpty();
+        assertThat(sinkEvents.getLast()).isInstanceOf(AssistantMessageEvent.Error.class);
+        assertThat(resultDoneWhenErrorDelivered).isFalse();
     }
 
     /** Drains one provider stream to its terminal assistant message. */

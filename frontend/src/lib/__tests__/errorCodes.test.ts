@@ -4,12 +4,14 @@ import {
   ERR_APPROVAL_CONFLICT,
   ERR_APPROVAL_EXPIRED,
   ERR_RUN_OUTCOME_UNKNOWN,
+  ERR_RUN_ADMISSION_OUTCOME_UNKNOWN,
   ERR_ATTACHMENT_TOO_LARGE,
   ERR_INVALID_ATTACHMENT,
   ERR_UNSUPPORTED_MEDIA,
   ERR_OUTPUT_VALIDATION_FAILED,
   ERR_UNSUPPORTED_RESPONSE_FORMAT,
   isOutcomeUnknownError,
+  isAdmissionOutcomeUnknownError,
   isApprovalConflictError,
   isApprovalExpiredError,
   isAttachmentTooLargeError,
@@ -20,6 +22,7 @@ import {
   isRetryableError,
   hasErrorCode,
   OUTCOME_UNKNOWN_MESSAGE,
+  ADMISSION_OUTCOME_UNKNOWN_MESSAGE,
 } from '../errorCodes.ts';
 import { ApiError } from '../api.ts';
 
@@ -34,6 +37,7 @@ test('error code constants match the real Ja wire codes', () => {
   assert.equal(ERR_APPROVAL_CONFLICT, 'A0409');
   assert.equal(ERR_APPROVAL_EXPIRED, 'A0410');
   assert.equal(ERR_RUN_OUTCOME_UNKNOWN, 'B0400');
+  assert.equal(ERR_RUN_ADMISSION_OUTCOME_UNKNOWN, 'C0409');
   assert.equal(ERR_ATTACHMENT_TOO_LARGE, 'A0702');
   assert.equal(ERR_INVALID_ATTACHMENT, 'A0701');
   assert.equal(ERR_UNSUPPORTED_MEDIA, 'A0415');
@@ -181,4 +185,20 @@ test('ApiError respects backend retryable metadata for non-B0400 errors', () => 
   assert.equal(retryable.retryable, true);
   const nonRetryable = new ApiError('bad', 400, { retryable: false });
   assert.equal(nonRetryable.retryable, false);
+});
+
+test('C0409 (RUN_ADMISSION_OUTCOME_UNKNOWN) is non-retryable and distinct from approval conflict', () => {
+  const error = new ApiError('admission unknown', 409, { code: 'C0409', retryable: true });
+  assert.equal(isAdmissionOutcomeUnknownError(error), true);
+  assert.equal(isOutcomeUnknownError(error), false);
+  assert.equal(isApprovalConflictError(error), false);
+  assert.equal(isRetryableError(error), false);
+  assert.equal(error.retryable, false);
+
+  const legacy = makeError(409, 'RUN_ADMISSION_OUTCOME_UNKNOWN');
+  assert.equal(isAdmissionOutcomeUnknownError(legacy), true);
+  assert.equal(isRetryableError(legacy), false);
+
+  assert.match(ADMISSION_OUTCOME_UNKNOWN_MESSAGE, /切勿/);
+  assert.match(ADMISSION_OUTCOME_UNKNOWN_MESSAGE, /会话与运行状态/);
 });

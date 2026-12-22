@@ -229,3 +229,40 @@ test('reduceRunEvent handles tool.outcome_resolved, wire budget decimal strings,
   assert.equal(snap.unknownOutcomes.length, 0);
   assert.equal(snap.phase, 'OUTCOME_RESOLVED');
 });
+
+test('reduceRunEvent handles CANCEL_REQUESTED as non-terminal before CANCELLED and guards terminal replay regressions', () => {
+  let snap = createAcceptedRunSnapshot({ sessionId: 'sess-1', runId: 'run-1' });
+  snap = reduceRunEvent(snap, { type: 'run.started', state: 'RUNNING', cursor: '1:ep-1:1', revision: 1 });
+  snap = reduceRunEvent(snap, {
+    type: 'run.cancel_requested',
+    state: 'CANCEL_REQUESTED',
+    reason: 'operator requested cancel',
+    cursor: '2:ep-1:2',
+    revision: 2,
+  });
+  assert.equal(snap.state, 'CANCEL_REQUESTED');
+  assert.equal(snap.phase, 'CANCEL_REQUESTED');
+  assert.equal(snap.completedAt, null);
+
+  snap = reduceRunEvent(snap, {
+    type: 'run.cancelled',
+    state: 'CANCELLED',
+    reason: 'cleanup finished',
+    cursor: '3:ep-1:3',
+    revision: 3,
+    timestamp: '2026-12-22T12:00:00Z',
+  });
+  assert.equal(snap.state, 'CANCELLED');
+  assert.equal(snap.completedAt, '2026-12-22T12:00:00Z');
+
+  // Late REPLAY wait milestone must never regress terminal state.
+  const replayed = reduceRunEvent(snap, {
+    type: 'run.suspended',
+    deliveryMode: 'REPLAY',
+    state: 'SUSPENDED',
+    cursor: '4:ep-1:0',
+    revision: 4,
+  });
+  assert.equal(replayed.state, 'CANCELLED');
+  assert.equal(replayed.phase, 'CANCELLED');
+});

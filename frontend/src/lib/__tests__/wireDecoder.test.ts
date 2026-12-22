@@ -427,3 +427,30 @@ test('P2-E: decodeWireEvent explicitly dispatches all 4 CompactionStatus values'
   assert.equal(cancelled.event.outcome, 'CANCELLED');
   assert.equal(cancelled.event.reason, 'user aborted');
 });
+
+test('decodeWireEvent parses deliveryMode REPLAY/LIVE and defaults cleanly when absent', () => {
+  const replay = decodeWireEvent({
+    ...wrapWire('run.suspended', { batchId: 'sb-1', turnIndex: 0 }, {
+      journalCursor: 10,
+      streamEpoch: 1,
+      liveSequence: 0,
+      milestone: true,
+    }),
+    deliveryMode: 'REPLAY',
+  });
+  assert.equal(replay.event.deliveryMode, 'REPLAY');
+
+  const live = decodeWireEvent({
+    ...wrapWire('run.suspended', { batchId: 'sb-1', turnIndex: 0 }, {
+      journalCursor: 10,
+      streamEpoch: 1,
+      liveSequence: 5,
+      milestone: false,
+    }),
+    deliveryMode: 'LIVE',
+  });
+  assert.equal(live.event.deliveryMode, 'LIVE');
+
+  const absent = decodeWireEvent(wrapWire('run.suspended', { batchId: 'sb-1', turnIndex: 0 }));
+  assert.equal(absent.event.deliveryMode, 'LIVE');
+});

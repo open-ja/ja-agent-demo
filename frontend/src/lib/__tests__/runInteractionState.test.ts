@@ -143,3 +143,29 @@ test('P2-F: awaiting_reconciliation (OUTCOME_UNKNOWN) exposes canCancel false', 
   assert.equal(fromRunStateOnly.kind, 'awaiting_reconciliation');
   assert.equal(fromRunStateOnly.canCancel, false);
 });
+
+test('CANCEL_REQUESTED displays non-terminal pending cancel state and transitions cleanly to CANCELLED', () => {
+  const pending = deriveRunInteractionState({
+    activeRunId: 'run-1',
+    runState: 'CANCEL_REQUESTED',
+    isRunning: true,
+  });
+  assert.equal(pending.kind, 'cancel_requested');
+  assert.equal(pending.canCancel, false);
+  assert.equal(pending.blocksComposer, true);
+  assert.equal(pending.headerLabel, '正在取消…');
+  assert.equal(pending.sidebarLabel, '取消中');
+  assert.equal(pending.tone, 'warning');
+  assert.equal(isSubscribableRunState('CANCEL_REQUESTED'), true);
+
+  const cancelled = deriveRunInteractionState({
+    activeRunId: null,
+    runState: 'CANCELLED',
+    isRunning: false,
+  });
+  assert.equal(cancelled.kind, 'cancelled');
+  assert.equal(cancelled.canCancel, false);
+  assert.equal(cancelled.blocksComposer, false);
+  assert.equal(cancelled.headerLabel, '已取消');
+  assert.equal(isSubscribableRunState('CANCELLED'), false);
+});

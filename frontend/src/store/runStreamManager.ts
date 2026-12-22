@@ -497,12 +497,16 @@ export class RunStreamManager {
                 return false;
               }
               if (eventName === 'tool.outcome_unknown' || eventName === 'run.outcome_unknown') {
+                // Historical REPLAY wait milestones must not park the stream prematurely; EOF
+                // callbacks fire only if the server ends the stream while still waiting.
+                if (event.deliveryMode === 'REPLAY') return true;
                 outcomeUnknownParked = true;
                 outcomeUnknownEvent = event;
                 connection.suspended = true;
                 return true;
               }
               if (eventName === 'run.suspended') {
+                if (event.deliveryMode === 'REPLAY') return true;
                 connection.suspended = true;
                 return true;
               }

@@ -319,13 +319,15 @@ public final class DemoApiModels {
             @Size(max = 256) String operationKey) {
     }
 
-    /** Acceptance response for run control commands. */
+    /** Acceptance response for run control commands with optional {@code CancelResult} fields. */
     public record RunCommandResponse(
             String sessionId,
             String runId,
             String command,
             boolean accepted,
-            String state) {
+            String state,
+            Boolean newlyRequested,
+            Boolean terminal) {
     }
 
     /** Cumulative run budget and consumption snapshot. */
@@ -591,8 +593,13 @@ public final class DemoApiModels {
     public record ChildCancelRequest(@Size(max = 500) String reason) {
     }
 
-    /** Response returned by {@code POST .../children/{cid}/cancel}. */
-    public record ChildCancelResponse(String childRunId, String state, boolean cancelled) {
+    /** Response returned by {@code POST .../children/{cid}/cancel} with truthful cancel state. */
+    public record ChildCancelResponse(
+            String childRunId,
+            String state,
+            boolean cancelled,
+            boolean newlyRequested,
+            boolean terminal) {
     }
 
     /** Real business ledger voucher joined into {@link UnknownOutcomeView}. */

@@ -162,9 +162,15 @@ public class DemoRunV1Controller {
             HttpServletRequest servletRequest) {
         DemoOperatorContext operator = principalResolver.resolve(servletRequest);
         DemoRuntimeManager.RunCommandResult result = manager.sendCommand(
-                sid, rid, request.type(), request.text(), request.reason(), operator);
+                sid, rid, request.type(), request.text(), request.reason(), request.operationKey(), operator);
         return ResponseEntity.accepted().body(new RunCommandResponse(
-                result.sessionId(), result.runId(), result.command(), result.accepted(), result.state()));
+                result.sessionId(),
+                result.runId(),
+                result.command(),
+                result.accepted(),
+                result.state(),
+                result.newlyRequested(),
+                result.terminal()));
     }
 
     /** Returns the open or ready unified suspension batch for an owned run. */
@@ -277,7 +283,11 @@ public class DemoRunV1Controller {
         DemoRuntimeManager.CancelChildResult result = manager.cancelChild(
                 sid, rid, cid, request == null ? null : request.reason(), operator);
         return ResponseEntity.accepted().body(new ChildCancelResponse(
-                result.childRunId(), result.state(), result.cancelled()));
+                result.childRunId(),
+                result.state(),
+                result.cancelled(),
+                result.newlyRequested(),
+                result.terminal()));
     }
 
     /** Lists {@code OUTCOME_UNKNOWN} tool intents joined with real refund ledger vouchers. */

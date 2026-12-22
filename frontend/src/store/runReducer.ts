@@ -198,6 +198,11 @@ export function reduceRunEvent(
   }
 
   const updatedAt = typeof event.timestamp === 'string' && event.timestamp ? event.timestamp : snapshot.updatedAt;
+  const currentStateUpper = (snapshot.state ?? '').trim().toUpperCase();
+  const isCurrentTerminal = currentStateUpper === 'COMPLETED'
+    || currentStateUpper === 'FAILED'
+    || currentStateUpper === 'CANCELLED';
+  const isReplay = event.deliveryMode === 'REPLAY';
 
   let next: RunSnapshot = {
     ...snapshot,
@@ -209,6 +214,11 @@ export function reduceRunEvent(
 
   if (isStreamGapEvent(type)) {
     return { ...next, phase: 'RESYNC_REQUIRED' };
+  }
+
+  // Late REPLAY frames must never regress an already-terminal run back into active/waiting states.
+  if (isReplay && isCurrentTerminal && type !== 'budget.updated' && !type.startsWith('loop_guard.')) {
+    return next;
   }
 
   // run.* lifecycle events
@@ -272,6 +282,16 @@ export function reduceRunEvent(
       suspension: null,
       completedAt: updatedAt,
       output: event.structuredOutput ?? next.output,
+    };
+  }
+  if (type === 'run.cancel_requested') {
+    // Non-terminal cooperative cancellation: keep completedAt null until CANCELLED is confirmed.
+    return {
+      ...next,
+      state: 'CANCEL_REQUESTED',
+      phase: event.phase ?? 'CANCEL_REQUESTED',
+      completedAt: null,
+      errorMessage: event.reason ?? event.errorMessage ?? next.errorMessage,
     };
   }
   if (type === 'run.cancelled' || type === 'run.aborted') {
@@ -378,6 +398,7 @@ export function reduceRunEvent(
     return { ...next, phase: 'TOOL_EXECUTING' };
   }
   if (type === 'tool.end' || type === 'tool.completed' || type === 'tool.execution_end') {
+    if (isReplay && currentStateUpper === 'OUTCOME_UNKNOWN') return next;
     return { ...next, phase: event.isError ? 'TOOL_FAILED' : 'TOOL_COMPLETED' };
   }
   if (type === 'tool.failed') {

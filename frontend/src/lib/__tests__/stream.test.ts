@@ -792,3 +792,126 @@ test('mergeMessages deduplicates stale local user message in streamed when persi
   const merged = mergeMessages(persisted, [], streamed);
   assert.deepEqual(merged.map((m) => m.entryId), ['ent-u1', 'ent-a1', 'stream-run-1-assistant-1']);
 });
+
+test('REPLAY run.suspended and tool.outcome_unknown keep connection open through resolution to completion', () => {
+  let state = emptyStream('sess-1', 'run-1', 'connected');
+  state = reduceStreamEvent(state, 'run.suspended', {
+    deliveryMode: 'REPLAY',
+    cursor: '10:ep-1:0',
+    journalCursor: 10,
+    liveSequence: 0,
+    streamEpoch: 'ep-1',
+    batchId: 'sb-1',
+  });
+  assert.equal(state.connection, 'connected');
+  assert.equal(state.suspended, true);
+
+  state = reduceStreamEvent(state, 'run.resumed', {
+    deliveryMode: 'REPLAY',
+    cursor: '11:ep-1:0',
+    journalCursor: 11,
+    liveSequence: 0,
+    streamEpoch: 'ep-1',
+  });
+  assert.equal(state.suspended, false);
+  assert.equal(state.connection, 'connected');
+
+  state = reduceStreamEvent(state, 'tool.outcome_unknown', {
+    deliveryMode: 'REPLAY',
+    cursor: '12:ep-1:0',
+    journalCursor: 12,
+    liveSequence: 0,
+    streamEpoch: 'ep-1',
+    toolCallId: 'tc-refund',
+    toolName: 'refund_order',
+    unknownOutcome: {
+      intentId: 'intent-1',
+      batchId: 'sb-1',
+      callIndex: 0,
+      toolCallId: 'tc-refund',
+      toolName: 'refund_order',
+      executionKey: 'ek-1',
+      state: 'OUTCOME_UNKNOWN',
+      revision: 1,
+      attempt: 1,
+    },
+  });
+  assert.equal(state.connection, 'connected');
+  assert.equal(state.phase, 'OUTCOME_UNKNOWN');
+  assert.equal(state.unknownOutcomes?.length, 1);
+
+  state = reduceStreamEvent(state, 'tool.outcome_resolved', {
+    deliveryMode: 'REPLAY',
+    cursor: '13:ep-1:0',
+    journalCursor: 13,
+    liveSequence: 0,
+    streamEpoch: 'ep-1',
+    batchId: 'sb-1',
+    callIndex: 0,
+    toolCallId: 'tc-refund',
+    disposition: 'CONFIRM_SUCCEEDED',
+  });
+  assert.equal(state.unknownOutcomes?.length, 0);
+  assert.equal(state.phase, 'OUTCOME_RESOLVED');
+
+  state = reduceStreamEvent(state, 'run.completed', {
+    deliveryMode: 'REPLAY',
+    cursor: '14:ep-1:0',
+    journalCursor: 14,
+    liveSequence: 0,
+    streamEpoch: 'ep-1',
+    state: 'COMPLETED',
+  });
+  assert.equal(state.terminal, true);
+  assert.equal(state.connection, 'closed');
+});
+
+test('idempotent tool.execution_end REPLAY after live event preserves result without duplicating tool cards', () => {
+  let state = emptyStream('sess-1', 'run-1', 'connected');
+  state = reduceStreamEvent(state, 'tool.execution_start', {
+    deliveryMode: 'LIVE',
+    cursor: '0:ep-1:1',
+    journalCursor: 0,
+    liveSequence: 1,
+    sequence: 1,
+    streamEpoch: 'ep-1',
+    toolCallId: 'tc-1',
+    toolName: 'query_orders',
+    executionKey: 'ek-order-1',
+  });
+  state = reduceStreamEvent(state, 'tool.execution_end', {
+    deliveryMode: 'LIVE',
+    cursor: '0:ep-1:2',
+    journalCursor: 0,
+    liveSequence: 2,
+    sequence: 2,
+    streamEpoch: 'ep-1',
+    toolCallId: 'tc-1',
+    toolName: 'query_orders',
+    executionKey: 'ek-order-1',
+    details: { orderId: 'ORD-1' },
+    isError: false,
+    durationMillis: 42,
+  });
+  assert.equal(state.messages[0].toolCalls?.length, 1);
+  assert.deepEqual(state.messages[0].toolCalls?.[0].result, { orderId: 'ORD-1' });
+  assert.equal(state.messages[0].toolCalls?.[0].durationMillis, 42);
+
+  // Later journal gap-fill REPLAY advances cursor with sparser payload; must be a no-op for the tool card.
+  state = reduceStreamEvent(state, 'tool.execution_end', {
+    deliveryMode: 'REPLAY',
+    cursor: '5:ep-1:0',
+    journalCursor: 5,
+    liveSequence: 0,
+    streamEpoch: 'ep-1',
+    toolCallId: 'tc-1',
+    toolName: 'query_orders',
+    executionKey: 'ek-order-1',
+    isError: false,
+  });
+  assert.equal(state.lastCursor, '5:ep-1:0');
+  assert.equal(state.messages[0].toolCalls?.length, 1);
+  assert.deepEqual(state.messages[0].toolCalls?.[0].result, { orderId: 'ORD-1' });
+  assert.equal(state.messages[0].toolCalls?.[0].durationMillis, 42);
+  assert.equal(state.messages[0].toolCalls?.[0].executionKey, 'ek-order-1');
+});

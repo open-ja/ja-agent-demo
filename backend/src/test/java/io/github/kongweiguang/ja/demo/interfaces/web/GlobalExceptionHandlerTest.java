@@ -68,4 +68,21 @@ class GlobalExceptionHandlerTest {
                 .isEqualTo("Missing authenticated operator identity");
         assertThat(response.getBody().getProperties()).containsEntry("code", "A0401");
     }
+
+    /** Verifies RUN_ADMISSION_OUTCOME_UNKNOWN maps to non-retryable HTTP 409 C0409. */
+    @Test
+    void runAdmissionOutcomeUnknownMapsToNonRetryable409C0409() {
+        MDC.put(RequestCorrelationFilter.MDC_KEY, "admission-unknown-1");
+        ResponseEntity<ProblemDetail> response = handler.jaError(
+                JaException.runAdmissionOutcomeUnknown("Start transaction outcome uncertain"));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(response.getBody().getTitle()).isEqualTo("Run admission outcome unknown");
+        assertThat(response.getBody().getDetail()).contains("operationKey");
+        assertThat(response.getBody().getProperties())
+                .containsEntry("code", "C0409")
+                .containsEntry("errorCode", "C0409")
+                .containsEntry("retryable", false)
+                .containsEntry("requestId", "admission-unknown-1");
+    }
 }

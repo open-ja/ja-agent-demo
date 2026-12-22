@@ -32,6 +32,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.ImageContent;
@@ -182,7 +183,8 @@ class DemoViewMapperTest {
                 null,
                 null,
                 null,
-                now);
+                now,
+                ToolOrigin.local());
         DemoRefundLedger.RefundRecord voucher = new DemoRefundLedger.RefundRecord(
                 "RF-ORD-1-abc",
                 "default",
@@ -344,7 +346,7 @@ class DemoViewMapperTest {
         ToolIntent intent = new ToolIntent(
                 runKey, "batch-1", 0, "call-1", "refund_order", leakyArgs, "hash-1",
                 ReplayPolicy.NEVER, "exec-1", ToolIntentState.OUTCOME_UNKNOWN, 1, 1L,
-                null, null, null, now);
+                null, null, null, now, ToolOrigin.local());
         UnknownOutcomeView outcomeView = DemoViewMapper.unknownOutcome(
                 new DemoRuntimeManager.UnknownOutcomeDetail(intent, 2L, null, "hint"));
         assertThat(String.valueOf(outcomeView.argumentSummary().get("apiKey")))
@@ -425,7 +427,8 @@ class DemoViewMapperTest {
                 base.terminalResultJson(),
                 base.createdAt(),
                 base.updatedAt(),
-                base.completedAt());
+                base.completedAt(),
+                base.cancellation());
     }
 
     private static StoredRun sampleStoredRun(JsonObject resultJson, String contractId, Instant now) {
@@ -445,7 +448,9 @@ class DemoViewMapperTest {
                 PromptCachePolicy.off(),
                 ThinkingLevel.MEDIUM,
                 SubRunPolicy.disabled(),
-                contractId);
+                contractId,
+                null,
+                null);
         return new StoredRun(
                 RunKey.of(sessionKey, "run-1"),
                 RunState.COMPLETED,
@@ -466,6 +471,7 @@ class DemoViewMapperTest {
                 resultJson,
                 now,
                 now,
-                now);
+                now,
+                null);
     }
 }

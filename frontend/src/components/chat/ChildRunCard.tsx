@@ -21,7 +21,7 @@ interface ChildRunCardProps {
   className?: string;
 }
 
-type ChildStateKind = 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'other';
+type ChildStateKind = 'running' | 'waiting' | 'cancel_requested' | 'completed' | 'failed' | 'cancelled' | 'other';
 type CopyState = 'idle' | 'copied' | 'error';
 
 interface ChildStateMeta {
@@ -37,6 +37,9 @@ function childStateMeta(state: string): ChildStateMeta {
   const normalized = (state ?? '').toUpperCase();
   if (normalized === 'RUNNING' || normalized === 'IN_PROGRESS' || normalized === 'ACTIVE') {
     return { kind: 'running', label: '正在工作', badgeClassName: 'bg-accent/10 text-accent', dotClassName: 'bg-accent', pulse: true };
+  }
+  if (normalized === 'CANCEL_REQUESTED') {
+    return { kind: 'cancel_requested', label: '正在取消…', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: true };
   }
   if (normalized === 'SUSPENDED' || normalized === 'PENDING_APPROVAL' || normalized === 'WAITING') {
     return { kind: 'waiting', label: '等待审批', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: true };
@@ -79,13 +82,15 @@ export function ChildRunCard({ child, onOpenSession, onCancel, defaultExpanded =
 
   const status = childStateMeta(child.state);
   const isTerminal = isTerminalChildState(child.state);
+  const isCancelRequested = status.kind === 'cancel_requested';
+  const cancelPending = cancelling || isCancelRequested;
   const title = child.title?.trim() || '未命名子任务';
   const summary = child.summary?.trim() ?? '';
   const errorMessage = child.errorMessage?.trim() ?? '';
   const copyPayload = summary || errorMessage;
 
   async function handleCancel(): Promise<void> {
-    if (!onCancel || cancelling || isTerminal) return;
+    if (!onCancel || cancelPending || isTerminal) return;
     setCancelling(true);
     try {
       await onCancel(child.childRunId);
@@ -115,7 +120,7 @@ export function ChildRunCard({ child, onOpenSession, onCancel, defaultExpanded =
         'overflow-hidden rounded-xl border bg-subtle/35 transition-colors',
         status.kind === 'failed' || status.kind === 'cancelled'
           ? 'border-danger/25'
-          : status.kind === 'waiting'
+          : status.kind === 'waiting' || status.kind === 'cancel_requested'
             ? 'border-warning/30'
             : status.kind === 'running'
               ? 'border-accent/25'
@@ -182,9 +187,11 @@ export function ChildRunCard({ child, onOpenSession, onCancel, defaultExpanded =
             </div>
           ) : !errorMessage ? (
             <p className="text-[11px] leading-5 text-faint">
-              {status.kind === 'running'
-                ? '子任务正在运行，整理出结果后会自动展示摘要。'
-                : '暂无结果摘要，可打开独立会话查看完整过程。'}
+              {status.kind === 'cancel_requested'
+                ? '取消请求已提交，正在等待子任务完成清理并安全退出…'
+                : status.kind === 'running'
+                  ? '子任务正在运行，整理出结果后会自动展示摘要。'
+                  : '暂无结果摘要，可打开独立会话查看完整过程。'}
             </p>
           ) : null}
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -200,14 +207,15 @@ export function ChildRunCard({ child, onOpenSession, onCancel, defaultExpanded =
                 <Button
                   type="button"
                   size="sm"
-                  variant="danger"
-                  loading={cancelling}
-                  disabled={cancelling}
+                  variant={isCancelRequested ? 'secondary' : 'danger'}
+                  loading={cancelPending}
+                  disabled={cancelPending}
                   onClick={() => void handleCancel()}
-                  className="h-7 px-2.5 text-[11px]"
+                  title={isCancelRequested ? '取消请求已提交，等待安全收口' : '取消子任务'}
+                  className="h-7 min-w-[92px] px-2.5 text-[11px]"
                 >
-                  {!cancelling && <Square className="h-3 w-3" aria-hidden="true" />}
-                  取消子任务
+                  {!cancelPending && <Square className="h-3 w-3" aria-hidden="true" />}
+                  {isCancelRequested ? '正在取消…' : '取消子任务'}
                 </Button>
               )}
               <Button

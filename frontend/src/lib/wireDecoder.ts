@@ -1,5 +1,6 @@
 import type {
   AgentStreamEvent,
+  DeliveryMode,
   LoopGuardNotice,
   RunBudgetView,
   SuspensionBatch,
@@ -47,6 +48,15 @@ function asFiniteNumber(value: unknown): number | undefined {
 
 function asBoolean(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
+}
+
+/**
+ * Parses the Ja 1.0.0 `deliveryMode` wire discriminator, defaulting to `'LIVE'` when absent
+ * so legacy flat frames and pre-1.0 servers keep immediate wait-milestone parking semantics.
+ */
+export function normalizeDeliveryMode(value: unknown): DeliveryMode {
+  if (typeof value === 'string' && value.trim().toUpperCase() === 'REPLAY') return 'REPLAY';
+  return 'LIVE';
 }
 
 /**
@@ -411,6 +421,9 @@ export function decodeWireEvent(
     if (raw.streamEpoch !== undefined && raw.streamEpoch !== null) {
       event.streamEpoch = String(raw.streamEpoch);
     }
+    if ('deliveryMode' in raw && raw.deliveryMode !== undefined && raw.deliveryMode !== null) {
+      event.deliveryMode = normalizeDeliveryMode(raw.deliveryMode);
+    }
     return { eventName, event };
   }
 
@@ -418,6 +431,7 @@ export function decodeWireEvent(
   const eventName = asNonEmptyString(raw.event) ?? asNonEmptyString(raw.type) ?? fallbackEventName?.trim() ?? 'message';
   const normalizedName = eventName.toLowerCase();
 
+  const deliveryMode = normalizeDeliveryMode(raw.deliveryMode);
   const journalCursor = asFiniteNumber(raw.journalCursor);
   const liveSequence = asFiniteNumber(raw.liveSequence);
   const milestone = asBoolean(raw.milestone);
@@ -438,6 +452,7 @@ export function decodeWireEvent(
   const isJournalCursorFrame = journalCursor !== undefined && (liveSequence === undefined || liveSequence === 0);
   const base: AgentStreamEvent = {
     type: eventName,
+    deliveryMode,
     ...(cursor ? { cursor } : {}),
     ...(streamEpoch ? { streamEpoch } : {}),
     ...(liveSequence !== undefined ? { liveSequence } : {}),

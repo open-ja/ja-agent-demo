@@ -15,6 +15,11 @@ export const ERR_APPROVAL_EXPIRED = 'A0410';
  * HTTP 409 but NOT retryable: automatic resubmission could duplicate an irreversible action.
  */
 export const ERR_RUN_OUTCOME_UNKNOWN = 'B0400';
+/**
+ * Run admission outcome unknown — the server could not confirm whether the run-start transaction
+ * committed. NOT retryable: callers must inspect session/run state before starting a new request.
+ */
+export const ERR_RUN_ADMISSION_OUTCOME_UNKNOWN = 'C0409';
 /** Attachment exceeds the size limit. HTTP 413. Not retryable without changing the file. */
 export const ERR_ATTACHMENT_TOO_LARGE = 'A0702';
 /** Attachment failed content validation. HTTP 400. Not retryable without changing the file. */
@@ -31,6 +36,7 @@ const LEGACY_NAMES: Record<string, string[]> = {
   [ERR_APPROVAL_CONFLICT]: ['APPROVAL_CONFLICT'],
   [ERR_APPROVAL_EXPIRED]: ['APPROVAL_EXPIRED'],
   [ERR_RUN_OUTCOME_UNKNOWN]: ['RUN_OUTCOME_UNKNOWN'],
+  [ERR_RUN_ADMISSION_OUTCOME_UNKNOWN]: ['RUN_ADMISSION_OUTCOME_UNKNOWN'],
   [ERR_ATTACHMENT_TOO_LARGE]: ['ATTACHMENT_TOO_LARGE'],
   [ERR_INVALID_ATTACHMENT]: ['INVALID_ATTACHMENT'],
   [ERR_UNSUPPORTED_MEDIA]: ['UNSUPPORTED_MEDIA'],
@@ -71,13 +77,18 @@ export function isOutcomeUnknownError(error: unknown): boolean {
   return hasErrorCode(error, ERR_RUN_OUTCOME_UNKNOWN);
 }
 
+/** True when the error indicates the run-admission transaction outcome is uncertain. NEVER auto-retry with a fresh request. */
+export function isAdmissionOutcomeUnknownError(error: unknown): boolean {
+  return hasErrorCode(error, ERR_RUN_ADMISSION_OUTCOME_UNKNOWN);
+}
+
 /** True when the error is an approval version conflict (stale expectedSessionVersion or batchVersion). */
 export function isApprovalConflictError(error: unknown): boolean {
   if (hasErrorCode(error, ERR_APPROVAL_CONFLICT)) return true;
   if (!error || typeof error !== 'object') return false;
   const status = (error as ErrorLike).status;
   // HTTP 409 without a more specific machine code is treated as a generic conflict.
-  return status === 409 && !isOutcomeUnknownError(error);
+  return status === 409 && !isOutcomeUnknownError(error) && !isAdmissionOutcomeUnknownError(error);
 }
 
 /** True when the error indicates the approval has expired. */
@@ -127,7 +138,7 @@ export function isUnsupportedResponseFormatError(error: unknown): boolean {
  * `retryable: false` metadata always wins.
  */
 export function isRetryableError(error: unknown): boolean {
-  if (isOutcomeUnknownError(error)) return false;
+  if (isOutcomeUnknownError(error) || isAdmissionOutcomeUnknownError(error)) return false;
   if (!error || typeof error !== 'object') return true;
   const candidate = error as ErrorLike;
   if (candidate.retryable === false) return false;
@@ -146,6 +157,9 @@ export function isRetryableError(error: unknown): boolean {
 
 /** Human-readable message for the RUN_OUTCOME_UNKNOWN state — explicitly forbids automatic retry. */
 export const OUTCOME_UNKNOWN_MESSAGE = '执行结果未知，请先人工核对业务状态，禁止自动重试';
+
+/** Human-readable recovery guidance for C0409 (RUN_ADMISSION_OUTCOME_UNKNOWN). */
+export const ADMISSION_OUTCOME_UNKNOWN_MESSAGE = '启动结果未确认，请先刷新并检查会话与运行状态，切勿盲目发起新请求重试';
 
 /** Human-readable message for approval conflict after refresh. */
 export const APPROVAL_CONFLICT_MESSAGE = '审批状态已变化，已刷新最新状态，请确认后重试';

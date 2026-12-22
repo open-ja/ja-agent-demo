@@ -9,6 +9,9 @@ import static org.mockito.Mockito.when;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.governance.CostPolicy;
+import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
@@ -37,6 +40,7 @@ import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
@@ -44,6 +48,7 @@ import io.github.kongweiguang.ja.ai.spi.RetryPolicy;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
@@ -58,6 +63,8 @@ import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaToolBeanScanner;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -69,6 +76,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -395,7 +406,129 @@ class DemoRuntimeManagerTest {
                     DemoRuntimeManager.RISK_REVIEWER_PROFILE_ID, "background", false, null, DEFAULT_OP);
             var cancelled = manager.cancelChild(
                     sessionId, parent.runId(), slowChild.runId(), "operator stop", DEFAULT_OP);
-            assertThat(cancelled.cancelled()).isTrue();
+            assertThat(cancelled.newlyRequested()).isTrue();
+            assertThat(cancelled.state()).isIn(RunState.CANCEL_REQUESTED.name(), RunState.CANCELLED.name());
+            assertThat(cancelled.cancelled()).isEqualTo(RunState.CANCELLED.name().equals(cancelled.state()));
+            assertThat(cancelled.terminal()).isEqualTo(cancelled.cancelled());
+
+            // Cancelling an already-terminal child reports truthful non-cancelled terminal metadata.
+            var alreadyDone = manager.cancelChild(
+                    sessionId, parent.runId(), child.runId(), "too late", DEFAULT_OP);
+            assertThat(alreadyDone.state()).isEqualTo(RunState.COMPLETED.name());
+            assertThat(alreadyDone.cancelled()).isFalse();
+            assertThat(alreadyDone.newlyRequested()).isFalse();
+            assertThat(alreadyDone.terminal()).isTrue();
+        }
+    }
+
+    /** Verifies CostEstimator covers every maxCost profile and order-assistant runs via defaults. */
+    @Test
+    void costEstimatorCoversAllMaxCostProfilesAndSupportsProfileDefaults() throws Exception {
+        String orderJson = "{\"orderId\":\"ORD-1\",\"status\":\"OK\",\"amount\":10.00,\"risks\":[]}";
+        TestProvider provider = new TestProvider(
+                request -> new MockModelProvider().enqueueText(orderJson));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            assertThat(manager.currentRuntime().costPolicy()).isEqualTo(CostPolicy.REQUIRE_PRICING);
+            var estimator = manager.currentRuntime().costEstimator();
+            for (RunProfile profile : manager.profiles()) {
+                assertThat(profile.defaultBudget().maxCost()).isNotNull();
+                Optional<MoneyAmount> estimate = estimator.estimate(
+                        profile.defaultModel(), new Usage(1_000L, 500L, 0L, 0L, 0L, 1_500L));
+                assertThat(estimate).isPresent();
+                assertThat(estimate.get().currency()).isEqualTo(profile.defaultBudget().maxCost().currency());
+                assertThat(estimate.get().amount()).isPositive();
+            }
+
+            // Starts order-assistant without explicit outputContractId (uses startWithProfileDefaults).
+            String sessionId = manager.createSession("profile-defaults", DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
+                    sessionId, "order analysis", List.of(),
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID, null, "profile-default-op-1",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            StoredRun completed = awaitTerminal(manager, sessionId, started.runId(), DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(completed.outputContractId()).isEqualTo(DemoOutputContracts.ORDER_ANALYSIS_ID);
+            assertThat(completed.accounting().estimatedCost()).isNotNull();
+        }
+    }
+
+    /** Verifies unified CANCEL command returns truthful CANCEL_REQUESTED vs terminal metadata. */
+    @Test
+    void sendCommandCancelReturnsTruthfulCancelResult() throws Exception {
+        TestProvider provider = new TestProvider(request -> new MockModelProvider()
+                .enqueueDelay(Duration.ofSeconds(5))
+                .enqueueText("late"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("cancel-truth", DEFAULT_OP).sessionId();
+            StoredRun run = manager.startOrEnqueueRun(
+                    sessionId, "slow run", List.of(), "general-assistant", null, "cancel-op-start",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+
+            var cancelRes = manager.sendCommand(
+                    sessionId, run.runId(), "CANCEL", null, "operator cancel", "cancel-cmd-1", DEFAULT_OP);
+            assertThat(cancelRes.accepted()).isTrue();
+            assertThat(cancelRes.newlyRequested()).isTrue();
+            assertThat(cancelRes.state()).isIn(RunState.CANCEL_REQUESTED.name(), RunState.CANCELLED.name());
+            assertThat(cancelRes.terminal()).isEqualTo(RunState.CANCELLED.name().equals(cancelRes.state()));
+
+            StoredRun settled = awaitTerminal(manager, sessionId, run.runId(), DEFAULT_OP);
+            var replayTerminal = manager.sendCommand(
+                    sessionId, settled.runId(), "CANCEL", null, "after terminal", "cancel-cmd-2", DEFAULT_OP);
+            assertThat(replayTerminal.state()).isEqualTo(settled.state().name());
+            assertThat(replayTerminal.newlyRequested()).isFalse();
+            assertThat(replayTerminal.terminal()).isTrue();
+        }
+    }
+
+    /**
+     * Verifies {@code lifecycleLock} is NOT held while {@code startOrEnqueueRun} waits inside
+     * admission/start so hot-swap ({@code updateConfig}) and shutdown ({@code close}) never deadlock.
+     */
+    @Test
+    void startOrEnqueueRunDoesNotHoldLifecycleLockDuringHotSwapOrShutdown() throws Exception {
+        CountDownLatch enteredStart = new CountDownLatch(1);
+        CountDownLatch releaseStart = new CountDownLatch(1);
+        AgentStore gateStore = blockingStartStore(new InMemoryAgentStore(), enteredStart, releaseStart);
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("ok"));
+        try (Harness harness = Harness.create(gateStore, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("lock-test", DEFAULT_OP).sessionId();
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            try {
+                Future<?> startFuture = executor.submit(() -> manager.startOrEnqueueRun(
+                        sessionId, "hello", List.of(), "general-assistant", null, "lock-op-1",
+                        "start", null, null, null, false, DEFAULT_OP));
+                assertThat(enteredStart.await(5, TimeUnit.SECONDS)).isTrue();
+
+                // Hot-swap rejects immediately rather than blocking on lifecycleLock.
+                assertThatThrownBy(() -> manager.updateConfig(switchRouteUpdate()))
+                        .isInstanceOf(SessionConflictException.class);
+                assertThat(manager.createSession("concurrent", DEFAULT_OP).sessionId()).isNotBlank();
+
+                // Shutdown acquires lifecycleLock immediately and rejects new sessions before release.
+                Future<?> closeFuture = executor.submit(manager::close);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                boolean closedRejected = false;
+                while (System.nanoTime() < deadline) {
+                    try {
+                        manager.createSession("after-close", DEFAULT_OP);
+                    } catch (JaException error) {
+                        closedRejected = true;
+                        break;
+                    }
+                    Thread.sleep(10L);
+                }
+                assertThat(closedRejected).isTrue();
+
+                releaseStart.countDown();
+                startFuture.get(10, TimeUnit.SECONDS);
+                closeFuture.get(10, TimeUnit.SECONDS);
+            } finally {
+                releaseStart.countDown();
+                executor.shutdownNow();
+            }
         }
     }
 
@@ -556,6 +689,26 @@ class DemoRuntimeManagerTest {
                 null);
     }
 
+    private static AgentStore blockingStartStore(
+            AgentStore delegate, CountDownLatch entered, CountDownLatch release) {
+        return (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    if ("start".equals(method.getName())) {
+                        entered.countDown();
+                        if (!release.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("Timed out waiting to release store.start()");
+                        }
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
+    }
+
     /** Routes demo-sim requests to isolated {@link MockModelProvider} scripts. */
     private static final class TestProvider implements ModelProvider {
         private final Function<CompletionRequest, MockModelProvider> factory;
@@ -571,12 +724,12 @@ class DemoRuntimeManagerTest {
 
         @Override
         public EventStream<AssistantMessageEvent, io.github.kongweiguang.ja.ai.model.AssistantMessage>
-                stream(CompletionRequest request, CancellationToken cancellation) {
+                stream(CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             MockModelProvider mock = factory.apply(request);
             CompletionRequest rewritten = CompletionRequest.Builder.from(request)
                     .model(ModelRef.mock("test-model"))
                     .build();
-            return mock.stream(rewritten, cancellation);
+            return mock.stream(rewritten, cancellation, sink);
         }
     }
 

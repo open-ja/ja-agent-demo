@@ -31,6 +31,7 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.provider.AssistantMessageAccumulator;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -108,15 +109,18 @@ public final class DemoSimulatedProvider implements ModelProvider {
     }
 
     /**
-     * Starts a scenario on a virtual thread and returns its replayable event stream immediately.
+     * Starts a scenario on a virtual thread, delivering every emitted event (including terminal
+     * {@code Done}/{@code Error}) synchronously to {@code sink} in exact order before completing or
+     * failing the returned replayable stream.
      *
      * <p>No global script queue is used: concurrent sessions cannot consume one another's steps.
      */
     @Override
     public EventStream<AssistantMessageEvent, AssistantMessage> stream(
-            CompletionRequest request, CancellationToken cancellation) {
+            CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(cancellation, "cancellation");
+        Objects.requireNonNull(sink, "sink");
         if (!supports(request.model())) {
             throw JaException.invalidArgument("Demo provider requires api " + API);
         }
@@ -128,7 +132,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 DefaultEventStream.DEFAULT_HISTORY_CAPACITY,
                 () -> requestCancellation.cancel("Stream cancelled"));
         String scriptKey = scriptKey(request);
-        Thread.startVirtualThread(() -> execute(request, scriptKey, requestCancellation, parentRegistration, stream));
+        Thread.startVirtualThread(
+                () -> execute(request, scriptKey, requestCancellation, parentRegistration, stream, sink));
         return stream;
     }
 
@@ -138,8 +143,9 @@ public final class DemoSimulatedProvider implements ModelProvider {
             String scriptKey,
             CancellationTokenSource cancellation,
             AutoCloseable parentRegistration,
-            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream) {
-        AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(request, stream);
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            ModelEventSink sink) {
+        AssistantMessageAccumulator accumulator = new AssistantMessageAccumulator(request, stream, sink);
         try {
             cancellation.throwIfCancelled();
             accumulator.start();
@@ -149,7 +155,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
         } catch (Throwable error) {
             JaException failure = normalize(error, cancellation);
             AssistantMessage message = accumulator.error(failure);
-            stream.fail(new AssistantMessageEvent.Error(message.stopReason(), message, failure), failure);
+            accumulator.failStream(
+                    new AssistantMessageEvent.Error(message.stopReason(), message, failure), failure);
         } finally {
             closeRegistration(parentRegistration);
             cancellation.close();
@@ -665,7 +672,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
         Usage usage = new Usage(input, output, 0, 0, reasoning, input + output);
         accumulator.updateUsage(usage);
         AssistantMessage message = accumulator.complete(reason, usage, "demo-" + script.scriptKey());
-        stream.complete(new AssistantMessageEvent.Done(reason, message), message);
+        accumulator.completeStream(new AssistantMessageEvent.Done(reason, message), message);
     }
 
     /** Resolves scenario state and the current turn from runtime metadata or message shape. */

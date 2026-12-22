@@ -174,7 +174,9 @@ class MonetaryJsonSerializationTest {
                 PromptCachePolicy.off(),
                 ThinkingLevel.MEDIUM,
                 SubRunPolicy.disabled(),
-                DemoOutputContracts.ORDER_ANALYSIS_ID);
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                null,
+                null);
         return new StoredRun(
                 RunKey.of(sessionKey, "run-1"),
                 RunState.COMPLETED,
@@ -195,6 +197,7 @@ class MonetaryJsonSerializationTest {
                 terminalJson,
                 now,
                 now,
-                now);
+                now,
+                null);
     }
 }

@@ -18,6 +18,7 @@ import type {
 export type RunInteractionKind =
   | 'idle'
   | 'running'
+  | 'cancel_requested'
   | 'awaiting_input'
   | 'awaiting_approval'
   | 'waiting_children'
@@ -231,6 +232,23 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       sidebarLabel: '待审批',
       composerBanner: '请确认上方操作是否允许执行',
       composerPlaceholder: '请先确认上方操作是否允许执行，或取消本次运行…',
+      pendingCount: 0,
+      tone: 'warning',
+    };
+  }
+
+  // 4.5. Non-terminal cooperative cancellation requested (disable duplicate cancel spam until confirmed).
+  if (runState === 'CANCEL_REQUESTED') {
+    return {
+      kind: 'cancel_requested',
+      isBlocked: false,
+      blocksComposer: true,
+      canCancel: false,
+      headerLabel: '正在取消…',
+      headerTitle: '已提交取消请求，正在等待当前操作安全收口',
+      sidebarLabel: '取消中',
+      composerBanner: '正在取消当前运行，请等待当前操作安全收口…',
+      composerPlaceholder: '正在取消当前运行，完成后可继续输入…',
       pendingCount: 0,
       tone: 'warning',
     };

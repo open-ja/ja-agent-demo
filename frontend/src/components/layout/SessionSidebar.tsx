@@ -218,9 +218,10 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                 const sessionCompacting = Boolean(compactingBySessionId[session.sessionId]) || (selected && isCompacting);
                 const status = sessionRunStatus(session, selected, interactionState);
                 const waiting = status.isBlocked;
+                const cancelling = status.kind === 'cancel_requested';
                 const running = status.kind === 'running';
                 const waitingLabel = status.sidebarLabel || status.headerLabel;
-                const statusTitle = waiting
+                const statusTitle = waiting || cancelling
                   ? status.headerTitle
                   : running ? '正在工作' : '';
                 if (collapsed) {
@@ -260,7 +261,8 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                           )} aria-hidden="true" />
                         )
                       )}
-                      {!waiting && running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
+                      {!waiting && cancelling && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-warning ring-2 ring-sidebar" />}
+                      {!waiting && !cancelling && running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
                       <span className="sr-only">{index + 1}</span>
                     </button>
                   );
@@ -331,6 +333,8 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                             ) : (
                               <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
                             )
+                          ) : cancelling ? (
+                            <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin text-warning" aria-hidden="true" />
                           ) : running ? (
                             <span className="h-1.5 w-1.5 shrink-0 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
                           ) : null}
@@ -360,7 +364,16 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                               {waitingLabel}
                             </span>
                           )}
-                          {!sessionCompacting && running && (
+                          {!sessionCompacting && cancelling && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-md border border-warning/25 bg-warning/10 px-1.5 py-0.5 text-[10px] font-semibold leading-4 text-warning"
+                              title={statusTitle}
+                            >
+                              <LoaderCircle className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+                              {waitingLabel}
+                            </span>
+                          )}
+                          {!sessionCompacting && !cancelling && running && (
                             <span className="inline-flex items-center gap-1 rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-accent">
                               <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
                               正在工作

@@ -79,6 +79,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     runBudget,
   } = useStudio();
   const { pushToast } = useToast();
+  const isCancelRequested = interactionState.kind === 'cancel_requested';
   const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
   const unsupportedStaged = findUnsupportedAttachments(attachments.attachments, config?.modelCapabilities);
   // P1-05: text drafts are session-scoped via the provider, not component-level state.
@@ -113,7 +114,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
         pushToast({ variant: 'info', title: '暂无需压缩', description: '请先开始对话，有可压缩历史后再使用 /compact' });
         return;
       }
-      if (isWaitingApproval) {
+      if (isWaitingApproval || isCancelRequested) {
         pushToast({
           variant: 'info',
           title: `${interactionState.headerLabel}，暂不能压缩`,
@@ -143,7 +144,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     const staged = attachments.attachments;
     const hasUnsupported = !isRunning && unsupportedStaged.length > 0;
     const canSubmit = isRunning ? trimmed.length > 0 : (trimmed.length > 0 || staged.length > 0) && !hasUnsupported;
-    if (!canSubmit || submitting || stopping || isWaitingApproval) return;
+    if (!canSubmit || submitting || stopping || isWaitingApproval || isCancelRequested) return;
 
     // Steer/follow-up endpoints are text-only, so files and output contracts only apply to new runs.
     const hasNewRunPayload = !isRunning && (staged.length > 0 || selectedOutputContractId != null);
@@ -237,14 +238,15 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   }
 
   const isCompactDraft = isCompactSlashPrefix(text);
-  const compactBlocked = isRunning || isWaitingApproval || isCompacting || !selectedSessionId || messages.length === 0;
-  const attachDisabled = isRunning || isWaitingApproval || submitting || stopping;
+  const compactBlocked = isRunning || isWaitingApproval || isCancelRequested || isCompacting || !selectedSessionId || messages.length === 0;
+  const attachDisabled = isRunning || isWaitingApproval || isCancelRequested || submitting || stopping;
   const pickerDisabled = attachDisabled || !attachmentPolicy.supportsAttachments;
   const hasUnsupportedStaged = !isRunning && unsupportedStaged.length > 0;
   const submitDisabled = isCompactDraft
-    ? stopping || isCompacting
+    ? stopping || isCompacting || isCancelRequested
     : stopping
       || isWaitingApproval
+      || isCancelRequested
       || submitting
       || hasUnsupportedStaged
       || !(isRunning ? text.trim().length > 0 : text.trim().length > 0 || attachments.attachments.length > 0);
@@ -271,7 +273,9 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
             )}
           >
             <div className="flex min-w-0 flex-1 items-start gap-2">
-              <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+              {isCancelRequested
+                ? <LoaderCircle className="mt-0.5 h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+                : <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />}
               <span className="min-w-0 flex-1">{interactionState.composerBanner}</span>
             </div>
             {interactionState.canCancel && (
@@ -323,7 +327,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
             </button>
           </div>
         )}
-        {isRunning && !isWaitingApproval && (
+        {isRunning && !isWaitingApproval && !isCancelRequested && (
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
             <div className="flex items-center rounded-xl border border-line bg-subtle p-1" role="group" aria-label="运行中消息模式">
               <button
@@ -407,7 +411,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
             }}
             rows={1}
             aria-label="消息内容"
-            placeholder={isWaitingApproval
+            placeholder={isWaitingApproval || isCancelRequested
               ? interactionState.composerPlaceholder
               : isRunning
                 ? mode === 'steer' ? '输入即时引导，当前工具轮结束后注入…' : '输入后续任务，当前回复结束后执行…'
@@ -487,15 +491,17 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
               {isRunning && (
                 <Button
                   type="button"
-                  variant="danger"
+                  variant={isCancelRequested ? 'secondary' : 'danger'}
                   size="sm"
-                  className="h-9 px-3"
+                  className="h-9 min-w-[88px] px-3"
                   onClick={() => void handleAbort()}
-                  loading={stopping}
-                  disabled={(!activeRunId && !suspendedRunId) || stopping}
+                  loading={stopping || isCancelRequested}
+                  disabled={(!activeRunId && !suspendedRunId) || stopping || isCancelRequested}
                 >
-                  {!stopping && <Square className="h-3 w-3 fill-current" />}
-                  停止 <kbd className="ml-1 hidden rounded border border-danger/20 px-1 font-sans text-[9px] sm:inline">Esc</kbd>
+                  {!(stopping || isCancelRequested) && <Square className="h-3 w-3 fill-current" />}
+                  {isCancelRequested ? '正在取消…' : (
+                    <>停止 <kbd className="ml-1 hidden rounded border border-danger/20 px-1 font-sans text-[9px] sm:inline">Esc</kbd></>
+                  )}
                 </Button>
               )}
               <Button

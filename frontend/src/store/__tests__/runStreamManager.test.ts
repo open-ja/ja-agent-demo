@@ -292,3 +292,85 @@ test('P1-17: tool.outcome_unknown parks the stream cleanly without scheduling re
   assert.equal(harness.connections.at(-1)?.state, 'closed');
   assert.equal(harness.connections.some((item) => item.state === 'reconnecting'), false);
 });
+
+test('REPLAY run.suspended and tool.outcome_unknown do not park the stream before subsequent completion', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-replay-1', { streamEpoch: '1' });
+  await flush();
+  const stream = harness.streams[0];
+
+  assert.equal(emit(stream, 'run.suspended', {
+    deliveryMode: 'REPLAY',
+    cursor: '1:1:0',
+    journalCursor: 1,
+    liveSequence: 0,
+    streamEpoch: '1',
+    batchId: 'sb-1',
+  }), true);
+  assert.equal(emit(stream, 'run.resumed', {
+    deliveryMode: 'REPLAY',
+    cursor: '2:1:0',
+    journalCursor: 2,
+    liveSequence: 0,
+    streamEpoch: '1',
+  }), true);
+  assert.equal(emit(stream, 'tool.outcome_unknown', {
+    deliveryMode: 'REPLAY',
+    cursor: '3:1:0',
+    journalCursor: 3,
+    liveSequence: 0,
+    streamEpoch: '1',
+    batchId: 'sb-2',
+    callIndex: 0,
+    toolCallId: 'tc-1',
+  }), true);
+  assert.equal(emit(stream, 'tool.outcome_resolved', {
+    deliveryMode: 'REPLAY',
+    cursor: '4:1:0',
+    journalCursor: 4,
+    liveSequence: 0,
+    streamEpoch: '1',
+    batchId: 'sb-2',
+    callIndex: 0,
+    toolCallId: 'tc-1',
+    disposition: 'CONFIRM_SUCCEEDED',
+  }), true);
+  assert.equal(emit(stream, 'run.completed', {
+    deliveryMode: 'REPLAY',
+    cursor: '5:1:0',
+    journalCursor: 5,
+    liveSequence: 0,
+    streamEpoch: '1',
+    state: 'COMPLETED',
+  }), false);
+  await flush(8);
+
+  assert.equal(harness.suspended.length, 0);
+  assert.equal(harness.outcomeUnknowns.length, 0);
+  assert.deepEqual(harness.terminals, [{ sessionId: 'sess-1', runId: 'run-replay-1', eventName: 'run.completed' }]);
+  assert.equal(harness.streams.length, 1);
+});
+
+test('LIVE run.suspended still parks the stream cleanly without reconnecting', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-live-1', { streamEpoch: '1' });
+  await flush();
+  const stream = harness.streams[0];
+
+  assert.equal(emit(stream, 'run.suspended', {
+    deliveryMode: 'LIVE',
+    cursor: '2:1:5',
+    journalCursor: 2,
+    liveSequence: 5,
+    sequence: 5,
+    streamEpoch: '1',
+    batchId: 'sb-live',
+  }), true);
+  stream.resolve('suspended');
+  await flush(8);
+
+  assert.deepEqual(harness.suspended, [{ sessionId: 'sess-1', runId: 'run-live-1' }]);
+  assert.equal(harness.terminals.length, 0);
+  assert.equal(harness.waitCalls, 0);
+  assert.equal(harness.connections.at(-1)?.state, 'closed');
+});

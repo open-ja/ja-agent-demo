@@ -44,11 +44,22 @@ export interface ConsumeOptions {
   onEpochDiscovered?: (newEpoch: string, previousEpoch: string | null) => void;
 }
 
+/** Builds a stable correlation key shared by `tool.outcome_unknown` and `tool.outcome_resolved`. */
+function unknownWaitKey(event: AgentStreamEvent): string | null {
+  if (typeof event.toolCallId === 'string' && event.toolCallId.trim()) return event.toolCallId.trim();
+  if (typeof event.batchId === 'string' && event.batchId.trim() && event.callIndex !== undefined) {
+    return `${event.batchId.trim()}:${event.callIndex}`;
+  }
+  return null;
+}
+
 /**
  * Consume a finite or long-lived SSE response via @microsoft/fetch-event-source.
- * Returning false from onEvent marks a terminal event, while `run.suspended` ends the current
- * connection cleanly (non-terminal pause). Both abort the linked request controller; EOF and errors
- * are returned/thrown to RunStreamManager, which owns the single backoff loop.
+ * Returning false from onEvent marks a terminal event. Live `run.suspended` / `tool.outcome_unknown`
+ * frames end the current connection cleanly (non-terminal pause). Replayed wait milestones
+ * (`deliveryMode === 'REPLAY'`) keep reading so historical waits that have since progressed
+ * continue through `run.resumed` / `tool.outcome_resolved` to completion; they park only if
+ * the server closes the stream at EOF with that wait still unresolved.
  */
 export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStreamOutcome> {
   const {
@@ -78,6 +89,9 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
   let suspended = false;
   let outcomeUnknown = false;
   let gapDetected = false;
+  /** Tracks unresolved wait milestones received during REPLAY so EOF parks only when still waiting. */
+  let lastReplayedWait: { kind: 'suspended' | 'outcome-unknown'; payload: AgentStreamEvent } | null = null;
+  const replayedUnknownKeys = new Set<string>();
   /** Set when a stale-epoch request must be aborted so the manager reconnects from zero (P1-03). */
   let epochReset = false;
   const requestedEpoch = typeof options.streamEpoch === 'string' && options.streamEpoch ? options.streamEpoch : null;
@@ -208,18 +222,63 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
           return;
         }
         const normalizedLower = eventName.trim().toLowerCase();
+        const isReplay = payload.deliveryMode === 'REPLAY';
         if (normalizedLower === 'tool.outcome_unknown' || normalizedLower === 'run.outcome_unknown') {
-          // Parked for manual ledger reconciliation; never reconnect-loop on an unknown side effect.
+          if (isReplay) {
+            // Historical REPLAY wait milestone: keep reading in case resolution/completion follows.
+            const key = unknownWaitKey(payload);
+            if (key) replayedUnknownKeys.add(key);
+            lastReplayedWait = { kind: 'outcome-unknown', payload };
+            return;
+          }
+          // Live parked wait for manual ledger reconciliation; never reconnect-loop on an unknown side effect.
           outcomeUnknown = true;
           onOutcomeUnknown?.(payload);
           requestController.abort();
           return;
         }
         if (normalizedLower === 'run.suspended') {
-          // The run is durably paused; reconnecting now would only hammer an idle stream.
+          if (isReplay) {
+            // Historical REPLAY pause: keep reading until resumed/terminal or authoritative server EOF.
+            lastReplayedWait = { kind: 'suspended', payload };
+            return;
+          }
+          // Live durable pause; reconnecting now would only hammer an idle stream.
           suspended = true;
           onSuspended?.(payload);
           requestController.abort();
+          return;
+        }
+        if (normalizedLower === 'tool.outcome_resolved') {
+          const key = unknownWaitKey(payload);
+          if (key) replayedUnknownKeys.delete(key);
+          else replayedUnknownKeys.clear();
+          if (lastReplayedWait?.kind === 'outcome-unknown' && replayedUnknownKeys.size === 0) {
+            lastReplayedWait = null;
+          }
+          return;
+        }
+        if (normalizedLower === 'run.resumed' || normalizedLower === 'suspension.resolved') {
+          if (lastReplayedWait?.kind === 'suspended') {
+            lastReplayedWait = null;
+          }
+          return;
+        }
+        if (
+          normalizedLower === 'run.started'
+          || normalizedLower === 'turn.started'
+          || normalizedLower === 'message.start'
+          || normalizedLower === 'message.delta'
+          || normalizedLower === 'tool.start'
+          || normalizedLower === 'tool.started'
+          || normalizedLower === 'tool.execution_start'
+          || normalizedLower === 'tool.end'
+          || normalizedLower === 'tool.completed'
+          || normalizedLower === 'tool.execution_end'
+          || normalizedLower === 'tool.failed'
+        ) {
+          lastReplayedWait = null;
+          replayedUnknownKeys.clear();
         }
       },
       onclose() {
@@ -236,8 +295,24 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     if (signal.aborted && !terminal && !suspended && !outcomeUnknown) throw new DOMException('Aborted', 'AbortError');
     if (outcomeUnknown) return 'outcome-unknown';
     if (suspended) return 'suspended';
-    if (terminal) forgetRunStreamEpoch(runId);
-    return terminal ? 'terminal' : 'eof';
+    if (terminal) {
+      forgetRunStreamEpoch(runId);
+      return 'terminal';
+    }
+    const pendingWait = lastReplayedWait as {
+      kind: 'suspended' | 'outcome-unknown';
+      payload: AgentStreamEvent;
+    } | null;
+    if (pendingWait) {
+      // Server closed at EOF while a replayed wait milestone remained unresolved.
+      if (pendingWait.kind === 'outcome-unknown') {
+        onOutcomeUnknown?.(pendingWait.payload);
+        return 'outcome-unknown';
+      }
+      onSuspended?.(pendingWait.payload);
+      return 'suspended';
+    }
+    return 'eof';
   } catch (error) {
     if (epochReset) return 'epoch-reset';
     if (gapDetected) return 'gap';
@@ -245,7 +320,7 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     if (outcomeUnknown) return 'outcome-unknown';
     if (suspended) return 'suspended';
     // Non-retryable client errors end the run subscription; drop epoch state with it.
-    // B0400 (RUN_OUTCOME_UNKNOWN) is never retryable even though it arrives as HTTP 409.
+    // B0400 (RUN_OUTCOME_UNKNOWN) and C0409 (RUN_ADMISSION_OUTCOME_UNKNOWN) are never retryable.
     if (error instanceof ApiError && !isRetryableError(error)) forgetRunStreamEpoch(runId);
     throw error;
   } finally {

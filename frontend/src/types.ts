@@ -505,6 +505,7 @@ export interface ToolCall {
   intentId?: string;
   batchId?: string;
   callIndex?: number;
+  executionKey?: string;
 }
 
 export type ContextEstimateSource = 'HEURISTIC' | 'CALIBRATED' | 'PROVIDER_PLUS_DELTA';
@@ -865,8 +866,12 @@ export interface StreamState {
   compactingTokensBefore?: number | null;
 }
 
+/** Origin discriminator indicating whether a streamed event came from durable replay or live execution. */
+export type DeliveryMode = 'REPLAY' | 'LIVE';
+
 export interface AgentStreamEvent {
   type?: string;
+  deliveryMode?: DeliveryMode;
   sequence?: number;
   cursor?: string | number;
   revision?: number;

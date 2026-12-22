@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.demo.application;
 
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.delivery.EventDeliveryOptions;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.extension.AgentExtension;
@@ -42,8 +43,9 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
 /**
- * Clean-slate Ja 1.0 composition root for JDBC 10-table persistence, shared live event delivery,
- * Skills, optional MCP, and hot-swappable runtime generations.
+ * Clean-slate Ja 1.0 composition root for JDBC 11-table persistence ({@code ja_schema_version}
+ * plus 10 store tables), shared live event delivery, Skills, optional MCP, and hot-swappable
+ * runtime generations.
  *
  * @author kongweiguang
  */
@@ -53,7 +55,7 @@ public class DemoConfiguration {
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoConfiguration.class);
     private static final List<String> SKILL_NAMES = List.of("incident-triage", "java-backend-review");
 
-    /** Installs the idempotent Ja 1.0 10-table schema and provides the unified {@link AgentStore}. */
+    /** Installs the idempotent Ja 1.0 11-table schema and provides the unified {@link AgentStore}. */
     @Bean
     public JdbcAgentStore jdbcAgentStore(DataSource dataSource) {
         JdbcAgentSchema.install(dataSource);
@@ -72,17 +74,30 @@ public class DemoConfiguration {
         return new AgentEventWireCodec(new JacksonJsonCodec());
     }
 
-    /** Shared dual-cursor {@link EventDelivery} spanning runtime generations over the same store. */
-    @Bean
+    /**
+     * Shared dual-cursor {@link EventDelivery} spanning runtime generations over the same store,
+     * configured from {@code ja.agent.sse.*} properties and closed on shutdown to release the
+     * coalesced catch-up scheduler.
+     */
+    @Bean(destroyMethod = "close")
     public EventDelivery eventDelivery(
             AgentStore agentStore,
             LiveEventChannel liveEventChannel,
-            AgentEventWireCodec wireCodec) {
+            AgentEventWireCodec wireCodec,
+            JaAgentProperties properties) {
+        JaAgentProperties.SseProperties sse = properties.getSse();
+        EventDeliveryOptions options = new EventDeliveryOptions(
+                sse.getBufferSize(),
+                EventDeliveryOptions.DEFAULT_REPLAY_PAGE_SIZE,
+                sse.getJournalPollInterval(),
+                sse.getHeartbeatInterval(),
+                sse.getMaxTimeout());
         return new EventDelivery(
+                agentStore,
                 agentStore,
                 liveEventChannel,
                 wireCodec,
-                EventDelivery.DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+                options,
                 Math.max(1L, System.currentTimeMillis()));
     }
 

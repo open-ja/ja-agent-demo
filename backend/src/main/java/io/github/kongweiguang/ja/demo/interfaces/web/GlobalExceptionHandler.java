@@ -113,7 +113,8 @@ public class GlobalExceptionHandler {
             case NETWORK_TIMEOUT, PROVIDER_NOT_FOUND, SLOW_SUBSCRIBER ->
                     HttpStatus.SERVICE_UNAVAILABLE;
             case TOOL_TIMEOUT -> HttpStatus.GATEWAY_TIMEOUT;
-            case CANCELLED, SUSPENSION_CONFLICT, RUN_OUTCOME_UNKNOWN -> HttpStatus.CONFLICT;
+            case CANCELLED, SUSPENSION_CONFLICT, RUN_OUTCOME_UNKNOWN, RUN_ADMISSION_OUTCOME_UNKNOWN ->
+                    HttpStatus.CONFLICT;
             case SUSPENSION_EXPIRED -> HttpStatus.GONE;
             case UNSUPPORTED_MEDIA -> HttpStatus.UNSUPPORTED_MEDIA_TYPE;
             case ATTACHMENT_TOO_LARGE, REQUEST_TOO_LARGE -> HttpStatus.PAYLOAD_TOO_LARGE;
@@ -122,14 +123,19 @@ public class GlobalExceptionHandler {
                     HttpStatus.UNPROCESSABLE_ENTITY;
             case INTERNAL_ERROR -> HttpStatus.INTERNAL_SERVER_ERROR;
         };
+        boolean admissionUnknown = error.errorCode() == JaErrorCode.RUN_ADMISSION_OUTCOME_UNKNOWN;
+        String title = admissionUnknown ? "Run admission outcome unknown" : "Agent request error";
         String detail = status.is5xxServerError()
                 ? "The agent request could not be completed"
-                : safeMessage(error);
+                : admissionUnknown
+                        ? safeMessage(error)
+                                + " Do not retry with a new operationKey; query the existing operationKey to reconcile."
+                        : safeMessage(error);
         if (status.is5xxServerError()) {
             LOGGER.warn("Agent request failed requestId={} code={} category={}",
                     requestId(), error.code(), error.errorCode());
         }
-        return problem(status, "Agent request error", detail, error.code(), error.retryable());
+        return problem(status, title, detail, error.code(), !admissionUnknown && error.retryable());
     }
 
     /** Maps Servlet multipart size rejections to HTTP 413. */

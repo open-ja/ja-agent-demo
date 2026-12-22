@@ -35,7 +35,7 @@ pnpm dev -- --host 127.0.0.1
 
 Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后端默认为 `http://127.0.0.1:8088`。后端已允许这两个开发源及 `Last-Event-ID`、`X-Request-Id` 请求头。
 
-默认使用文件 H2：`jdbc:h2:file:./data/ja-demo;AUTO_SERVER=TRUE;MODE=PostgreSQL`。工作目录不同会改变相对目录；生产建议显式设置绝对 JDBC URL。重启后会话与分支历史保留。
+默认使用文件 H2：`jdbc:h2:file:./data/ja-demo;AUTO_SERVER=TRUE;MODE=PostgreSQL`（由 `JdbcAgentSchema.install` 安装 `ja_schema_version` + 10 张存储表）。工作目录不同会改变相对目录；生产建议显式设置绝对 JDBC URL。重启后会话与分支历史保留。
 
 ## 密钥解析与安全边界
 
@@ -81,16 +81,25 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 
 ## REST + SSE 契约
 
-统一前缀 `/api/v1`：
+统一前缀 `/api/v1`，**创建运行**与**订阅/重连 SSE** 严格分离：
 
-- `GET /health`、`GET /config`、`PUT /config`、`POST /config/test`
-- `GET /capabilities`、`GET /skills/{name}`
-- `GET /sessions`、`POST /sessions`、`GET/PATCH/DELETE /sessions/{sessionId}`
-- `GET /sessions/{sessionId}/tree`
-- `POST /sessions/{sessionId}/branch`、`POST /sessions/{sessionId}/compact`
-- `POST /sessions/{sessionId}/runs` 返回 `202`
-- `GET /runs/{runId}/events` 返回 `text/event-stream`，支持 `Last-Event-ID` 和 `afterSequence`
-- `POST /runs/{runId}/steer`、`/follow-up`、`/abort`
+- 系统与配置：`GET /health`、`GET /config`、`PUT /config`、`POST /config/test`、`GET /capabilities`、`GET /skills/{name}`
+- 运行时与运维：`GET /runtime/diagnostics`、`GET /mcp/servers`、`POST /mcp/servers/{id}/refresh`、`GET /observability/summary`、`GET /output-contracts`、`GET /profiles`
+- 会话与幂等查询：`GET /sessions/{sessionId}`、`PATCH /sessions/{sessionId}`、`DELETE /sessions/{sessionId}`、`GET /sessions/{sessionId}/context`、`GET /sessions/{sessionId}/operations/{operationKey}`、`GET /sessions/{sessionId}/tree`、`POST /sessions/{sessionId}/branch`、`POST /sessions/{sessionId}/compact`、`GET /sessions/{sessionId}/attachments/{attachmentId}`
+- 创建与查询运行：`POST /sessions/{sid}/runs`（支持 `application/json` 与 `multipart/form-data`，通过 `operationKey` 保证幂等，返回 `202`）、`GET /sessions/{sid}/runs/{rid}`（权威 `RunSnapshot`）、`GET /sessions/{sid}/runs/{rid}/output`
+- 双游标 SSE 流：`GET /sessions/{sid}/runs/{rid}/events` 返回 `text/event-stream` 与 `X-Ja-Stream-Epoch`，支持 `Last-Event-ID` 与 `afterCursor`（`journalCursor:streamEpoch:liveSequence`）；连接断开或超时仅释放订阅，不会取消后台运行
+- 命令、审批、子任务与未知结果核对：
+  - `POST /sessions/{sid}/runs/{rid}/commands`（`STEER` / `FOLLOW_UP` / `CANCEL`）
+  - `GET /sessions/{sid}/runs/{rid}/suspension`、`POST /sessions/{sid}/runs/{rid}/suspension/items/{iid}`
+  - `GET/POST /sessions/{sid}/runs/{rid}/children`、`POST /sessions/{sid}/runs/{rid}/children/wait`、`POST /sessions/{sid}/runs/{rid}/children/{cid}/cancel`
+  - `GET /sessions/{sid}/runs/{rid}/outcomes`、`POST /sessions/{sid}/runs/{rid}/outcomes/{intentId}`
+
+### Ja 1.0.0 关键语义与对齐说明
+
+- **`CANCEL_REQUESTED` 与 `CANCELLED` 分离**：取消请求通过 `CancelResult` 区分意图落盘（`CANCEL_REQUESTED`，活动节点仍会续租并安全提交已确认工具事实）与终态已确认（`CANCELLED`）；子任务取消同样返回真实状态。前端与子任务父句柄选择严格区分两者，不把 `CANCEL_REQUESTED` 当作已完成取消或可用父 Run。
+- **`maxCost` 预算与 `CostEstimator`**：Demo Profile 配置了 `maxCost`（USD `1.00` / `5.00`），运行时通过 `DEMO_COST_ESTIMATOR`（`CostEstimator`）满足 `REQUIRE_PRICING` 定价校验并在视图层展示预算比例。
+- **回放标识 `deliveryMode` 与未知结果码 `C0409`**：SSE 帧载荷携带 `deliveryMode`（`REPLAY` | `LIVE`），前端在重放历史挂起/未知结果里程碑（`run.suspended` / `tool.outcome_unknown`）时不提前断流，仅在实时挂起/未知结果处暂停；启动提交结果不确定时返回 `RUN_ADMISSION_OUTCOME_UNKNOWN`（`C0409`），调用方应按原 `operationKey` 通过 `GET /sessions/{sessionId}/operations/{operationKey}` 核对，不得换 key 盲目重试。
+- **优雅排空与默认 Profile 启动**：配置热切换与停机通过 `AgentRuntime.drain(Duration)`（`RUNNING -> DRAINING -> CLOSING -> CLOSED`）执行两阶段排空；未指定输出合同的运行通过 `AgentSession.startWithProfileDefaults(ProfileRunRequest)` 启动。
 
 错误统一为 RFC 7807 `application/problem+json`，包含 `code`、`requestId`、`retryable`，不返回堆栈或密钥。Actuator 暴露 `/actuator/health`、`/actuator/info`、`/actuator/metrics`。
 

@@ -18,6 +18,7 @@ import io.github.kongweiguang.ja.ai.spi.ModelProvider;
 import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
@@ -145,7 +146,7 @@ class RefundAmountGuardrailTest {
 
         @Override
         public EventStream<AssistantMessageEvent, io.github.kongweiguang.ja.ai.model.AssistantMessage>
-                stream(CompletionRequest request, CancellationToken cancellation) {
+                stream(CompletionRequest request, CancellationToken cancellation, ModelEventSink sink) {
             MockModelProvider mock = new MockModelProvider();
             boolean afterToolResult = request.messages().stream()
                     .anyMatch(ToolResultMessage.class::isInstance);
@@ -157,7 +158,7 @@ class RefundAmountGuardrailTest {
             CompletionRequest rewritten = CompletionRequest.Builder.from(request)
                     .model(ModelRef.mock("test-model"))
                     .build();
-            return mock.stream(rewritten, cancellation);
+            return mock.stream(rewritten, cancellation, sink);
         }
     }
 }

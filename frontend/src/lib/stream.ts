@@ -161,7 +161,10 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
       if (event.toolCallId && item.toolCallId === event.toolCallId) return false;
       return true;
     });
-    const next = filtered.length === prev.length ? state : { ...state, unknownOutcomes: filtered };
+    const nextPhase = filtered.length === 0 && state.phase === 'OUTCOME_UNKNOWN' ? 'OUTCOME_RESOLVED' : state.phase;
+    const next = filtered.length === prev.length && nextPhase === state.phase
+      ? state
+      : { ...state, unknownOutcomes: filtered, phase: nextPhase };
     if (event.toolCallId) {
       return updateToolCalls(next, (call) =>
         call.id === event.toolCallId && call.status === 'outcome_unknown'
@@ -207,7 +210,9 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
       ...state,
       suspension: effectiveBatch ?? current,
       suspended: normalizedName === 'suspension.resolved' ? false : true,
-      connection: normalizedName === 'suspension.resolved' ? 'connected' : 'closed',
+      connection: event.deliveryMode === 'REPLAY'
+        ? state.connection
+        : normalizedName === 'suspension.resolved' ? 'connected' : 'closed',
     };
     const itemsToSync = effectiveBatch?.items ?? (event.suspensionItem ? [event.suspensionItem] : []);
     for (const item of itemsToSync) {
@@ -413,6 +418,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
       startedAt: Date.now(),
       progress: undefined,
       result: undefined,
+      ...(event.executionKey ? { executionKey: event.executionKey } : {}),
     }, sequence);
   }
 
@@ -427,24 +433,48 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
   }
 
   if ((normalizedName === 'tool.end' || normalizedName === 'tool.completed' || normalizedName === 'tool.execution_end' || normalizedName === 'tool.failed') && event.toolCallId) {
-    const existing = state.messages.flatMap((message) => message.toolCalls ?? []).find((call) => call.id === event.toolCallId);
+    const allCalls = state.messages.flatMap((message) => message.toolCalls ?? []);
+    const existing = (event.executionKey
+      ? allCalls.find((call) => call.executionKey === event.executionKey)
+      : undefined)
+      ?? allCalls.find((call) => call.id === event.toolCallId);
+    const alreadySettled = Boolean(
+      existing
+      && (existing.status === 'success'
+        || existing.status === 'error'
+        || existing.status === 'denied'
+        || existing.status === 'expired'),
+    );
+    // Idempotency guard: a journal REPLAY (or duplicate executionKey) arriving after a settled
+    // live `tool.execution_end` must neither duplicate the tool card nor clobber live metadata.
+    if (alreadySettled && (event.deliveryMode === 'REPLAY' || (event.executionKey && existing?.executionKey === event.executionKey))) {
+      return state;
+    }
     // Denied/expired tools keep their approval outcome even if the backend also emits an error result.
     const preservedStatus = existing?.status === 'denied' || existing?.status === 'expired' ? existing.status : undefined;
+    const incomingResult = event.details ?? event.text;
+    const incomingDuration = event.durationMillis ?? (existing?.startedAt ? Date.now() - existing.startedAt : undefined);
     return upsertTool(state, {
-      id: event.toolCallId,
+      id: existing?.id ?? event.toolCallId,
       name: event.toolName ?? existing?.name ?? 'tool',
       status: preservedStatus ?? (event.isError ? 'error' : 'success'),
-      result: event.details ?? event.text,
+      result: incomingResult !== undefined ? incomingResult : existing?.result,
       isError: event.isError,
       progress: undefined,
-      durationMillis: event.durationMillis ?? (existing?.startedAt ? Date.now() - existing.startedAt : undefined),
+      durationMillis: incomingDuration !== undefined ? incomingDuration : existing?.durationMillis,
+      ...(event.executionKey ?? existing?.executionKey ? { executionKey: event.executionKey ?? existing?.executionKey } : {}),
     }, sequence);
   }
 
   if (normalizedName === 'run.suspended') {
-    // Non-terminal pause: preserve history and suspension batch, close the current SSE segment.
+    // Live pause closes the current SSE segment; REPLAY pause keeps reading until resumed/EOF.
     const nextSuspension = event.suspension ?? state.suspension ?? null;
-    return { ...state, suspended: true, suspension: nextSuspension, connection: 'closed' };
+    return {
+      ...state,
+      suspended: true,
+      suspension: nextSuspension,
+      connection: event.deliveryMode === 'REPLAY' ? state.connection : 'closed',
+    };
   }
 
   if (normalizedName === 'run.resumed') {

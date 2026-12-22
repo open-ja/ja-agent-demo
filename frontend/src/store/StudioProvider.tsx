@@ -2,7 +2,9 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ApiError, api, errorMessage, errorTitle } from '../lib/api';
 import {
+  ADMISSION_OUTCOME_UNKNOWN_MESSAGE,
   OUTCOME_UNKNOWN_MESSAGE,
+  isAdmissionOutcomeUnknownError,
   isOutcomeUnknownError,
 } from '../lib/errorCodes.ts';
 import { emptyStream, mergeMessages, reduceStreamEvent } from '../lib/stream';
@@ -360,7 +362,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   }
 
   function notifyError(error: unknown): void {
-    // B0400 (RUN_OUTCOME_UNKNOWN) gets a dedicated non-retryable warning BEFORE generic handling.
+    // B0400 (RUN_OUTCOME_UNKNOWN) and C0409 (RUN_ADMISSION_OUTCOME_UNKNOWN) get dedicated non-retryable warnings.
+    if (isAdmissionOutcomeUnknownError(error)) {
+      pushToast({
+        variant: 'error',
+        title: '启动结果未确认 — 请先核查状态',
+        description: ADMISSION_OUTCOME_UNKNOWN_MESSAGE,
+      });
+      return;
+    }
     if (isOutcomeUnknownError(error)) {
       pushToast({
         variant: 'error',
@@ -613,7 +623,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         } else {
           void refreshSessionApprovals(sessionId);
         }
-      } else if (normalizedEvent === 'run.suspended') {
+      } else if (normalizedEvent === 'run.suspended' && event.deliveryMode !== 'REPLAY') {
         const suspendedState = event.state ?? 'SUSPENDED';
         catalog.setDetails((current) => {
           const detail = current[sessionId];
@@ -637,6 +647,26 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             runState: suspendedState,
           };
         }));
+      } else if (normalizedEvent === 'run.cancel_requested') {
+        catalog.setDetails((current) => {
+          const detail = current[sessionId];
+          if (!detail) return current;
+          return {
+            ...current,
+            [sessionId]: {
+              ...detail,
+              activeRunId: runId,
+              runState: 'CANCEL_REQUESTED',
+            },
+          };
+        });
+        catalog.setSessions((current) => current.map((session) => session.sessionId === sessionId
+          ? {
+            ...session,
+            activeRunId: runId,
+            runState: 'CANCEL_REQUESTED',
+          }
+          : session));
       } else if (normalizedEvent === 'run.resumed') {
         const nextState = event.state ?? 'RUNNING';
         catalog.setDetails((current) => {
@@ -811,7 +841,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     const isTerminalState = stateUpper === 'COMPLETED' || stateUpper === 'FAILED' || stateUpper === 'CANCELLED';
     const isOutcomeUnknown = stateUpper === 'OUTCOME_UNKNOWN';
     const isSuspended = stateUpper === 'SUSPENDED';
-    const isRunningState = stateUpper === 'RUNNING' || stateUpper === 'ACCEPTED' || stateUpper === 'RESUME_REQUESTED';
+    const isCancelRequested = stateUpper === 'CANCEL_REQUESTED';
+    const isRunningState = stateUpper === 'RUNNING'
+      || stateUpper === 'ACCEPTED'
+      || stateUpper === 'RESUME_REQUESTED'
+      || isCancelRequested;
 
     setRunSnapshots((current) => {
       const next = { ...current, [sessionId]: normalizedSnapshot };
@@ -1592,10 +1626,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       return true;
     } catch (error) {
       removeOptimisticDraft();
-      // B0400 (RUN_OUTCOME_UNKNOWN) is never an "ambiguous retry" — it means the server cannot
-      // confirm the side effect. Show the dedicated warning and preserve the draft for manual
-      // reconciliation. NEVER auto-retry.
-      if (isOutcomeUnknownError(error)) {
+      // B0400 (RUN_OUTCOME_UNKNOWN) and C0409 (RUN_ADMISSION_OUTCOME_UNKNOWN) must NEVER auto-retry.
+      if (isOutcomeUnknownError(error) || isAdmissionOutcomeUnknownError(error)) {
         rollbackOptimisticTitle();
         notifyError(error);
         return false;
@@ -1980,10 +2012,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     try {
       const result = await api.cancelRunChild(sessionId, parentRunId, childRunId);
       await refreshChildren(sessionId, parentRunId);
+      const isPendingCancel = (result.state ?? '').trim().toUpperCase() === 'CANCEL_REQUESTED';
       pushToast({
         variant: 'info',
-        title: result.cancelled ? '已取消子任务' : '取消请求已提交',
-        description: `${childRunId} · ${result.state}`,
+        title: result.cancelled && !isPendingCancel ? '已取消子任务' : '取消请求已提交',
+        description: isPendingCancel
+          ? `${childRunId} · 正在取消，等待安全收口`
+          : `${childRunId} · ${result.state}`,
       });
       return true;
     } catch (error) {
@@ -2042,21 +2077,23 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       : currentDetail?.runState ?? ''
     ).trim().toUpperCase();
     const targetHasUnknownOutcomes = snapshotMatchesTarget && (currentSnapshot!.unknownOutcomes?.length ?? 0) > 0;
-    // Defensive guard matching Composer/runInteractionState: OUTCOME_UNKNOWN cannot be cancelled directly.
+    // Defensive guard matching Composer/runInteractionState: OUTCOME_UNKNOWN and pending CANCEL_REQUESTED cannot be cancelled again.
     if (
       (selectedSessionId === sessionId && interactionState.canCancel === false)
       || targetRunState === 'OUTCOME_UNKNOWN'
+      || targetRunState === 'CANCEL_REQUESTED'
       || targetHasUnknownOutcomes
     ) {
       return;
     }
     managerRef.current?.markAbortRequested(runId);
     try {
-      await api.sendRunCommand(sessionId, runId, {
+      const commandResult = await api.sendRunCommand(sessionId, runId, {
         type: 'CANCEL',
         reason: '用户在 Agent Studio 中主动停止',
         operationKey: createOperationKey(),
       });
+      const confirmedState = (commandResult?.state ?? '').trim().toUpperCase();
       // 10.5: immediately clear the optimistic eligibleParentRunId if it pointed to the
       // cancelled run, then refresh authoritative SessionDetail so it falls back to any prior
       // non-cancelled run or null.
@@ -2071,7 +2108,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         refreshRunSnapshot(sessionId, runId, { syncStreamState: true }),
         refreshSessionSnapshot(sessionId),
       ]);
-      pushToast({ variant: 'info', title: '停止请求已发送', description: '正在等待运行进入终态' });
+      if (confirmedState === 'CANCELLED') {
+        pushToast({ variant: 'info', title: '已取消运行', description: '运行已安全进入终态' });
+      } else {
+        pushToast({ variant: 'info', title: '正在取消…', description: '取消请求已提交，正在等待安全收口' });
+      }
     } catch (error) {
       notifyError(error);
     }
