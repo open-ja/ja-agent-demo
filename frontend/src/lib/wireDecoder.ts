@@ -940,6 +940,24 @@ export function decodeWireEvent(
       };
     }
 
+    case 'run.cancelled': {
+      const err = extractErrorText(payload.error);
+      const errorCode = err.code ?? asNonEmptyString(payload.errorCode);
+      const reason = asString(payload.reason);
+      const errorMessage = err.message ?? asNonEmptyString(payload.errorMessage) ?? reason;
+      return {
+        eventName: 'run.cancelled',
+        event: {
+          ...base,
+          state: 'CANCELLED',
+          terminalState: 'CANCELLED',
+          ...(reason !== undefined ? { reason } : {}),
+          ...(errorCode ? { errorCode } : {}),
+          ...(errorMessage ? { error: errorMessage, errorMessage } : {}),
+        },
+      };
+    }
+
     case 'stream.gap': {
       return {
         eventName,

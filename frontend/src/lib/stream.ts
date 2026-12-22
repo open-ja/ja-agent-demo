@@ -610,6 +610,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
       ...state,
       connection: 'closed',
       terminal: true,
+      phase: isCompleted ? 'COMPLETED' : isFailed ? 'FAILED' : 'CANCELLED',
       suspended: false,
       streamGap: false,
       pendingApproval: null,

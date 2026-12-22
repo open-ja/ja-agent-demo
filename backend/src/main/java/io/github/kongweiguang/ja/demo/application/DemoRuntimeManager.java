@@ -1459,6 +1459,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .systemPrompt(config.systemPrompt())
                 .store(store)
                 .liveEventChannel(liveEventChannel)
+                .streamEpoch(eventDelivery.streamEpoch())
                 .compaction(contextPolicy, compactionStrategy)
                 .tokenEstimator(tokenEstimator)
                 .approvalPolicy(approvalPolicy)

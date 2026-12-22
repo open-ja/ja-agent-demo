@@ -4,17 +4,29 @@ package io.github.kongweiguang.ja.demo.interfaces.web;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
+import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -35,11 +47,22 @@ import org.springframework.test.context.ActiveProfiles;
 @ActiveProfiles("test")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class DemoV1ApiIntegrationTest {
+    private static final ObjectMapper SSE_JSON = new ObjectMapper();
+
+    @LocalServerPort
+    private int port;
+
     @Autowired
     private TestRestTemplate rest;
 
     @Autowired
     private DemoRefundLedger refundLedger;
+
+    @Autowired
+    private EventDelivery eventDelivery;
+
+    @Autowired
+    private DemoRuntimeManager runtimeManager;
 
     @BeforeEach
     void resetDemoState() {
@@ -390,6 +413,139 @@ class DemoV1ApiIntegrationTest {
                 sessionId, parentRunId, childRunId);
         assertThat(cancel.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
     }
+
+    /**
+     * Verifies P1-08: a single authoritative {@link EventDelivery#streamEpoch()} is shared across
+     * the initial runtime, hot-swapped runtimes, {@code X-Ja-Stream-Epoch} HTTP headers, live SSE
+     * frames, replayed SSE frames, and reconnected SSE requests.
+     */
+    @Test
+    void sseHeaderReplayLiveAndReconnectShareSingleStreamEpoch() throws Exception {
+        long expectedEpoch = eventDelivery.streamEpoch();
+        String expectedEpochText = String.valueOf(expectedEpoch);
+
+        AgentRuntime initialRuntime = runtimeManager.currentRuntime();
+        assertThat(initialRuntime.streamEpoch()).isEqualTo(expectedEpoch);
+
+        // Trigger a config hot-swap and confirm the new runtime generation keeps the same epoch.
+        ResponseEntity<JsonNode> swapped = rest.exchange(
+                "/api/v1/config",
+                HttpMethod.PUT,
+                new HttpEntity<>(Map.of("mode", "demo", "clearApiKey", true)),
+                JsonNode.class);
+        assertThat(swapped.getStatusCode()).isEqualTo(HttpStatus.OK);
+        AgentRuntime swappedRuntime = runtimeManager.currentRuntime();
+        assertThat(swappedRuntime).isNotSameAs(initialRuntime);
+        assertThat(swappedRuntime.streamEpoch()).isEqualTo(expectedEpoch);
+
+        String sessionId = createSession("stream-epoch-check");
+        ResponseEntity<JsonNode> accepted = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs",
+                Map.of(
+                        "text", "排查指标并给出修复建议",
+                        "profileId", "general-assistant",
+                        "operationKey", "epoch-" + UUID.randomUUID()),
+                JsonNode.class,
+                sessionId);
+        assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        String runId = accepted.getBody().path("runId").asText();
+        assertThat(accepted.getBody().path("streamEpoch").asText()).isEqualTo(expectedEpochText);
+
+        // First connection observes the real SSE response header and live/replay frames.
+        SseCapture first = readSseStream(sessionId, runId, null);
+        assertThat(first.streamEpochHeader()).isEqualTo(expectedEpochText);
+        assertThat(first.frames()).isNotEmpty();
+        assertAllFramesUseEpoch(first.frames(), expectedEpoch);
+        assertThat(first.frames().stream().map(SseFrame::deliveryMode)).containsAnyOf("LIVE", "REPLAY");
+        assertThat(first.frames().stream().map(SseFrame::eventName)).contains("run.completed");
+
+        // Reconnect from the first event id: server replays subsequent milestones with same epoch.
+        String reconnectCursor = first.frames().getFirst().id();
+        assertThat(reconnectCursor).isNotBlank();
+        SseCapture reconnect = readSseStream(sessionId, runId, reconnectCursor);
+        assertThat(reconnect.streamEpochHeader()).isEqualTo(expectedEpochText);
+        assertThat(reconnect.frames()).isNotEmpty();
+        assertAllFramesUseEpoch(reconnect.frames(), expectedEpoch);
+        assertThat(reconnect.frames().stream().map(SseFrame::deliveryMode)).contains("REPLAY");
+        assertThat(reconnect.frames().stream().map(SseFrame::eventName)).contains("run.completed");
+    }
+
+    private SseCapture readSseStream(String sessionId, String runId, String lastEventId) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port
+                        + "/api/v1/sessions/" + sessionId + "/runs/" + runId + "/events"))
+                .header("Accept", "text/event-stream")
+                .timeout(Duration.ofSeconds(30))
+                .GET();
+        if (lastEventId != null && !lastEventId.isBlank()) {
+            request.header("Last-Event-ID", lastEventId);
+        }
+        HttpResponse<Stream<String>> response = HttpClient.newHttpClient()
+                .send(request.build(), HttpResponse.BodyHandlers.ofLines());
+        assertThat(response.statusCode()).isEqualTo(200);
+        String headerEpoch = response.headers().firstValue("X-Ja-Stream-Epoch").orElse(null);
+        List<SseFrame> frames = new ArrayList<>();
+        String currentId = null;
+        String currentEvent = null;
+        StringBuilder currentData = new StringBuilder();
+        try (Stream<String> lines = response.body()) {
+            for (String line : (Iterable<String>) lines::iterator) {
+                if (line.isEmpty()) {
+                    if (currentData.length() > 0) {
+                        JsonNode json = SSE_JSON.readTree(currentData.toString());
+                        frames.add(new SseFrame(
+                                currentId,
+                                currentEvent != null ? currentEvent : json.path("event").asText(),
+                                json.path("deliveryMode").asText(),
+                                json.path("streamEpoch").asLong(-1L)));
+                    }
+                    currentId = null;
+                    currentEvent = null;
+                    currentData.setLength(0);
+                } else if (line.startsWith("id:")) {
+                    currentId = line.substring(3).trim();
+                } else if (line.startsWith("event:")) {
+                    currentEvent = line.substring(6).trim();
+                } else if (line.startsWith("data:")) {
+                    if (currentData.length() > 0) {
+                        currentData.append('\n');
+                    }
+                    currentData.append(line.substring(5).trim());
+                }
+            }
+        }
+        if (currentData.length() > 0) {
+            JsonNode json = SSE_JSON.readTree(currentData.toString());
+            frames.add(new SseFrame(
+                    currentId,
+                    currentEvent != null ? currentEvent : json.path("event").asText(),
+                    json.path("deliveryMode").asText(),
+                    json.path("streamEpoch").asLong(-1L)));
+        }
+        return new SseCapture(headerEpoch, List.copyOf(frames));
+    }
+
+    private static void assertAllFramesUseEpoch(List<SseFrame> frames, long expectedEpoch) {
+        String expectedEpochText = String.valueOf(expectedEpoch);
+        for (SseFrame frame : frames) {
+            assertThat(frame.streamEpoch())
+                    .as("JSON streamEpoch for event=%s mode=%s id=%s",
+                            frame.eventName(), frame.deliveryMode(), frame.id())
+                    .isEqualTo(expectedEpoch);
+            if (frame.id() != null && frame.id().contains(":")) {
+                String[] parts = frame.id().split(":");
+                assertThat(parts).hasSize(3);
+                assertThat(parts[1])
+                        .as("dual-cursor epoch segment for event=%s mode=%s id=%s",
+                                frame.eventName(), frame.deliveryMode(), frame.id())
+                        .isEqualTo(expectedEpochText);
+            }
+        }
+    }
+
+    private record SseFrame(String id, String eventName, String deliveryMode, long streamEpoch) {}
+
+    private record SseCapture(String streamEpochHeader, List<SseFrame> frames) {}
 
     private String createSession(String title) {
         ResponseEntity<JsonNode> created = rest.postForEntity(

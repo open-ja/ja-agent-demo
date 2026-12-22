@@ -222,6 +222,18 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
           return;
         }
         const normalizedLower = eventName.trim().toLowerCase();
+        if (
+          normalizedLower === 'run.completed'
+          || normalizedLower === 'run.failed'
+          || normalizedLower === 'run.cancelled'
+        ) {
+          // Canonical terminal events always end both REPLAY and LIVE streams cleanly.
+          lastReplayedWait = null;
+          replayedUnknownKeys.clear();
+          terminal = true;
+          requestController.abort();
+          return;
+        }
         const isReplay = payload.deliveryMode === 'REPLAY';
         if (normalizedLower === 'tool.outcome_unknown' || normalizedLower === 'run.outcome_unknown') {
           if (isReplay) {
@@ -319,6 +331,10 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     if (signal.aborted && !terminal && !suspended && !outcomeUnknown) throw new DOMException('Aborted', 'AbortError');
     if (outcomeUnknown) return 'outcome-unknown';
     if (suspended) return 'suspended';
+    if (terminal) {
+      forgetRunStreamEpoch(runId);
+      return 'terminal';
+    }
     // Non-retryable client errors end the run subscription; drop epoch state with it.
     // B0400 (RUN_OUTCOME_UNKNOWN) and C0409 (RUN_ADMISSION_OUTCOME_UNKNOWN) are never retryable.
     if (error instanceof ApiError && !isRetryableError(error)) forgetRunStreamEpoch(runId);

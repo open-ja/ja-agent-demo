@@ -297,11 +297,11 @@ export function reduceRunEvent(
   if (type === 'run.cancelled' || type === 'run.aborted') {
     return {
       ...next,
-      state: event.state || 'CANCELLED',
+      state: 'CANCELLED',
       phase: 'CANCELLED',
       suspension: null,
       completedAt: updatedAt,
-      errorMessage: event.reason ?? event.errorMessage ?? next.errorMessage,
+      errorMessage: event.reason ?? event.errorMessage ?? event.error ?? next.errorMessage,
     };
   }
   if (type === 'run.failed') {

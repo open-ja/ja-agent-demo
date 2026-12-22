@@ -462,7 +462,7 @@ class DemoViewMapperTest {
                 profile,
                 RunAccounting.ZERO,
                 contractId,
-                "fp-contract",
+                contractId == null ? null : "fp-contract",
                 null,
                 null,
                 0,

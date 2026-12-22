@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { consumeRunEvents } from '../sse.ts';
-import { forgetRunStreamEpoch } from '../streamEpochCache.ts';
+import { forgetRunStreamEpoch, getRunStreamEpoch } from '../streamEpochCache.ts';
 
 const RUN_KEY = { tenantId: 't1', userId: 'u1', sessionId: 'sess-1', runId: 'run-delivery' };
 
@@ -168,5 +168,66 @@ test('LIVE run.suspended aborts and parks immediately without waiting for EOF', 
     assert.equal(suspendedCalls, 1);
     assert.deepEqual(seen, ['run.suspended']);
     forgetRunStreamEpoch(runId);
+  });
+});
+
+test('REPLAY run.cancelled closes stream as terminal, clears prior wait, and forgets epoch', async () => {
+  const runId = 'run-replay-cancelled';
+  const body = [
+    sseFrame('run.suspended', { batchId: 'sb-1', turnIndex: 0 }, { journalCursor: 1, deliveryMode: 'REPLAY' }),
+    sseFrame('run.cancelled', { state: 'CANCELLED', reason: 'operator cancelled' }, { journalCursor: 2, deliveryMode: 'REPLAY' }),
+    sseFrame('run.completed', { result: { state: 'COMPLETED' } }, { journalCursor: 3, deliveryMode: 'REPLAY' }),
+  ].join('');
+  const seen: string[] = [];
+  let suspendedCalls = 0;
+
+  await withMockSse(body, async () => {
+    const outcome = await consumeRunEvents({
+      sessionId: 'sess-1',
+      runId,
+      afterSequence: 0,
+      streamEpoch: '1',
+      signal: new AbortController().signal,
+      onOpen: () => undefined,
+      onSequence: () => undefined,
+      onSuspended: () => { suspendedCalls += 1; },
+      onEvent: (eventName) => {
+        seen.push(eventName);
+        // Deliberately return true to verify sse.ts recognizes run.cancelled as terminal itself.
+        return true;
+      },
+    });
+    assert.equal(outcome, 'terminal');
+    assert.equal(suspendedCalls, 0);
+    assert.deepEqual(seen, ['run.suspended', 'run.cancelled']);
+    assert.equal(getRunStreamEpoch(runId), null);
+  });
+});
+
+test('LIVE run.cancelled closes stream as terminal and forgets epoch', async () => {
+  const runId = 'run-live-cancelled';
+  const body = [
+    sseFrame('run.cancelled', { state: 'CANCELLED', reason: 'operator cancelled' }, { journalCursor: 2, liveSequence: 4, deliveryMode: 'LIVE' }),
+    sseFrame('message.delta', { deltaType: 'text_delta', delta: 'late' }, { journalCursor: 3, liveSequence: 5, deliveryMode: 'LIVE' }),
+  ].join('');
+  const seen: string[] = [];
+
+  await withMockSse(body, async () => {
+    const outcome = await consumeRunEvents({
+      sessionId: 'sess-1',
+      runId,
+      afterSequence: 0,
+      streamEpoch: '1',
+      signal: new AbortController().signal,
+      onOpen: () => undefined,
+      onSequence: () => undefined,
+      onEvent: (eventName) => {
+        seen.push(eventName);
+        return true;
+      },
+    });
+    assert.equal(outcome, 'terminal');
+    assert.deepEqual(seen, ['run.cancelled']);
+    assert.equal(getRunStreamEpoch(runId), null);
   });
 });
