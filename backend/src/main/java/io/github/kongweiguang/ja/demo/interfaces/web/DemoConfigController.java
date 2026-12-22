@@ -65,7 +65,16 @@ public class DemoConfigController {
                 toolExecutionMode(request.toolExecutionMode()),
                 request.maxTurns(),
                 request.apiKey(),
-                request.clearApiKey());
+                request.clearApiKey(),
+                request.autoCompactEnabled(),
+                request.contextWindowTokens(),
+                request.outputReserveTokens(),
+                request.autoCompactThreshold(),
+                request.keepRecentTokens(),
+                request.keepRecentTurns(),
+                request.summaryMode(),
+                request.observationPruningEnabled(),
+                request.overflowRecoveryEnabled());
         manager.updateConfig(update);
         return config();
     }

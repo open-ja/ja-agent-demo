@@ -4,6 +4,7 @@ import {
   Archive,
   ArrowDown,
   Blocks,
+  ChevronDown,
   CircleAlert,
   GitBranch,
   ListTree,
@@ -17,8 +18,9 @@ import {
   Sun,
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
-import type { AttachmentMeta, ChildRun, ComposerMode, InspectorTab } from '../../types';
+import type { AttachmentMeta, ChatMessage, ChildRun, ComposerMode, InspectorTab } from '../../types';
 import { resolveAttachmentPolicy } from '../../lib/attachmentValidation';
+import { splitAtLatestCompactionBoundary } from '../../lib/contextBudget';
 import { cn } from '../../lib/utils';
 import { hasNonTerminalChildRuns, selectActiveParentRunId } from '../../lib/childRuns.ts';
 import { delegationDisabledReason, resolveDelegationParentRunId } from '../../lib/eligibleParentRun.ts';
@@ -69,6 +71,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     config,
     isRunning,
     isWaitingApproval,
+    isCompacting,
+    compacting,
     activeRunId,
     suspendedRunId,
     pendingApproval,
@@ -90,12 +94,14 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   const { theme, toggleTheme } = useTheme();
   const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
   const [submitting, setSubmitting] = useState(false);
-  const [compacting, setCompacting] = useState(false);
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentMeta | null>(null);
   const [showJump, setShowJump] = useState(false);
+  const [showCompactedHistory, setShowCompactedHistory] = useState(false);
+  const [highlightedEntryId, setHighlightedEntryId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const title = detail?.title ?? selectedSession?.title ?? '新的会话';
   const tipEntryId = detail?.tipEntryId ?? tree?.tipEntryId ?? null;
@@ -133,14 +139,33 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   }
 
   async function handleCompact(): Promise<void> {
-    if (compacting) return;
-    setCompacting(true);
-    try {
-      await compactSession();
-    } finally {
-      setCompacting(false);
-    }
+    if (isCompacting || compacting) return;
+    await compactSession();
   }
+
+  /** Smoothly scrolls to an entry inside the conversation container and flashes a subtle ring. */
+  function handleJumpToEntry(entryId: string): void {
+    const container = scrollRef.current;
+    if (!container || !entryId) return;
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(entryId)
+      : entryId.replace(/["\\]/g, '\\$&');
+    const target = container.querySelector<HTMLElement>(`[data-entry-id="${escaped}"]`);
+    if (!target) return;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    stickToBottomRef.current = false;
+    target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+    setHighlightedEntryId(entryId);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedEntryId(null);
+    }, 1800);
+  }
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+  }, []);
 
   /** Keeps the spawn dialog open on a recoverable failure instead of swallowing the user's draft. */
   async function handleSpawnChild(
@@ -155,6 +180,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   useEffect(() => {
     setSpawnOpen(false);
     setPreviewAttachment(null);
+    setShowCompactedHistory(false);
+    setHighlightedEntryId(null);
     stickToBottomRef.current = true;
     setShowJump(false);
     const frame = requestAnimationFrame(() => {
@@ -212,6 +239,30 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     if (distance > 140) setShowJump(true);
   }, [contentVersion]);
 
+  const compactionBoundary = splitAtLatestCompactionBoundary(messages);
+
+  function renderMessage(message: ChatMessage) {
+    const highlighted = highlightedEntryId === message.entryId;
+    return (
+      <div
+        key={message.entryId}
+        data-entry-id={message.entryId}
+        className={cn(
+          'rounded-2xl transition-shadow duration-500',
+          highlighted && 'ring-2 ring-accent/45 ring-offset-4 ring-offset-surface',
+        )}
+      >
+        <MessageItem
+          message={message}
+          branchDisabled={isRunning || isWaitingApproval}
+          onBranch={branchTo}
+          onPreviewAttachment={setPreviewAttachment}
+          onJumpToEntry={handleJumpToEntry}
+        />
+      </div>
+    );
+  }
+
   return (
     <section className="relative flex h-full min-w-0 flex-1 flex-col bg-surface" aria-label="对话工作区">
       <header className="glass-panel z-20 flex h-[68px] shrink-0 items-center gap-2 border-b border-line/80 px-3 sm:px-4">
@@ -245,6 +296,16 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                 ? pendingCount > 0 ? `等待审批 · ${pendingCount}` : '等待审批'
                 : runStatus === 'working' ? '正在工作' : '空闲'}
             </span>
+            {isCompacting && (
+              <span
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-accent/25 bg-accent/[0.08] px-2 py-0.5 text-[10px] font-medium leading-4 text-accent"
+                role="status"
+                aria-live="polite"
+              >
+                <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
+                正在压缩上下文…
+              </span>
+            )}
             {branchView && (
               <span className="hidden shrink-0 items-center gap-1 rounded-md border border-accent/15 bg-accent/[0.07] px-1.5 py-0.5 text-[10px] font-medium text-accent sm:inline-flex" title="当前不在主干末尾，新消息将从当前 tip 继续">
                 <GitBranch className="h-3 w-3" /> 分支视图
@@ -268,13 +329,13 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
           variant="ghost"
           size="sm"
           onClick={() => void handleCompact()}
-          loading={compacting}
-          disabled={!selectedSessionId || isRunning || isWaitingApproval || compacting || messages.length === 0}
+          loading={isCompacting}
+          disabled={!selectedSessionId || isRunning || isWaitingApproval || isCompacting || messages.length === 0}
           className="hidden md:inline-flex"
-          title={isRunning || isWaitingApproval ? '运行结束后可压缩上下文' : '手动压缩上下文'}
+          title={isCompacting ? '正在压缩上下文…' : isRunning || isWaitingApproval ? '运行结束后可压缩上下文' : '手动压缩上下文（或在输入框输入 /compact）'}
         >
-          {!compacting && <Archive className="h-3.5 w-3.5" />}
-          <span className="hidden xl:inline">压缩上下文</span>
+          {!isCompacting && <Archive className="h-3.5 w-3.5" />}
+          <span className="hidden xl:inline">{isCompacting ? '压缩中…' : '压缩上下文'}</span>
         </Button>
 
         <Button
@@ -392,15 +453,43 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                     <button type="button" onClick={() => void refreshSession()} className="font-medium underline underline-offset-2">重试</button>
                   </div>
                 )}
-                {messages.map((message) => (
-                  <MessageItem
-                    key={message.entryId}
-                    message={message}
-                    branchDisabled={isRunning || isWaitingApproval}
-                    onBranch={branchTo}
-                    onPreviewAttachment={setPreviewAttachment}
-                  />
-                ))}
+                {compactionBoundary ? (
+                  <>
+                    {compactionBoundary.archivedMessages.length > 0 && (
+                      <div className="space-y-4">
+                        <button
+                          type="button"
+                          onClick={() => setShowCompactedHistory((current) => !current)}
+                          aria-expanded={showCompactedHistory}
+                          className="mx-auto flex items-center gap-2 rounded-full border border-line/80 bg-subtle/60 px-3.5 py-1.5 text-[11px] font-medium text-muted transition-colors hover:border-accent/25 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                        >
+                          <Archive className="h-3.5 w-3.5 text-faint" aria-hidden="true" />
+                          <span>
+                            已压缩的历史消息（{compactionBoundary.archivedMessages.length} 条）· {showCompactedHistory ? '点击收起' : '点击展开查看'}
+                          </span>
+                          <ChevronDown className={cn('h-3.5 w-3.5 text-faint transition-transform', showCompactedHistory && 'rotate-180')} aria-hidden="true" />
+                        </button>
+                        {showCompactedHistory && (
+                          <div className="space-y-7 rounded-2xl border border-dashed border-line/80 bg-subtle/30 p-4 opacity-85 sm:p-5">
+                            {compactionBoundary.archivedMessages.map(renderMessage)}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {renderMessage(compactionBoundary.boundaryMessage)}
+                    {compactionBoundary.activeMessages.map(renderMessage)}
+                  </>
+                ) : (
+                  messages.map(renderMessage)
+                )}
+                {isCompacting && (
+                  <div className="flex justify-center" role="status" aria-live="polite">
+                    <span className="inline-flex items-center gap-2 rounded-full border border-accent/20 bg-accent/[0.07] px-3.5 py-1.5 text-xs font-medium text-accent">
+                      <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      正在压缩上下文，保留关键信息与近期对话…
+                    </span>
+                  </div>
+                )}
                 {pendingApproval && (
                   <div className="animate-fade-slide">
                     <ApprovalBatchCard

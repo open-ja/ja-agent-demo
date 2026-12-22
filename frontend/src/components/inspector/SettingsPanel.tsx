@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -13,8 +14,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
-import type { AgentConfig, ConfigApi, ConfigTestResult, ConfigUpdate } from '../../types';
-import { normalizeToolExecutionMode } from '../../types';
+import type { AgentConfig, ConfigApi, ConfigTestResult, ConfigUpdate, ContextSummaryMode } from '../../types';
+import { normalizeContextSummaryMode, normalizeToolExecutionMode } from '../../types';
 import { cn } from '../../lib/utils';
 import { buildCredentialScopeKey, shouldClearUnsavedApiKey } from '../../lib/credentialScope.ts';
 import { resolveProbeResult } from '../../lib/probeGuard.ts';
@@ -33,6 +34,12 @@ const DEFAULT_FORM: ConfigUpdate = {
   systemPrompt: '',
   toolExecutionMode: 'SEQUENTIAL',
   maxTurns: 20,
+  autoCompactEnabled: true,
+  summaryMode: 'auto',
+  autoCompactThreshold: 0.8,
+  keepRecentTokens: 16000,
+  observationPruningEnabled: true,
+  overflowRecoveryEnabled: true,
 };
 
 interface Preset {
@@ -65,6 +72,16 @@ function configToForm(config: AgentConfig): ConfigUpdate {
     systemPrompt: config.systemPrompt,
     toolExecutionMode: normalizeToolExecutionMode(config.toolExecutionMode),
     maxTurns: config.maxTurns,
+    autoCompactEnabled: config.autoCompactEnabled ?? true,
+    summaryMode: normalizeContextSummaryMode(config.summaryMode),
+    autoCompactThreshold: typeof config.autoCompactThreshold === 'number' && Number.isFinite(config.autoCompactThreshold)
+      ? config.autoCompactThreshold
+      : 0.8,
+    keepRecentTokens: typeof config.keepRecentTokens === 'number' && Number.isFinite(config.keepRecentTokens)
+      ? config.keepRecentTokens
+      : 16000,
+    observationPruningEnabled: config.observationPruningEnabled ?? true,
+    overflowRecoveryEnabled: config.overflowRecoveryEnabled ?? true,
   };
 }
 
@@ -159,7 +176,19 @@ export function SettingsPanel() {
     setForm((current) => {
       const next: ConfigUpdate = mode === 'demo'
         ? { ...current, mode, provider: 'demo', api: 'demo-sim', model: 'demo-sim', endpoint: '' }
-        : { ...DEFAULT_FORM, systemPrompt: current.systemPrompt, thinkingLevel: current.thinkingLevel, toolExecutionMode: current.toolExecutionMode, maxTurns: current.maxTurns };
+        : {
+          ...DEFAULT_FORM,
+          systemPrompt: current.systemPrompt,
+          thinkingLevel: current.thinkingLevel,
+          toolExecutionMode: current.toolExecutionMode,
+          maxTurns: current.maxTurns,
+          autoCompactEnabled: current.autoCompactEnabled,
+          summaryMode: current.summaryMode,
+          autoCompactThreshold: current.autoCompactThreshold,
+          keepRecentTokens: current.keepRecentTokens,
+          observationPruningEnabled: current.observationPruningEnabled,
+          overflowRecoveryEnabled: current.overflowRecoveryEnabled,
+        };
       if (apiKey && shouldClearUnsavedApiKey(current, next)) {
         clearUnsavedCredential();
       }
@@ -362,6 +391,104 @@ export function SettingsPanel() {
             <span className={labelClass}>System Prompt</span>
             <textarea value={form.systemPrompt} onChange={(event) => update('systemPrompt', event.target.value)} rows={5} className="w-full resize-y rounded-xl border border-line bg-surface p-3 text-xs leading-5 text-ink outline-none transition placeholder:text-faint focus:border-accent/45 focus:ring-2 focus:ring-accent/10" placeholder="可选：为当前模型指定角色、约束与输出风格…" />
           </label>
+        </section>
+
+        <section className="space-y-3.5 border-t border-line/70 pt-4">
+          <div className="flex items-center gap-2">
+            <Archive className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <h3 className="text-[11px] font-semibold text-ink">上下文压缩</h3>
+          </div>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line/80 bg-surface/60 px-3 py-2.5">
+            <span className="min-w-0">
+              <span className="block text-[11px] font-medium text-ink">自动压缩</span>
+              <span className="mt-0.5 block text-[10px] leading-4 text-faint">接近上下文窗口上限时自动生成摘要</span>
+            </span>
+            <input
+              type="checkbox"
+              checked={Boolean(form.autoCompactEnabled)}
+              onChange={(event) => update('autoCompactEnabled', event.target.checked)}
+              className="h-4 w-4 shrink-0 rounded border-line accent-[rgb(var(--accent))]"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label>
+              <span className={labelClass}>摘要模式</span>
+              <select
+                value={form.summaryMode ?? 'auto'}
+                onChange={(event) => update('summaryMode', event.target.value as ContextSummaryMode)}
+                className={inputClass}
+              >
+                <option value="auto">自动（推荐）</option>
+                <option value="model">模型摘要</option>
+                <option value="deterministic">离线摘要</option>
+              </select>
+            </label>
+            <label>
+              <span className={labelClass}>保留近期 Token</span>
+              <input
+                type="number"
+                min={1000}
+                max={200000}
+                step={1000}
+                value={form.keepRecentTokens ?? 16000}
+                onChange={(event) => update('keepRecentTokens', Math.max(1000, Number(event.target.value) || 16000))}
+                className={cn(inputClass, 'font-mono tabular-nums')}
+              />
+            </label>
+          </div>
+
+          <div>
+            <div className="mb-1.5 flex items-center justify-between text-[11px]">
+              <label htmlFor="auto-compact-threshold" className="font-medium text-muted">触发阈值</label>
+              <span className="font-mono font-semibold tabular-nums text-accent">
+                {Math.round((form.autoCompactThreshold ?? 0.8) * 100)}%
+              </span>
+            </div>
+            <input
+              id="auto-compact-threshold"
+              type="range"
+              min={0.5}
+              max={0.95}
+              step={0.05}
+              value={form.autoCompactThreshold ?? 0.8}
+              onChange={(event) => update('autoCompactThreshold', Number(event.target.value))}
+              className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-subtle accent-[rgb(var(--accent))]"
+            />
+            <div className="mt-1 flex justify-between font-mono text-[9px] text-faint">
+              <span>50%</span>
+              <span>75%</span>
+              <span>95%</span>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line/70 bg-subtle/40 px-3 py-2">
+              <span className="min-w-0">
+                <span className="block text-[11px] font-medium text-ink">历史工具观测裁剪</span>
+                <span className="block text-[10px] text-faint">优先瘦身过大的历史工具返回输出</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(form.observationPruningEnabled)}
+                onChange={(event) => update('observationPruningEnabled', event.target.checked)}
+                className="h-4 w-4 shrink-0 rounded border-line accent-[rgb(var(--accent))]"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line/70 bg-subtle/40 px-3 py-2">
+              <span className="min-w-0">
+                <span className="block text-[11px] font-medium text-ink">溢出自动恢复</span>
+                <span className="block text-[10px] text-faint">遇到上下文超限时自动压缩并重试</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(form.overflowRecoveryEnabled)}
+                onChange={(event) => update('overflowRecoveryEnabled', event.target.checked)}
+                className="h-4 w-4 shrink-0 rounded border-line accent-[rgb(var(--accent))]"
+              />
+            </label>
+          </div>
         </section>
 
         <section className="rounded-2xl border border-accent/20 bg-accent/[0.045] p-3.5">

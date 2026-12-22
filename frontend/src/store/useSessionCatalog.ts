@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SetStateAction } from 'react';
 import { api, errorMessage, errorTitle } from '../lib/api';
-import { storageGet, storageSet } from '../lib/utils';
-import type { SessionDetail, SessionSummary, SessionTree } from '../types';
+import {
+  compactionSavedPercent,
+  compactionSkipMessage,
+  formatTokensCompact,
+} from '../lib/contextBudget';
+import { createOperationKey, storageGet, storageSet } from '../lib/utils';
+import type { SessionContextUsage, SessionDetail, SessionSummary, SessionTree } from '../types';
 import { useToast } from '../components/ui/ToastProvider';
 import { GenerationGuard, mergeDetailIntoSummary } from './catalogGuards.ts';
 
@@ -50,19 +55,26 @@ export function useSessionCatalog(options: CatalogOptions) {
   const [selectedSessionId, setSelectedSessionIdState] = useState<string | null>(() => storageGet('ja-studio-session') || null);
   const [details, setDetailsState] = useState<Record<string, SessionDetail>>({});
   const [trees, setTrees] = useState<Record<string, SessionTree>>({});
+  const [contextUsages, setContextUsages] = useState<Record<string, SessionContextUsage>>({});
   const [detailLoading, setDetailLoading] = useState<Record<string, boolean>>({});
   const [treeLoading, setTreeLoading] = useState<Record<string, boolean>>({});
+  const [contextUsageLoading, setContextUsageLoading] = useState<Record<string, boolean>>({});
+  const [compactingBySessionId, setCompactingBySessionId] = useState<Record<string, boolean>>({});
   const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
   const [treeErrors, setTreeErrors] = useState<Record<string, string>>({});
   const sessionsRef = useRef(sessions);
   const detailsRef = useRef(details);
+  const contextUsagesRef = useRef(contextUsages);
   const selectedSessionIdRef = useRef(selectedSessionId);
   const loadSequenceRef = useRef<Record<string, number>>({});
   const appliedSequenceRef = useRef<Record<string, number>>({});
+  const contextSequenceRef = useRef<Record<string, number>>({});
+  const compactingRef = useRef<Record<string, boolean>>({});
   /** Monotonic generation for catalog-wide loads; stale responses are dropped (P1-06). */
   const catalogGuardRef = useRef(new GenerationGuard());
   optionsRef.current = options;
   selectedSessionIdRef.current = selectedSessionId;
+  contextUsagesRef.current = contextUsages;
 
   /** Sync wrapper keeps refs current immediately for event handlers issued before the next render. */
   function setSessions(update: SetStateAction<SessionSummary[]>): void {
@@ -196,6 +208,36 @@ export function useSessionCatalog(options: CatalogOptions) {
     }
   }
 
+  /**
+   * Fetches context token usage for one session using a monotonic per-session sequence guard so
+   * stale HTTP snapshots never overwrite fresher `context_usage_updated` SSE pushes.
+   */
+  async function loadContextUsage(sessionId: string, background = false): Promise<SessionContextUsage | undefined> {
+    const seq = (contextSequenceRef.current[sessionId] ?? 0) + 1;
+    contextSequenceRef.current[sessionId] = seq;
+    if (!background) setContextUsageLoading((current) => ({ ...current, [sessionId]: true }));
+    try {
+      const result = await api.getSessionContext(sessionId);
+      if (!mountedRef.current || contextSequenceRef.current[sessionId] !== seq) return undefined;
+      setContextUsages((current) => ({ ...current, [sessionId]: result }));
+      return result;
+    } catch {
+      return undefined;
+    } finally {
+      if (mountedRef.current && !background && contextSequenceRef.current[sessionId] === seq) {
+        setContextUsageLoading((current) => ({ ...current, [sessionId]: false }));
+      }
+    }
+  }
+
+  /** Applies a live SSE context update while bumping the guard to reject older in-flight GETs. */
+  function applyContextUsageUpdate(sessionId: string, usage: SessionContextUsage): void {
+    contextSequenceRef.current[sessionId] = (contextSequenceRef.current[sessionId] ?? 0) + 1;
+    const next = { ...contextUsagesRef.current, [sessionId]: usage };
+    contextUsagesRef.current = next;
+    setContextUsages(next);
+  }
+
   async function createSession(title?: string): Promise<SessionSummary | undefined> {
     try {
       const created = normalizeSummary(await api.createSession(title));
@@ -264,6 +306,19 @@ export function useSessionCatalog(options: CatalogOptions) {
         delete next[sessionId];
         return next;
       });
+      setContextUsages((current) => {
+        if (!(sessionId in current)) return current;
+        const next = { ...current };
+        delete next[sessionId];
+        return next;
+      });
+      delete compactingRef.current[sessionId];
+      setCompactingBySessionId((current) => {
+        if (!(sessionId in current)) return current;
+        const next = { ...current };
+        delete next[sessionId];
+        return next;
+      });
       if (selectedSessionIdRef.current === sessionId) setSelectedSessionId(nextSessions[0]?.sessionId ?? null);
       pushToast({ variant: 'success', title: '会话已删除' });
       return true;
@@ -285,7 +340,11 @@ export function useSessionCatalog(options: CatalogOptions) {
       setDetails((current) => ({ ...current, [sessionId]: result }));
       setSessions((current) => current.map((session) => session.sessionId === sessionId ? mergeDetailIntoSummary(session, result) : session));
       optionsRef.current.onClearStream(sessionId);
-      await Promise.all([loadTree(sessionId, false, true), loadSessions(false, true)]);
+      await Promise.all([
+        loadTree(sessionId, false, true),
+        loadSessions(false, true),
+        loadContextUsage(sessionId, true),
+      ]);
       pushToast({ variant: 'success', title: '已切换分支', description: `当前 tip：${result.tipEntryId ?? targetEntryId}` });
       return true;
     } catch (error) {
@@ -294,26 +353,67 @@ export function useSessionCatalog(options: CatalogOptions) {
     }
   }
 
-  async function compactSession(): Promise<boolean> {
+  /**
+   * Executes manual compaction behind a synchronous per-session lock so Header, Composer,
+   * ContextBudgetMeter, and SessionTreePanel all share one pending state and never double-submit.
+   */
+  async function compactSession(customInstructions?: string): Promise<boolean> {
     const sessionId = selectedSessionIdRef.current;
     if (!sessionId) return false;
+    if (compactingRef.current[sessionId]) return false;
     if (optionsRef.current.getActiveRun(sessionId)) {
       pushToast({ variant: 'info', title: '运行中暂不能压缩', description: '请等待当前回复结束或审批处理完成，或先停止运行' });
       return false;
     }
+    compactingRef.current[sessionId] = true;
+    setCompactingBySessionId((current) => ({ ...current, [sessionId]: true }));
     try {
-      const result = await api.compactSession(sessionId);
-      optionsRef.current.onClearStream(sessionId);
-      await Promise.all([loadSession(sessionId, false, true), loadTree(sessionId, false, true), loadSessions(false, true)]);
-      pushToast({
-        variant: result.compacted ? 'success' : 'info',
-        title: result.compacted ? '上下文已压缩' : '当前上下文无需压缩',
-        description: result.compacted ? `${result.tokensBefore} → ${result.tokensAfter} tokens` : '再继续对话后即可再次尝试',
+      const trimmedInstructions = customInstructions?.trim();
+      const result = await api.compactSession(sessionId, {
+        operationKey: createOperationKey(),
+        ...(trimmedInstructions ? { customInstructions: trimmedInstructions } : {}),
       });
+      optionsRef.current.onClearStream(sessionId);
+      await Promise.all([
+        loadSession(sessionId, false, true),
+        loadTree(sessionId, false, true),
+        loadSessions(false, true),
+        loadContextUsage(sessionId, true),
+      ]);
+      if (result.compacted) {
+        const savedPct = compactionSavedPercent(result.tokensBefore, result.tokensAfter);
+        const tokenDelta = `${formatTokensCompact(result.tokensBefore)} → ${formatTokensCompact(result.tokensAfter)} tokens`;
+        const pctLabel = savedPct > 0 ? `（节省 ${savedPct}%）` : '';
+        const msgCounts = typeof result.removedMessages === 'number' && typeof result.retainedMessages === 'number'
+          ? ` · 压缩 ${result.removedMessages} 条，保留 ${result.retainedMessages} 条`
+          : '';
+        pushToast({
+          variant: 'success',
+          title: '上下文已压缩',
+          description: `${tokenDelta}${pctLabel}${msgCounts}`,
+        });
+      } else {
+        const skip = compactionSkipMessage(result.skipReason, result.reason);
+        pushToast({
+          variant: 'info',
+          title: skip.title,
+          description: skip.description,
+        });
+      }
       return result.compacted;
     } catch (error) {
       notifyError(error);
       return false;
+    } finally {
+      delete compactingRef.current[sessionId];
+      if (mountedRef.current) {
+        setCompactingBySessionId((current) => {
+          if (!(sessionId in current)) return current;
+          const next = { ...current };
+          delete next[sessionId];
+          return next;
+        });
+      }
     }
   }
 
@@ -327,6 +427,7 @@ export function useSessionCatalog(options: CatalogOptions) {
     if (!selectedSessionId) return;
     void loadSession(selectedSessionId, false);
     void loadTree(selectedSessionId, false);
+    void loadContextUsage(selectedSessionId, false);
   }, [selectedSessionId]);
 
   useEffect(() => storageSet('ja-studio-session', selectedSessionId ?? ''), [selectedSessionId]);
@@ -344,13 +445,19 @@ export function useSessionCatalog(options: CatalogOptions) {
     detailsRef,
     setDetails,
     trees,
+    contextUsages,
+    contextUsagesRef,
     detailLoading,
     treeLoading,
+    contextUsageLoading,
+    compactingBySessionId,
     detailErrors,
     treeErrors,
     loadSessions,
     loadSession,
     loadTree,
+    loadContextUsage,
+    applyContextUsageUpdate,
     createSession,
     renameSession,
     deleteSession,

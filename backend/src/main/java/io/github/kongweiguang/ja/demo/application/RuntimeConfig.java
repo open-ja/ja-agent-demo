@@ -27,7 +27,16 @@ public record RuntimeConfig(
         String systemPrompt,
         ToolExecutionMode toolExecutionMode,
         int maxTurns,
-        String credentialId) {
+        String credentialId,
+        boolean autoCompactEnabled,
+        int contextWindowTokens,
+        int outputReserveTokens,
+        double autoCompactThreshold,
+        int keepRecentTokens,
+        int keepRecentTurns,
+        String summaryMode,
+        boolean observationPruningEnabled,
+        boolean overflowRecoveryEnabled) {
     public static final String DEMO_MODE = "demo";
     public static final String LIVE_MODE = "live";
     public static final String DEMO_API = "demo-sim";
@@ -35,11 +44,56 @@ public record RuntimeConfig(
     public static final String DEFAULT_PROMPT = "You are Ja, a reliable Java 21 backend agent assistant.";
     public static final String DEFAULT_MAGPIE_MODEL = "auto/deepseek-v4.1-flash";
     public static final String DEFAULT_MAGPIE_ENDPOINT = "http://127.0.0.1:3425/v1";
+    public static final boolean DEFAULT_AUTO_COMPACT_ENABLED = true;
+    public static final int DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
+    public static final int DEFAULT_OUTPUT_RESERVE_TOKENS = 8_192;
+    public static final double DEFAULT_AUTO_COMPACT_THRESHOLD = 0.80;
+    public static final int DEFAULT_KEEP_RECENT_TOKENS = 16_384;
+    public static final int DEFAULT_KEEP_RECENT_TURNS = 2;
+    public static final String DEFAULT_SUMMARY_MODE = "auto";
+    public static final boolean DEFAULT_OBSERVATION_PRUNING_ENABLED = true;
+    public static final boolean DEFAULT_OVERFLOW_RECOVERY_ENABLED = true;
     private static final Set<String> SUPPORTED_APIS = Set.of(
             DEMO_API,
             ModelApi.OPENAI_COMPLETIONS,
             ModelApi.OPENAI_RESPONSES,
             ModelApi.ANTHROPIC_MESSAGES);
+    private static final Set<String> SUPPORTED_SUMMARY_MODES = Set.of(
+            "auto", "model", "deterministic");
+
+    /** Backward-compatible constructor applying default context-compaction settings. */
+    public RuntimeConfig(
+            String mode,
+            String provider,
+            String api,
+            String model,
+            String endpoint,
+            ThinkingLevel thinkingLevel,
+            String systemPrompt,
+            ToolExecutionMode toolExecutionMode,
+            int maxTurns,
+            String credentialId) {
+        this(
+                mode,
+                provider,
+                api,
+                model,
+                endpoint,
+                thinkingLevel,
+                systemPrompt,
+                toolExecutionMode,
+                maxTurns,
+                credentialId,
+                DEFAULT_AUTO_COMPACT_ENABLED,
+                DEFAULT_CONTEXT_WINDOW_TOKENS,
+                DEFAULT_OUTPUT_RESERVE_TOKENS,
+                DEFAULT_AUTO_COMPACT_THRESHOLD,
+                DEFAULT_KEEP_RECENT_TOKENS,
+                DEFAULT_KEEP_RECENT_TURNS,
+                DEFAULT_SUMMARY_MODE,
+                DEFAULT_OBSERVATION_PRUNING_ENABLED,
+                DEFAULT_OVERFLOW_RECOVERY_ENABLED);
+    }
 
     /** Normalizes and validates every non-secret value at the application boundary. */
     public RuntimeConfig {
@@ -64,6 +118,25 @@ public record RuntimeConfig(
         if (systemPrompt.length() > 20_000) {
             throw new IllegalArgumentException("systemPrompt is too long");
         }
+        if (outputReserveTokens < 0) {
+            throw new IllegalArgumentException("outputReserveTokens must be >= 0");
+        }
+        if (contextWindowTokens <= outputReserveTokens) {
+            throw new IllegalArgumentException(
+                    "contextWindowTokens must be greater than outputReserveTokens");
+        }
+        if (!Double.isFinite(autoCompactThreshold)
+                || autoCompactThreshold <= 0.0
+                || autoCompactThreshold > 1.0) {
+            throw new IllegalArgumentException("autoCompactThreshold must be in (0, 1]");
+        }
+        if (keepRecentTokens < 1) {
+            throw new IllegalArgumentException("keepRecentTokens must be >= 1");
+        }
+        if (keepRecentTurns < 1) {
+            throw new IllegalArgumentException("keepRecentTurns must be >= 1");
+        }
+        summaryMode = normalizeSummaryMode(summaryMode);
     }
 
     /** Returns credential-free local demonstration settings. */
@@ -81,11 +154,39 @@ public record RuntimeConfig(
                 "DEMO_API_KEY");
     }
 
-    /** Maps Starter and demo properties into one validated public route. */
+    /** Maps Starter, demo, and optional environment compaction properties into one validated route. */
     public static RuntimeConfig from(JaAgentProperties properties, DemoProperties demoProperties) {
+        return from(properties, demoProperties, null);
+    }
+
+    /** Maps Starter, demo, and extra compaction properties from the Spring environment. */
+    public static RuntimeConfig from(
+            JaAgentProperties properties,
+            DemoProperties demoProperties,
+            org.springframework.core.env.Environment environment) {
         Objects.requireNonNull(properties, "properties");
         Objects.requireNonNull(demoProperties, "demoProperties");
         JaAgentProperties.ModelProperties model = properties.getModel();
+        JaAgentProperties.CompactionProperties compaction = properties.getCompaction();
+        boolean autoCompactEnabled = envBoolean(
+                environment, "ja.agent.compaction.enabled", DEFAULT_AUTO_COMPACT_ENABLED);
+        int contextWindowTokens = compaction.getContextWindowTokens();
+        int outputReserveTokens = compaction.getOutputReserveTokens();
+        double autoCompactThreshold = compaction.getAutoCompactThreshold();
+        int keepRecentTokens = envInt(
+                environment, "ja.agent.compaction.keep-recent-tokens", DEFAULT_KEEP_RECENT_TOKENS);
+        int keepRecentTurns = Math.max(1, compaction.getKeepRecentTurns());
+        String summaryMode = normalizeSummaryMode(envString(
+                environment, "ja.agent.compaction.summary.mode", DEFAULT_SUMMARY_MODE));
+        boolean observationPruningEnabled = envBoolean(
+                environment,
+                "ja.agent.compaction.pruning.enabled",
+                DEFAULT_OBSERVATION_PRUNING_ENABLED);
+        boolean overflowRecoveryEnabled = envBoolean(
+                environment,
+                "ja.agent.compaction.overflow-recovery.enabled",
+                DEFAULT_OVERFLOW_RECOVERY_ENABLED);
+
         String requestedMode = demoProperties.getMode();
         String configuredApi = model.getApi() == null || model.getApi().isBlank()
                 ? ModelApi.OPENAI_COMPLETIONS
@@ -105,7 +206,16 @@ public record RuntimeConfig(
                             : properties.getSystemPrompt(),
                     properties.getToolExecutionMode(),
                     properties.getMaxTurns() <= 0 ? 12 : properties.getMaxTurns(),
-                    "DEMO_API_KEY");
+                    "DEMO_API_KEY",
+                    autoCompactEnabled,
+                    contextWindowTokens,
+                    outputReserveTokens,
+                    autoCompactThreshold,
+                    keepRecentTokens,
+                    keepRecentTurns,
+                    summaryMode,
+                    observationPruningEnabled,
+                    overflowRecoveryEnabled);
         }
 
         String api = configuredApi.trim().toLowerCase(Locale.ROOT);
@@ -140,7 +250,16 @@ public record RuntimeConfig(
                 prompt,
                 executionMode,
                 properties.getMaxTurns() <= 0 ? 12 : properties.getMaxTurns(),
-                credentialId);
+                credentialId,
+                autoCompactEnabled,
+                contextWindowTokens,
+                outputReserveTokens,
+                autoCompactThreshold,
+                keepRecentTokens,
+                keepRecentTurns,
+                summaryMode,
+                observationPruningEnabled,
+                overflowRecoveryEnabled);
     }
 
     /** Returns whether this configuration selects the local simulated provider. */
@@ -221,6 +340,37 @@ public record RuntimeConfig(
     private static String normalizeMode(String mode, String api) {
         String normalized = normalizeRequestedMode(mode);
         return DEMO_API.equals(api) || DEMO_MODE.equals(normalized) ? DEMO_MODE : LIVE_MODE;
+    }
+
+    /** Normalizes and validates the compaction summarization mode. */
+    public static String normalizeSummaryMode(String value) {
+        if (value == null || value.isBlank()) {
+            return DEFAULT_SUMMARY_MODE;
+        }
+        String normalized = value.trim().toLowerCase(Locale.ROOT);
+        if (!SUPPORTED_SUMMARY_MODES.contains(normalized)) {
+            throw new IllegalArgumentException(
+                    "Unsupported summaryMode: " + value + " (expected auto, model, or deterministic)");
+        }
+        return normalized;
+    }
+
+    /** Reads a boolean property from the optional Spring environment without failing when absent. */
+    private static boolean envBoolean(
+            org.springframework.core.env.Environment environment, String key, boolean fallback) {
+        return environment == null ? fallback : environment.getProperty(key, Boolean.class, fallback);
+    }
+
+    /** Reads an integer property from the optional Spring environment without failing when absent. */
+    private static int envInt(
+            org.springframework.core.env.Environment environment, String key, int fallback) {
+        return environment == null ? fallback : environment.getProperty(key, Integer.class, fallback);
+    }
+
+    /** Reads a string property from the optional Spring environment without failing when absent. */
+    private static String envString(
+            org.springframework.core.env.Environment environment, String key, String fallback) {
+        return environment == null ? fallback : environment.getProperty(key, String.class, fallback);
     }
 
     /** Returns a required trimmed value with a transport-specific size bound. */

@@ -127,6 +127,7 @@ export function roleLabel(role: string): string {
     assistant: '助手',
     tool: '工具',
     system: '系统',
+    compaction: '上下文压缩',
   };
   return labels[role] ?? role;
 }

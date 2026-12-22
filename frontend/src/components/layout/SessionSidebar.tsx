@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   Check,
+  LoaderCircle,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -66,6 +68,8 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
     selectedSessionId,
     isRunning,
     isWaitingApproval,
+    isCompacting,
+    compactingBySessionId,
     activeRunId,
     config,
     health,
@@ -215,6 +219,7 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
               )}
               {filtered.map((session, index) => {
                 const selected = session.sessionId === selectedSessionId;
+                const sessionCompacting = Boolean(compactingBySessionId[session.sessionId]) || (selected && isCompacting);
                 const status = sessionRunStatus(
                   session,
                   selected,
@@ -301,7 +306,9 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                         title="双击重命名"
                       >
                         <div className="flex items-center gap-2 pr-12">
-                          {status.waiting ? (
+                          {sessionCompacting ? (
+                            <Archive className="h-3.5 w-3.5 shrink-0 animate-soft-pulse text-cyan" aria-hidden="true" />
+                          ) : status.waiting ? (
                             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
                           ) : status.running ? (
                             <span className="h-1.5 w-1.5 shrink-0 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
@@ -309,7 +316,13 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                           <span className={cn('min-w-0 flex-1 truncate text-[13px] leading-5', selected ? 'font-medium text-ink' : 'text-muted group-hover:text-ink')}>{session.title}</span>
                         </div>
                         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-faint">
-                          {status.waiting && (
+                          {sessionCompacting && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-cyan/10 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-cyan">
+                              <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              压缩中
+                            </span>
+                          )}
+                          {!sessionCompacting && status.waiting && (
                             <span
                               className="inline-flex items-center gap-1 rounded-md border border-warning/25 bg-warning/10 px-1.5 py-0.5 text-[10px] font-semibold leading-4 text-warning"
                               title={statusTitle}
@@ -318,7 +331,7 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                               {waitingLabel}
                             </span>
                           )}
-                          {status.running && (
+                          {!sessionCompacting && status.running && (
                             <span className="inline-flex items-center gap-1 rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-accent">
                               <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
                               正在工作

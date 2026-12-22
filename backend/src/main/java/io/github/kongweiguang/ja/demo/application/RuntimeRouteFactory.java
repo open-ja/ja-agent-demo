@@ -335,12 +335,42 @@ final class RuntimeRouteFactory {
                 ? current.toolExecutionMode()
                 : update.toolExecutionMode();
         int maxTurns = update.maxTurns() == null ? current.maxTurns() : update.maxTurns();
+        boolean autoCompactEnabled = update.autoCompactEnabled() == null
+                ? current.autoCompactEnabled()
+                : update.autoCompactEnabled();
+        int contextWindowTokens = update.contextWindowTokens() == null
+                ? current.contextWindowTokens()
+                : update.contextWindowTokens();
+        int outputReserveTokens = update.outputReserveTokens() == null
+                ? current.outputReserveTokens()
+                : update.outputReserveTokens();
+        double autoCompactThreshold = update.autoCompactThreshold() == null
+                ? current.autoCompactThreshold()
+                : update.autoCompactThreshold();
+        int keepRecentTokens = update.keepRecentTokens() == null
+                ? current.keepRecentTokens()
+                : update.keepRecentTokens();
+        int keepRecentTurns = update.keepRecentTurns() == null
+                ? current.keepRecentTurns()
+                : update.keepRecentTurns();
+        String summaryMode = update.summaryMode() == null
+                ? current.summaryMode()
+                : RuntimeConfig.normalizeSummaryMode(update.summaryMode());
+        boolean observationPruningEnabled = update.observationPruningEnabled() == null
+                ? current.observationPruningEnabled()
+                : update.observationPruningEnabled();
+        boolean overflowRecoveryEnabled = update.overflowRecoveryEnabled() == null
+                ? current.overflowRecoveryEnabled()
+                : update.overflowRecoveryEnabled();
 
         // Disabled live-form values must not leak into a deliberately selected demo route.
         if (requestedMode != null && RuntimeConfig.DEMO_MODE.equalsIgnoreCase(requestedMode)) {
             return new RuntimeConfig(
                     RuntimeConfig.DEMO_MODE, "demo", DemoSimulatedProvider.API, RuntimeConfig.DEMO_MODEL,
-                    "", thinking, prompt, executionMode, maxTurns, "DEMO_API_KEY");
+                    "", thinking, prompt, executionMode, maxTurns, "DEMO_API_KEY",
+                    autoCompactEnabled, contextWindowTokens, outputReserveTokens, autoCompactThreshold,
+                    keepRecentTokens, keepRecentTurns, summaryMode,
+                    observationPruningEnabled, overflowRecoveryEnabled);
         }
 
         boolean demoRequested;
@@ -396,7 +426,10 @@ final class RuntimeRouteFactory {
         }
         return new RuntimeConfig(
                 demoRequested ? RuntimeConfig.DEMO_MODE : RuntimeConfig.LIVE_MODE,
-                provider, api, model, endpoint, thinking, prompt, executionMode, maxTurns, credentialId);
+                provider, api, model, endpoint, thinking, prompt, executionMode, maxTurns, credentialId,
+                autoCompactEnabled, contextWindowTokens, outputReserveTokens, autoCompactThreshold,
+                keepRecentTokens, keepRecentTurns, summaryMode,
+                observationPruningEnabled, overflowRecoveryEnabled);
     }
 
     /** Resolves a complete endpoint, accepting either a full URL or a conventional provider base URL. */

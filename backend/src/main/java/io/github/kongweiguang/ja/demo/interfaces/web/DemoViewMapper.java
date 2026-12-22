@@ -8,6 +8,10 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalBatchStatus;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalResolution;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalView;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
+import io.github.kongweiguang.ja.agent.domain.context.ContextProjection;
+import io.github.kongweiguang.ja.agent.domain.context.ContextUsage;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
 import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.agent.domain.session.EntryType;
 import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
@@ -40,6 +44,7 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.McpCapability
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.MessageView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ModelCapabilitiesView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.OutputContractView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionContextView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionDetail;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionSummary;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillCapability;
@@ -104,7 +109,16 @@ final class DemoViewMapper {
                 config.systemPrompt(),
                 config.toolExecutionMode().name(),
                 config.maxTurns(),
-                modelCapabilities(capabilities));
+                modelCapabilities(capabilities),
+                config.autoCompactEnabled(),
+                config.contextWindowTokens(),
+                config.outputReserveTokens(),
+                config.autoCompactThreshold(),
+                config.keepRecentTokens(),
+                config.keepRecentTurns(),
+                config.summaryMode(),
+                config.observationPruningEnabled(),
+                config.overflowRecoveryEnabled());
     }
 
     /** Maps tool schemas, skill descriptors, optional MCP health, and built-in output contracts. */
@@ -563,17 +577,140 @@ final class DemoViewMapper {
         }
     }
 
-    /** Maps the compaction payload to its frozen transport shape. */
+    /** Maps the compaction payload and optional extended details to the transport shape. */
     private static CompactionView compaction(CompactionPayload payload) {
+        CompactionDetails details = payload.details();
         return new CompactionView(
-                payload.summary(), payload.firstKeptEntryId(), payload.tokensBefore(), payload.tokensAfter());
+                payload.summary(),
+                payload.firstKeptEntryId(),
+                payload.tokensBefore(),
+                payload.tokensAfter(),
+                details == null ? null : details.trigger(),
+                details == null ? null : details.strategy(),
+                details == null ? null : details.splitTurn(),
+                details == null ? null : details.removedMessages(),
+                details == null ? null : details.retainedMessages(),
+                details == null ? null : details.durationMillis(),
+                details == null ? null : details.customInstructions());
     }
 
-    /** Maps an optional manual compaction result, using zero accounting when no boundary was needed. */
+    /** Maps a rich compaction outcome, including skip reasons and saved-token diagnostics. */
+    static CompactResponse compactionResult(CompactionResult result, String trigger) {
+        if (result instanceof CompactionResult.Applied applied) {
+            CompactionPayload payload = applied.payload();
+            CompactionDetails details = payload.details();
+            long saved = Math.max(0L, payload.tokensBefore() - payload.tokensAfter());
+            return new CompactResponse(
+                    true,
+                    payload.summary(),
+                    payload.tokensBefore(),
+                    payload.tokensAfter(),
+                    applied.entryId(),
+                    payload.firstKeptEntryId(),
+                    "APPLIED",
+                    null,
+                    applied.trigger().name(),
+                    details == null ? null : details.strategy(),
+                    details == null ? null : details.splitTurn(),
+                    details == null ? null : details.removedMessages(),
+                    details == null ? null : details.retainedMessages(),
+                    saved,
+                    details == null ? null : details.durationMillis());
+        }
+        CompactionResult.Skipped skipped = (CompactionResult.Skipped) result;
+        long effectiveTokens = skipped.usage().effectiveInputTokens();
+        return new CompactResponse(
+                false,
+                "",
+                effectiveTokens,
+                effectiveTokens,
+                null,
+                null,
+                skipReasonMessage(skipped.reason()),
+                skipped.reason().name(),
+                trigger,
+                null,
+                null,
+                null,
+                null,
+                0L,
+                null);
+    }
+
+    /** Maps an optional legacy manual compaction result, using zero accounting when skipped. */
     static CompactResponse compactionResult(Optional<CompactionPayload> payload) {
-        return payload.map(value -> new CompactResponse(
-                        true, value.summary(), value.tokensBefore(), value.tokensAfter()))
+        return payload.map(value -> {
+                    CompactionDetails details = value.details();
+                    return new CompactResponse(
+                            true,
+                            value.summary(),
+                            value.tokensBefore(),
+                            value.tokensAfter(),
+                            null,
+                            value.firstKeptEntryId(),
+                            "APPLIED",
+                            null,
+                            details == null ? null : details.trigger(),
+                            details == null ? null : details.strategy(),
+                            details == null ? null : details.splitTurn(),
+                            details == null ? null : details.removedMessages(),
+                            details == null ? null : details.retainedMessages(),
+                            Math.max(0L, value.tokensBefore() - value.tokensAfter()),
+                            details == null ? null : details.durationMillis());
+                })
                 .orElseGet(() -> new CompactResponse(false, "", 0L, 0L));
+    }
+
+    /**
+     * Projects one session's live context-window usage and active vs compacted message counts.
+     *
+     * <p>Reuses {@link ContextProjection#effectiveHistory(SessionTree)} so message counts match
+     * the exact boundary sent to providers without duplicating boundary resolution logic.
+     */
+    static SessionContextView sessionContext(AgentSession session, RuntimeConfig config) {
+        SessionTree tree = session.tree();
+        ContextUsage usage = session.contextUsage();
+        ContextProjection.EffectiveHistory effective = new ContextProjection().effectiveHistory(tree);
+        int totalMessages = (int) tree.activePath().stream()
+                .filter(entry -> entry.type() == EntryType.MESSAGE)
+                .count();
+        int activeMessages = (int) effective.effectiveEntries().stream()
+                .filter(entry -> entry.type() == EntryType.MESSAGE)
+                .count();
+        int compactedMessages = Math.max(0, totalMessages - activeMessages);
+        return new SessionContextView(
+                usage.systemTokens(),
+                usage.toolSchemaTokens(),
+                usage.responseSchemaTokens(),
+                usage.conversationTokens(),
+                usage.toolObservationTokens(),
+                usage.attachmentTokens(),
+                usage.effectiveInputTokens(),
+                usage.inputLimitTokens(),
+                usage.triggerTokens(),
+                usage.targetTokens(),
+                usage.contextWindowTokens(),
+                usage.outputReserveTokens(),
+                usage.utilizationRatio(),
+                usage.source().name(),
+                usage.latestCompactionEntryId(),
+                usage.compactionCount(),
+                config.autoCompactEnabled(),
+                config.summaryMode(),
+                activeMessages,
+                compactedMessages);
+    }
+
+    /** Translates compaction skip reasons into concise user-facing Chinese messages. */
+    private static String skipReasonMessage(CompactionResult.SkipReason reason) {
+        return switch (reason) {
+            case DISABLED -> "当前策略已禁用上下文压缩";
+            case BELOW_THRESHOLD -> "当前上下文用量未达到自动压缩阈值";
+            case NOTHING_TO_COMPACT -> "没有可压缩的更早对话记录";
+            case NO_SAFE_BOUNDARY -> "当前没有可安全切割的回合边界（需保留完整工具调用对）";
+            case ALREADY_COMPACTED -> "该边界已经完成压缩，无需重复执行";
+            case NO_TOKEN_GAIN -> "压缩摘要不会减少上下文 Token 数，已跳过";
+        };
     }
 
     /** Maps one domain approval batch into the frozen transport shape. */

@@ -3,18 +3,24 @@ package io.github.kongweiguang.ja.demo.interfaces.web;
 
 import io.github.kongweiguang.ja.agent.application.AgentSession;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
+import io.github.kongweiguang.ja.agent.domain.context.CompactionTrigger;
 import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
 import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
 import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
+import io.github.kongweiguang.ja.demo.application.DemoObservabilityService;
 import io.github.kongweiguang.ja.demo.application.DemoOperatorContext;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.BranchRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ChildRunView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CreateSessionRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.OperationLookupResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RenameSessionRequest;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionContextView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionDetail;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionSummary;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.StructuredOutputView;
@@ -49,15 +55,40 @@ public class DemoSessionController {
     private final DemoRuntimeManager manager;
     private final DemoOperatorPrincipalResolver principalResolver;
     private final DemoStreamEpochResolver epochResolver;
+    private final DemoObservabilityService observabilityService;
 
     /** Creates the session controller with shared runtime, ownership, and epoch boundaries. */
     public DemoSessionController(
             DemoRuntimeManager manager,
             DemoOperatorPrincipalResolver principalResolver,
             DemoStreamEpochResolver epochResolver) {
+        this(manager, principalResolver, epochResolver, (DemoObservabilityService) null);
+    }
+
+    /** Creates the session controller with optional observability recording for manual compactions. */
+    @org.springframework.beans.factory.annotation.Autowired
+    public DemoSessionController(
+            DemoRuntimeManager manager,
+            DemoOperatorPrincipalResolver principalResolver,
+            DemoStreamEpochResolver epochResolver,
+            org.springframework.beans.factory.ObjectProvider<DemoObservabilityService> observabilityProvider) {
+        this(
+                manager,
+                principalResolver,
+                epochResolver,
+                observabilityProvider == null ? null : observabilityProvider.getIfAvailable());
+    }
+
+    /** Creates the session controller with explicit observability recording. */
+    public DemoSessionController(
+            DemoRuntimeManager manager,
+            DemoOperatorPrincipalResolver principalResolver,
+            DemoStreamEpochResolver epochResolver,
+            DemoObservabilityService observabilityService) {
         this.manager = manager;
         this.principalResolver = principalResolver;
         this.epochResolver = epochResolver;
+        this.observabilityService = observabilityService;
     }
 
     /** Lists only durable session summaries in the caller's ownership partition. */
@@ -152,13 +183,31 @@ public class DemoSessionController {
         return renderDetail(sessionId, operator);
     }
 
-    /** Manually compacts an idle session when a safe older-turn boundary exists. */
-    @PostMapping("/{sessionId}/compact")
-    public CompactResponse compact(
+    /** Returns live context-window token accounting and active vs compacted message counts. */
+    @GetMapping("/{sessionId}/context")
+    public SessionContextView context(
             @PathVariable String sessionId, HttpServletRequest request) {
         DemoOperatorContext operator = principalResolver.resolve(request);
-        return DemoViewMapper.compactionResult(
-                manager.session(sessionId, operator).compact());
+        AgentSession session = manager.session(sessionId, operator);
+        return DemoViewMapper.sessionContext(session, manager.currentConfig());
+    }
+
+    /** Manually compacts an idle session with optional custom focus instructions. */
+    @PostMapping("/{sessionId}/compact")
+    public CompactResponse compact(
+            @PathVariable String sessionId,
+            @Valid @RequestBody(required = false) CompactRequest body,
+            HttpServletRequest request) {
+        DemoOperatorContext operator = principalResolver.resolve(request);
+        CompactionRequest compactionRequest = body == null
+                ? CompactionRequest.manual()
+                : new CompactionRequest(
+                        CompactionTrigger.MANUAL, body.customInstructions(), body.operationKey());
+        CompactionResult result = manager.session(sessionId, operator).compact(compactionRequest);
+        if (observabilityService != null) {
+            observabilityService.recordManualCompaction(result);
+        }
+        return DemoViewMapper.compactionResult(result, compactionRequest.trigger().name());
     }
 
     /** Projects one session summary including run state and only genuinely pending approvals. */

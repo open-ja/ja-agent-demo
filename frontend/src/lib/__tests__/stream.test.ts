@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { emptyStream, reduceStreamEvent } from '../stream.ts';
+import { emptyStream, mergeMessages, reduceStreamEvent } from '../stream.ts';
 import type { ApprovalBatch, ApprovalItem, ChatMessage, StreamState } from '../../types.ts';
 
 function pendingApproval(overrides: Partial<ApprovalItem> = {}): ApprovalItem {
@@ -403,4 +403,154 @@ test('duplicate sequences in the same epoch are ignored idempotently', () => {
   assert.equal(newEpoch.streamEpoch, 'epoch-2');
   assert.equal(newEpoch.lastSequence, 1);
   assert.equal(newEpoch.correctionStatus, '正在校验并重新生成结构化结果（第 1 次）');
+});
+
+test('context_usage_updated updates live context usage while preserving server flags', () => {
+  let state = emptyStream('sess-1', 'run-1');
+  state = reduceStreamEvent(state, 'context_usage_updated', {
+    sequence: 1,
+    streamEpoch: 'epoch-1',
+    systemTokens: 1200,
+    toolSchemaTokens: 600,
+    responseSchemaTokens: 0,
+    conversationTokens: 8000,
+    toolObservationTokens: 2000,
+    attachmentTokens: 0,
+    effectiveInputTokens: 11800,
+    inputLimitTokens: 100000,
+    triggerTokens: 80000,
+    targetTokens: 50000,
+    contextWindowTokens: 128000,
+    outputReserveTokens: 28000,
+    utilizationRatio: 0.118,
+    estimateSource: 'PROVIDER_PLUS_DELTA',
+    latestCompactionEntryId: 'cmp-1',
+    compactionCount: 1,
+  });
+  assert.equal(state.contextUsage?.effectiveInputTokens, 11800);
+  assert.equal(state.contextUsage?.estimateSource, 'PROVIDER_PLUS_DELTA');
+  assert.equal(state.contextUsage?.compactionCount, 1);
+  assert.equal(state.contextUsage?.latestCompactionEntryId, 'cmp-1');
+});
+
+test('context compaction lifecycle toggles isCompacting and captures compaction metadata', () => {
+  let state = emptyStream('sess-1', 'run-1');
+  state = reduceStreamEvent(state, 'context_compaction_started', {
+    sequence: 1,
+    streamEpoch: 'epoch-1',
+    trigger: 'auto',
+    tokensBefore: 85000,
+  });
+  assert.equal(state.isCompacting, true);
+  assert.equal(state.compactingTrigger, 'auto');
+  assert.equal(state.compactingTokensBefore, 85000);
+
+  state = reduceStreamEvent(state, 'context_compacted', {
+    sequence: 2,
+    streamEpoch: 'epoch-1',
+    firstKeptEntryId: 'entry-keep',
+    summary: '保留关键接口契约',
+    tokensBefore: 85000,
+    tokensAfter: 32000,
+    details: {
+      trigger: 'auto',
+      strategy: 'model',
+      splitTurn: true,
+      removedMessages: 12,
+      retainedMessages: 4,
+      durationMillis: 1450,
+    },
+  });
+  assert.equal(state.isCompacting, false);
+  assert.equal(state.messages.length, 1);
+  assert.equal(state.messages[0].role, 'compaction');
+  assert.equal(state.messages[0].compaction?.strategy, 'model');
+  assert.equal(state.messages[0].compaction?.splitTurn, true);
+  assert.equal(state.messages[0].compaction?.removedMessages, 12);
+  assert.equal(state.messages[0].compaction?.durationMillis, 1450);
+
+  state = reduceStreamEvent(state, 'context_compaction_started', {
+    sequence: 3,
+    streamEpoch: 'epoch-1',
+    trigger: 'overflow',
+    tokensBefore: 98000,
+  });
+  assert.equal(state.isCompacting, true);
+
+  state = reduceStreamEvent(state, 'context_compaction_failed', {
+    sequence: 4,
+    streamEpoch: 'epoch-1',
+    trigger: 'overflow',
+    reason: '摘要超时',
+    recoverable: true,
+  });
+  assert.equal(state.isCompacting, false);
+});
+
+test('mergeMessages deduplicates ephemeral streamed compaction cards against persisted entries', () => {
+  const persisted: ChatMessage[] = [
+    {
+      entryId: 'entry-u1',
+      parentId: null,
+      type: 'message',
+      role: 'user',
+      text: 'hello',
+      createdAt: '2026-12-22T00:00:00Z',
+    },
+    {
+      entryId: 'entry-compact-9',
+      parentId: 'entry-u1',
+      type: 'compaction',
+      role: 'compaction',
+      text: '',
+      createdAt: '2026-12-22T00:01:00Z',
+      compaction: {
+        summary: '权威持久化摘要',
+        firstKeptEntryId: 'entry-u2',
+        tokensBefore: 72000,
+        tokensAfter: 28000,
+      },
+    },
+  ];
+  const streamed: ChatMessage[] = [
+    {
+      entryId: 'stream-run-1-system-4',
+      parentId: null,
+      type: 'compaction',
+      role: 'compaction',
+      text: '',
+      createdAt: '2026-12-22T00:01:00Z',
+      compaction: {
+        summary: '临时流式摘要',
+        firstKeptEntryId: 'entry-u2',
+        tokensBefore: 72000,
+        tokensAfter: 28000,
+        strategy: 'model',
+        durationMillis: 1200,
+      },
+    },
+    {
+      entryId: 'stream-run-1-system-8',
+      parentId: null,
+      type: 'compaction',
+      role: 'compaction',
+      text: '',
+      createdAt: '2026-12-22T00:05:00Z',
+      compaction: {
+        summary: '第二次独立压缩',
+        firstKeptEntryId: 'entry-u9',
+        tokensBefore: 90000,
+        tokensAfter: 35000,
+      },
+    },
+  ];
+
+  const merged = mergeMessages(persisted, [], streamed);
+  const compactions = merged.filter((item) => Boolean(item.compaction));
+  assert.equal(compactions.length, 2);
+  assert.equal(compactions[0].entryId, 'entry-compact-9');
+  assert.equal(compactions[0].compaction?.summary, '权威持久化摘要');
+  assert.equal(compactions[0].compaction?.strategy, 'model');
+  assert.equal(compactions[0].compaction?.durationMillis, 1200);
+  assert.equal(compactions[1].entryId, 'stream-run-1-system-8');
 });

@@ -30,6 +30,7 @@ const roleColors: Record<string, string> = {
   assistant: 'bg-accent',
   tool: 'bg-warning',
   system: 'bg-faint',
+  compaction: 'bg-success',
 };
 
 /** Only real forks add indentation so long linear chains stay aligned and easy to scan. */
@@ -39,7 +40,11 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
   const canIndent = branching && depth < MAX_TREE_INDENT;
   const childDepth = branching ? Math.min(depth + 1, MAX_TREE_INDENT) : depth;
   const isTip = node.id === tipEntryId;
-  const RoleIcon = node.role === 'user' ? UserRound : node.role === 'tool' ? Wrench : node.role === 'system' ? Archive : Sparkles;
+  const isCompactionNode = node.role === 'compaction' || node.type.toLowerCase().includes('compact');
+  const displayRole = isCompactionNode ? 'compaction' : node.role;
+  const RoleIcon = isCompactionNode
+    ? Archive
+    : node.role === 'user' ? UserRound : node.role === 'tool' ? Wrench : node.role === 'system' ? Archive : Sparkles;
   return (
     <div className="relative">
       <button
@@ -52,11 +57,11 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
         )}
         title={node.onActivePath ? '点击从此节点分叉继续探索' : '此节点不在当前活跃路径，点击切换到此分支'}
       >
-        <span className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full ring-2 ring-surface', roleColors[node.role] ?? 'bg-faint', isTip && 'animate-soft-pulse')} />
+        <span className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full ring-2 ring-surface', roleColors[displayRole] ?? 'bg-faint', isTip && 'animate-soft-pulse')} />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
-            <RoleIcon className="h-3.5 w-3.5 shrink-0 text-faint" />
-            <span className="text-[11px] font-medium text-muted">{roleLabel(node.role)}</span>
+            <RoleIcon className={cn('h-3.5 w-3.5 shrink-0', isCompactionNode ? 'text-success' : 'text-faint')} />
+            <span className={cn('text-[11px] font-medium', isCompactionNode ? 'text-success' : 'text-muted')}>{roleLabel(displayRole)}</span>
             <span className="font-mono text-[9px] text-faint">r{node.revision}</span>
             {isTip && <span className="rounded bg-accent px-1.5 py-0.5 font-mono text-[9px] font-semibold text-white">当前</span>}
             {branchingId === node.id && <LoaderCircle className="h-3 w-3 animate-spin text-accent" />}
@@ -96,9 +101,8 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
 
 /** Tree actions use the same branch/compact commands as the message canvas and header. */
 export function SessionTreePanel() {
-  const { tree, treeLoading, treeError, detail, isRunning, isWaitingApproval, refreshTree, branchTo, compactSession, selectedSessionId } = useStudio();
+  const { tree, treeLoading, treeError, detail, isRunning, isWaitingApproval, isCompacting, refreshTree, branchTo, compactSession, selectedSessionId } = useStudio();
   const [branchingId, setBranchingId] = useState<string | null>(null);
-  const [compacting, setCompacting] = useState(false);
   const childrenMap = useMemo(() => {
     const map = new Map<string, SessionTreeNode[]>();
     const ids = new Set((tree?.nodes ?? []).map((node) => node.id));
@@ -128,9 +132,8 @@ export function SessionTreePanel() {
   }
 
   async function handleCompact(): Promise<void> {
-    setCompacting(true);
+    if (isCompacting) return;
     await compactSession();
-    setCompacting(false);
   }
 
   return (
@@ -145,8 +148,8 @@ export function SessionTreePanel() {
             <RefreshCw className={cn('h-4 w-4', treeLoading && 'animate-spin')} />
           </IconButton>
         </div>
-        <Button variant="soft" size="sm" className="mt-3 w-full" onClick={() => void handleCompact()} loading={compacting} disabled={!selectedSessionId || actionsBlocked || compacting}>
-          {!compacting && <Archive className="h-3.5 w-3.5" />} 手动压缩上下文
+        <Button variant="soft" size="sm" className="mt-3 w-full" onClick={() => void handleCompact()} loading={isCompacting} disabled={!selectedSessionId || actionsBlocked || isCompacting}>
+          {!isCompacting && <Archive className="h-3.5 w-3.5" />} {isCompacting ? '正在压缩…' : '手动压缩上下文'}
         </Button>
         {actionsBlocked && <p className="mt-2 text-center text-[10px] text-warning">{isWaitingApproval ? '等待审批决策完成后可切换分支或压缩' : '运行结束后可切换分支或压缩'}</p>}
       </div>

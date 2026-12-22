@@ -14,8 +14,13 @@ import io.github.kongweiguang.ja.agent.domain.approval.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalStatus;
 import io.github.kongweiguang.ja.agent.domain.approval.ApprovalSubmission;
 import io.github.kongweiguang.ja.agent.domain.approval.DefaultApprovalArgumentProjector;
+import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.domain.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.domain.context.DefaultCompactionStrategy;
+import io.github.kongweiguang.ja.agent.domain.context.DefaultTokenEstimator;
+import io.github.kongweiguang.ja.agent.domain.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
+import io.github.kongweiguang.ja.agent.domain.context.SummaryGenerator;
 import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.domain.middleware.GuardrailDecision;
@@ -54,7 +59,9 @@ import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
 import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
+import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
@@ -190,7 +197,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
         this.promptSections = Objects.requireNonNull(promptSections, "promptSections");
         this.skillCatalog = Objects.requireNonNull(skillCatalog, "skillCatalog");
         this.mcpExtension = Objects.requireNonNull(mcpExtension, "mcpExtension");
-        RuntimeConfig initial = RuntimeConfig.from(properties, demoProperties);
+        RuntimeConfig initial = RuntimeConfig.from(
+                properties, demoProperties, safeEnvironment(applicationContext));
         DemoCredentialResolver.RouteScopedCredentials initialCredentials =
                 credentialResolver.prepare(initial, null, false);
         ProviderRegistry initialRegistry = buildProviderRegistry(initialCredentials);
@@ -1353,8 +1361,12 @@ public final class DemoRuntimeManager implements AutoCloseable {
             ProviderRegistry providerRegistry) {
         toolScanner.scan(applicationContext);
         JaAgentProperties.ApprovalProperties approval = properties.getApproval();
+        ModelRef modelRef = RuntimeRouteFactory.modelRef(config, demoProperties);
+        ContextPolicy contextPolicy = buildContextPolicy(config);
+        SummaryGenerator summaryGenerator =
+                buildSummaryGenerator(config, modelRef, providerRegistry, contextPolicy.maxSummaryCalls());
         AgentRuntime.Builder builder = AgentRuntime.builder()
-                .model(RuntimeRouteFactory.modelRef(config, demoProperties))
+                .model(modelRef)
                 .providerRegistry(providerRegistry)
                 .credentialResolver(credentials)
                 .sessionStore(sessionStore)
@@ -1364,7 +1376,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .steeringMode(properties.getSteeringMode())
                 .followUpMode(properties.getFollowUpMode())
                 .thinkingLevel(config.thinkingLevel())
-                .compaction(RuntimeRouteFactory.contextBudget(properties), new DefaultCompactionStrategy())
+                .compaction(
+                        contextPolicy,
+                        new DefaultCompactionStrategy(new DefaultTokenEstimator(), summaryGenerator))
                 .approvalPolicy(new ApprovalPolicy(
                         approval.getTimeout(),
                         APPROVAL_ARGUMENT_PROJECTOR,
@@ -1372,6 +1386,10 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .attachmentLimits(AttachmentLimits.defaults())
                 .subRunPolicy(SubRunPolicy.defaults())
                 .enableSubtaskTool(true);
+        Integer maxTokens = properties.getModel().getMaxTokens();
+        if (maxTokens != null && maxTokens > 0) {
+            builder.maxTokens(maxTokens);
+        }
         for (DemoOutputContracts.Registration registration : DemoOutputContracts.all()) {
             builder.outputContract(registration.contract());
         }
@@ -1438,6 +1456,98 @@ public final class DemoRuntimeManager implements AutoCloseable {
             }
             return new GuardrailDecision.Allow();
         }
+    }
+
+    /**
+     * Builds the live {@link ContextPolicy} by overlaying {@link RuntimeConfig} overrides onto
+     * environment defaults and clamping token reserves for smaller custom windows.
+     */
+    private ContextPolicy buildContextPolicy(RuntimeConfig config) {
+        org.springframework.core.env.Environment env = safeEnvironment(applicationContext);
+        ContextBudget budget = new ContextBudget(
+                config.contextWindowTokens(),
+                config.outputReserveTokens(),
+                config.autoCompactThreshold(),
+                config.keepRecentTurns());
+        int usable = budget.usableInputTokens();
+        int safetyMargin = Math.min(
+                envInt(env, "ja.agent.compaction.safety-margin-tokens", 2_048),
+                usable / 10);
+        int keepRecentTokens = Math.max(0, Math.min(config.keepRecentTokens(), Math.max(1, usable)));
+        double rawTarget = envDouble(env, "ja.agent.compaction.target-utilization", 0.55);
+        double targetUtilization = Math.min(
+                rawTarget > 0.0 && rawTarget <= 1.0 ? rawTarget : 0.55,
+                config.autoCompactThreshold());
+        int protectedToolTokens = Math.min(
+                envInt(env, "ja.agent.compaction.pruning.protect-recent-tokens", 8_192),
+                usable / 4);
+        int rawMaxSummaryTokens = envInt(env, "ja.agent.compaction.summary.max-tokens", 3_072);
+        int maxSummaryTokens = Math.max(
+                1,
+                Math.min(rawMaxSummaryTokens, Math.max(256, budget.outputReserveTokens())));
+        int maxSummaryCalls = Math.max(1, envInt(env, "ja.agent.compaction.summary.max-calls", 4));
+        int maxOverflowAttempts = Math.max(
+                0, envInt(env, "ja.agent.compaction.overflow-recovery.max-attempts", 1));
+        return new ContextPolicy(
+                budget,
+                config.autoCompactEnabled(),
+                Math.max(0, safetyMargin),
+                keepRecentTokens,
+                targetUtilization,
+                Math.max(0, protectedToolTokens),
+                maxSummaryTokens,
+                maxSummaryCalls,
+                config.observationPruningEnabled(),
+                config.overflowRecoveryEnabled(),
+                maxOverflowAttempts);
+    }
+
+    /**
+     * Resolves the summary generator from {@code summaryMode}: {@code deterministic} stays offline,
+     * {@code model} targets the active provider with deterministic fallback, and {@code auto} uses
+     * the active model only for live routes.
+     */
+    private static SummaryGenerator buildSummaryGenerator(
+            RuntimeConfig config,
+            ModelRef modelRef,
+            ProviderRegistry providerRegistry,
+            int maxSummaryCalls) {
+        String mode = config.summaryMode();
+        boolean useModel = "model".equals(mode) || ("auto".equals(mode) && !config.isDemo());
+        if (!useModel) {
+            return SummaryGenerator.deterministic();
+        }
+        try {
+            ModelProvider provider = providerRegistry.resolve(modelRef);
+            return new ModelSummaryGenerator(
+                    provider,
+                    modelRef,
+                    ThinkingLevel.OFF,
+                    SummaryGenerator.deterministic(),
+                    maxSummaryCalls);
+        } catch (RuntimeException error) {
+            LOGGER.warn("Falling back to deterministic summary generator for provider={}: {}",
+                    modelRef.provider(), error.getMessage());
+            return SummaryGenerator.deterministic();
+        }
+    }
+
+    /** Safely reads the Spring environment; mocked test contexts may omit it. */
+    private static org.springframework.core.env.Environment safeEnvironment(
+            ConfigurableApplicationContext context) {
+        return context == null ? null : context.getEnvironment();
+    }
+
+    /** Reads an optional integer property from the environment with a safe fallback. */
+    private static int envInt(
+            org.springframework.core.env.Environment env, String key, int fallback) {
+        return env == null ? fallback : env.getProperty(key, Integer.class, fallback);
+    }
+
+    /** Reads an optional double property from the environment with a safe fallback. */
+    private static double envDouble(
+            org.springframework.core.env.Environment env, String key, double fallback) {
+        return env == null ? fallback : env.getProperty(key, Double.class, fallback);
     }
 
     /** Registers one discovered tool while rejecting accidental duplicate contracts. */

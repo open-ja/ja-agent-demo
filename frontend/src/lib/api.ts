@@ -5,6 +5,7 @@ import type {
   ApprovalStatusResponse,
   Capabilities,
   ChildRun,
+  CompactRequest,
   CompactionResult,
   ConfigTestResult,
   ConfigUpdate,
@@ -13,6 +14,7 @@ import type {
   OutputContract,
   ProblemDetail,
   RunAccepted,
+  SessionContextUsage,
   SessionDetail,
   SessionSummary,
   SessionTree,
@@ -189,11 +191,17 @@ export const api = {
   deleteSession: (sessionId: string) => apiFetch<void>(`/sessions/${segment(sessionId)}`, { method: 'DELETE' }),
   getSession: (sessionId: string) => apiFetch<SessionDetail>(`/sessions/${segment(sessionId)}`),
   getTree: (sessionId: string) => apiFetch<SessionTree>(`/sessions/${segment(sessionId)}/tree`),
+  getSessionContext: (sessionId: string) => apiFetch<SessionContextUsage>(`/sessions/${segment(sessionId)}/context`),
   branchSession: (sessionId: string, targetEntryId: string) => apiFetch<SessionDetail>(`/sessions/${segment(sessionId)}/branch`, {
     method: 'POST',
     body: jsonBody({ targetEntryId }),
   }),
-  compactSession: (sessionId: string) => apiFetch<CompactionResult>(`/sessions/${segment(sessionId)}/compact`, { method: 'POST' }),
+  compactSession: (sessionId: string, request?: CompactRequest) => apiFetch<CompactionResult>(`/sessions/${segment(sessionId)}/compact`, {
+    method: 'POST',
+    ...(request && (request.customInstructions !== undefined || request.operationKey !== undefined)
+      ? { body: jsonBody(request) }
+      : {}),
+  }),
   createRun: (sessionId: string, text: string, operationKey: string) =>
     startRunRequest(sessionId, { text, operationKey }),
   startRun: (sessionId: string, payload: StartRunPayload) => startRunRequest(sessionId, payload),

@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
+import io.github.kongweiguang.ja.agent.domain.context.CompactionResult;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
+import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ApprovalMetricsView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ObservabilitySummary;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SubRunMetricsView;
@@ -158,6 +161,10 @@ public class DemoObservabilityService {
                     Math.round(counterSum(MicrometerAgentMetrics.SUBRUN, "outcome", "success")),
                     Math.round(counterSum(MicrometerAgentMetrics.SUBRUN, "outcome", "error")),
                     Math.round(counterSum(MicrometerAgentMetrics.SUBRUN, "outcome", "cancelled")));
+            long compactionsTotal = Math.round(
+                    counterSum(MicrometerAgentMetrics.COMPACTIONS_TOTAL, null, null));
+            long compactionTokensSaved = Math.round(
+                    counterSum(MicrometerAgentMetrics.COMPACTIONS_TOKENS_SAVED, null, null));
             return new ObservabilitySummary(
                     true,
                     capturedAt,
@@ -174,9 +181,81 @@ public class DemoObservabilityService {
                     approvals,
                     outputCorrections,
                     subRuns,
-                    latencyRecorder.recentLatencies(RECENT_LATENCY_LIMIT));
+                    latencyRecorder.recentLatencies(RECENT_LATENCY_LIMIT),
+                    compactionsTotal,
+                    compactionTokensSaved);
         } catch (RuntimeException error) {
             return unavailable(capturedAt);
+        }
+    }
+
+    /**
+     * Records a manual session compaction in the same Micrometer meters used for run-scoped
+     * automatic compactions so the observability panel reflects all committed boundaries uniformly.
+     */
+    public void recordManualCompaction(CompactionResult result) {
+        if (!(result instanceof CompactionResult.Applied applied)) {
+            return;
+        }
+        boolean metricsEnabled = middleware == null || middleware.options().metricsEnabled();
+        if (!metricsEnabled) {
+            return;
+        }
+        try {
+            CompactionPayload payload = applied.payload();
+            CompactionDetails details = payload.details();
+            String trigger = details != null && details.trigger() != null
+                    ? details.trigger()
+                    : applied.trigger().name();
+            String strategy = details == null ? null : details.strategy();
+            String normalizedTrigger = trigger == null || trigger.isBlank()
+                    ? "unknown"
+                    : trigger.toLowerCase(java.util.Locale.ROOT);
+            String normalizedStrategy = strategy == null || strategy.isBlank()
+                    ? "unknown"
+                    : strategy.toLowerCase(java.util.Locale.ROOT);
+            Counter.builder(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
+                    .tag("trigger", normalizedTrigger)
+                    .tag("strategy", normalizedStrategy)
+                    .tag("outcome", "applied")
+                    .register(meterRegistry)
+                    .increment();
+            long saved = Math.max(0L, payload.tokensBefore() - payload.tokensAfter());
+            if (saved > 0L) {
+                Counter.builder(MicrometerAgentMetrics.COMPACTIONS_TOKENS_SAVED)
+                        .tag("trigger", normalizedTrigger)
+                        .tag("strategy", normalizedStrategy)
+                        .register(meterRegistry)
+                        .increment(saved);
+            }
+            if (details != null) {
+                Timer.builder(MicrometerAgentMetrics.COMPACTIONS_DURATION)
+                        .tag("trigger", normalizedTrigger)
+                        .tag("strategy", normalizedStrategy)
+                        .register(meterRegistry)
+                        .record(Math.max(0L, details.durationMillis()), TimeUnit.MILLISECONDS);
+                io.github.kongweiguang.ja.ai.domain.model.Usage summaryUsage =
+                        details.summaryUsage();
+                if (summaryUsage != null) {
+                    recordSummaryTokens(normalizedTrigger, normalizedStrategy, "input", summaryUsage.inputTokens());
+                    recordSummaryTokens(normalizedTrigger, normalizedStrategy, "output", summaryUsage.outputTokens());
+                    recordSummaryTokens(normalizedTrigger, normalizedStrategy, "total", summaryUsage.totalTokens());
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Observability must never fail a committed manual compaction.
+        }
+    }
+
+    /** Records one positive summary-generation token counter without touching model turn billing. */
+    private void recordSummaryTokens(String trigger, String strategy, String kind, long value) {
+        if (value > 0L) {
+            Counter.builder(MicrometerAgentMetrics.COMPACTIONS_SUMMARY_TOKENS)
+                    .tag("trigger", trigger)
+                    .tag("strategy", strategy)
+                    .tag("kind", kind)
+                    .register(meterRegistry)
+                    .increment(value);
         }
     }
 
@@ -301,7 +380,9 @@ public class DemoObservabilityService {
                 new ApprovalMetricsView(0L, 0L, 0L, 0L, 0.0),
                 0L,
                 new SubRunMetricsView(0L, 0L, 0L, 0L),
-                List.of());
+                List.of(),
+                0L,
+                0L);
     }
 
     /** Aggregated count and total duration over all matching tag combinations. */

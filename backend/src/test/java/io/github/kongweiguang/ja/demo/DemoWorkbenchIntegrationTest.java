@@ -321,7 +321,12 @@ class DemoWorkbenchIntegrationTest extends AbstractRestJsonClient {
     @Test
     void treeBranchAndCompactionPreserveHistory() throws Exception {
         String sessionId = createSession(null);
-        String firstRun = startRun(sessionId, "第一轮：我的代号是 青山", null).path("runId").asText();
+        String firstRun = startRun(
+                sessionId,
+                "第一轮：我的代号是 青山。以下是需要记录的详细架构背景与决策清单："
+                        + "订单域采用事务性发件箱模式保障消息最终一致，库存扣减与结算账本分离部署，"
+                        .repeat(12),
+                null).path("runId").asText();
         new SseObservation(port, firstRun).await();
         JsonNode firstDetail = getJson("/api/v1/sessions/{sessionId}", sessionId);
         String firstTip = firstDetail.path("tipEntryId").asText();
@@ -350,10 +355,149 @@ class DemoWorkbenchIntegrationTest extends AbstractRestJsonClient {
         assertThat(compacted.path("compacted").asBoolean()).isTrue();
         assertThat(compacted.path("tokensBefore").asLong()).isPositive();
         assertThat(compacted.path("tokensAfter").asLong()).isGreaterThanOrEqualTo(0);
-        assertThat(getJson("/api/v1/sessions/{sessionId}", sessionId).path("messages").toString())
+        assertThat(compacted.path("entryId").asText()).isNotBlank();
+        assertThat(compacted.path("firstKeptEntryId").asText()).isNotBlank();
+        assertThat(compacted.path("reason").asText()).isEqualTo("APPLIED");
+        assertThat(compacted.path("skipReason").isNull()).isTrue();
+        assertThat(compacted.path("trigger").asText()).isEqualTo("MANUAL");
+        assertThat(compacted.path("savedTokens").asLong()).isGreaterThanOrEqualTo(0);
+        JsonNode afterDetail = getJson("/api/v1/sessions/{sessionId}", sessionId);
+        assertThat(afterDetail.path("messages").toString())
                 .contains("compaction");
+        JsonNode compactionNode = StreamSupport.stream(
+                        afterDetail.path("messages").spliterator(), false)
+                .filter(message -> "compaction".equals(message.path("role").asText()))
+                .findFirst()
+                .orElseThrow()
+                .path("compaction");
+        assertThat(compactionNode.path("trigger").asText()).isEqualTo("MANUAL");
+        assertThat(compactionNode.path("strategy").asText()).isNotBlank();
+        assertThat(compactionNode.path("removedMessages").asInt()).isPositive();
+        assertThat(compactionNode.path("retainedMessages").asInt()).isGreaterThanOrEqualTo(0);
         assertThat(getJson("/api/v1/sessions/{sessionId}/tree", sessionId).toString())
                 .contains("第二轮", "分支新对话");
+    }
+
+    /** Verifies session context accounting, custom-instruction compact, skip reasons, and live config. */
+    @Test
+    void contextEndpointCompactionInstructionsSkipReasonAndLiveConfigUpdate() throws Exception {
+        String emptySessionId = createSession("empty context");
+        JsonNode emptyContext = getJson("/api/v1/sessions/{sessionId}/context", emptySessionId);
+        assertThat(emptyContext.path("contextWindowTokens").asLong()).isPositive();
+        assertThat(emptyContext.path("inputLimitTokens").asLong()).isPositive();
+        assertThat(emptyContext.path("triggerTokens").asLong()).isPositive();
+        assertThat(emptyContext.path("targetTokens").asLong()).isPositive();
+        assertThat(emptyContext.path("estimateSource").asText()).isNotBlank();
+        assertThat(emptyContext.path("autoCompactEnabled").asBoolean()).isTrue();
+        assertThat(emptyContext.path("summaryMode").asText()).isEqualTo("auto");
+        assertThat(emptyContext.path("activeMessageCount").asInt()).isZero();
+        assertThat(emptyContext.path("compactedMessageCount").asInt()).isZero();
+        assertThat(emptyContext.path("compactionCount").asLong()).isZero();
+
+        JsonNode skipped = postJson("/api/v1/sessions/{sessionId}/compact", Map.of(), emptySessionId);
+        assertThat(skipped.path("compacted").asBoolean()).isFalse();
+        assertThat(skipped.path("skipReason").asText()).isEqualTo("NOTHING_TO_COMPACT");
+        assertThat(skipped.path("reason").asText()).isNotBlank();
+        assertThat(skipped.path("savedTokens").asLong()).isZero();
+
+        // Update live compaction settings and confirm invalid bounds are rejected cleanly.
+        Map<String, Object> compactionUpdate = new HashMap<>();
+        compactionUpdate.put("autoCompactEnabled", false);
+        compactionUpdate.put("contextWindowTokens", 64000);
+        compactionUpdate.put("outputReserveTokens", 4096);
+        compactionUpdate.put("autoCompactThreshold", 0.72);
+        compactionUpdate.put("keepRecentTokens", 8192);
+        compactionUpdate.put("keepRecentTurns", 1);
+        compactionUpdate.put("summaryMode", "deterministic");
+        compactionUpdate.put("observationPruningEnabled", false);
+        compactionUpdate.put("overflowRecoveryEnabled", false);
+        JsonNode updatedConfig = putJson("/api/v1/config", compactionUpdate);
+        assertThat(updatedConfig.path("autoCompactEnabled").asBoolean()).isFalse();
+        assertThat(updatedConfig.path("contextWindowTokens").asInt()).isEqualTo(64000);
+        assertThat(updatedConfig.path("outputReserveTokens").asInt()).isEqualTo(4096);
+        assertThat(updatedConfig.path("autoCompactThreshold").asDouble()).isEqualTo(0.72);
+        assertThat(updatedConfig.path("keepRecentTokens").asInt()).isEqualTo(8192);
+        assertThat(updatedConfig.path("keepRecentTurns").asInt()).isEqualTo(1);
+        assertThat(updatedConfig.path("summaryMode").asText()).isEqualTo("deterministic");
+        assertThat(updatedConfig.path("observationPruningEnabled").asBoolean()).isFalse();
+        assertThat(updatedConfig.path("overflowRecoveryEnabled").asBoolean()).isFalse();
+
+        ResponseEntity<JsonNode> badThreshold = rest.exchange(
+                "/api/v1/config", HttpMethod.PUT,
+                new HttpEntity<>(Map.of("autoCompactThreshold", 1.5)), JsonNode.class);
+        assertThat(badThreshold.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        ResponseEntity<JsonNode> badWindow = rest.exchange(
+                "/api/v1/config", HttpMethod.PUT,
+                new HttpEntity<>(Map.of("contextWindowTokens", 2048, "outputReserveTokens", 4096)),
+                JsonNode.class);
+        assertThat(badWindow.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        ResponseEntity<JsonNode> badSummaryMode = rest.exchange(
+                "/api/v1/config", HttpMethod.PUT,
+                new HttpEntity<>(Map.of("summaryMode", "unsupported")), JsonNode.class);
+        assertThat(badSummaryMode.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        // Multi-turn session compacted with custom instructions updates message counts and metadata.
+        String sessionId = createSession("context custom compact");
+        String run1 = startRun(
+                sessionId,
+                "第一轮：确认服务订单号 ORD-9001 并保留关键结论。背景记录："
+                        + "已完成渠道对账、库存锁定核验、结算链路回归与灰度指标观测，"
+                        .repeat(12),
+                null)
+                .path("runId").asText();
+        new SseObservation(port, run1).await();
+        String run2 = startRun(sessionId, "第二轮：继续补充库存核验记录", null)
+                .path("runId").asText();
+        new SseObservation(port, run2).await();
+
+        JsonNode beforeContext = getJson("/api/v1/sessions/{sessionId}/context", sessionId);
+        assertThat(beforeContext.path("contextWindowTokens").asLong()).isEqualTo(64000L);
+        assertThat(beforeContext.path("autoCompactEnabled").asBoolean()).isFalse();
+        assertThat(beforeContext.path("summaryMode").asText()).isEqualTo("deterministic");
+        assertThat(beforeContext.path("activeMessageCount").asInt()).isGreaterThanOrEqualTo(4);
+        assertThat(beforeContext.path("compactedMessageCount").asInt()).isZero();
+        assertThat(beforeContext.path("effectiveInputTokens").asLong()).isPositive();
+
+        JsonNode compacted = postJson(
+                "/api/v1/sessions/{sessionId}/compact",
+                Map.of("customInstructions", "保留关键结论"),
+                sessionId);
+        assertThat(compacted.path("compacted").asBoolean()).isTrue();
+        assertThat(compacted.path("trigger").asText()).isEqualTo("MANUAL");
+        assertThat(compacted.path("reason").asText()).isEqualTo("APPLIED");
+
+        JsonNode afterContext = getJson("/api/v1/sessions/{sessionId}/context", sessionId);
+        assertThat(afterContext.path("compactionCount").asLong()).isEqualTo(1L);
+        assertThat(afterContext.path("latestCompactionEntryId").asText())
+                .isEqualTo(compacted.path("entryId").asText());
+        assertThat(afterContext.path("compactedMessageCount").asInt()).isPositive();
+        assertThat(afterContext.path("activeMessageCount").asInt())
+                .isLessThan(beforeContext.path("activeMessageCount").asInt());
+
+        JsonNode detail = getJson("/api/v1/sessions/{sessionId}", sessionId);
+        JsonNode compactionNode = StreamSupport.stream(detail.path("messages").spliterator(), false)
+                .filter(message -> "compaction".equals(message.path("role").asText()))
+                .findFirst()
+                .orElseThrow()
+                .path("compaction");
+        assertThat(compactionNode.path("customInstructions").asText()).isEqualTo("保留关键结论");
+        JsonNode observability = getJson("/api/v1/observability/summary");
+        assertThat(observability.path("compactionsTotal").asLong()).isGreaterThanOrEqualTo(1L);
+        assertThat(observability.path("compactionTokensSaved").asLong()).isPositive();
+
+        // Restore default test compaction config for subsequent tests in this class.
+        putJson("/api/v1/config", Map.of(
+                "autoCompactEnabled", true,
+                "contextWindowTokens", 128000,
+                "outputReserveTokens", 8192,
+                "autoCompactThreshold", 0.80,
+                "keepRecentTokens", 16384,
+                "keepRecentTurns", 1,
+                "summaryMode", "auto",
+                "observationPruningEnabled", true,
+                "overflowRecoveryEnabled", true));
     }
 
     /** Verifies progressive updates, inner/outer queues, and busy protection during a real run. */

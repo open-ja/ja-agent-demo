@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, ClipboardEvent } from 'react';
 import {
+  Archive,
   ArrowUp,
   CircleAlert,
   ListPlus,
@@ -13,10 +14,13 @@ import {
 import { useStudio } from '../../store/StudioProvider';
 import type { ComposerMode, DraftAttachment } from '../../types';
 import { findUnsupportedAttachments, resolveAttachmentPolicy } from '../../lib/attachmentValidation';
+import { isCompactSlashPrefix, parseCompactSlashCommand } from '../../lib/contextBudget';
 import { cn, storageGet, storageSet } from '../../lib/utils';
+import { useToast } from '../ui/ToastProvider';
 import { Button, IconButton } from '../ui/Button';
 import { AttachmentTray } from './AttachmentTray';
 import { AttachmentPreview } from './AttachmentPreview';
+import { ContextBudgetMeter } from './ContextBudgetMeter';
 import { OutputContractPicker } from './OutputContractPicker';
 
 export interface ComposerSubmitOptions {
@@ -48,10 +52,13 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     activeRunId,
     suspendedRunId,
     isWaitingApproval,
+    isCompacting,
+    messages,
     correctionStatus,
     connection,
     streamError,
     abortRun,
+    compactSession,
     selectedSessionId,
     draftText,
     setDraftText,
@@ -61,6 +68,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     selectedOutputStrategy,
     setSelectedOutputContract,
   } = useStudio();
+  const { pushToast } = useToast();
   const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
   const unsupportedStaged = findUnsupportedAttachments(attachments.attachments, config?.modelCapabilities);
   // P1-05: text drafts are session-scoped via the provider, not component-level state.
@@ -87,8 +95,36 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     setPreviewItem(null);
   }, [selectedSessionId]);
 
-  /** Submits text and/or staged attachments, preserving edits and files when the request fails. */
+  /** Intercepts `/compact` locally before normal chat submission; keeps draft intact when blocked. */
   async function handleSubmit(): Promise<void> {
+    const parsedCompact = parseCompactSlashCommand(text);
+    if (parsedCompact.isCompact) {
+      if (!selectedSessionId || messages.length === 0) {
+        pushToast({ variant: 'info', title: '暂无需压缩', description: '请先开始对话，有可压缩历史后再使用 /compact' });
+        return;
+      }
+      if (isWaitingApproval) {
+        pushToast({ variant: 'info', title: '等待审批中暂不能压缩', description: '请先处理上方审批决策或取消本次运行；指令已保留' });
+        return;
+      }
+      if (isRunning) {
+        pushToast({ variant: 'info', title: '运行中暂不能压缩', description: '请等待当前回复结束后再执行 /compact；指令已保留' });
+        return;
+      }
+      if (isCompacting) {
+        pushToast({ variant: 'info', title: '正在压缩上下文', description: '请等待本次压缩完成' });
+        return;
+      }
+      const submittedDraft = text;
+      await compactSession(parsedCompact.customInstructions);
+      // Clear the slash command only if the user hasn't started typing a different draft meanwhile.
+      if (textareaRef.current?.value === submittedDraft) {
+        setText('');
+      }
+      requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+
     const trimmed = text.trim();
     const staged = attachments.attachments;
     const hasUnsupported = !isRunning && unsupportedStaged.length > 0;
@@ -186,14 +222,18 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     attachments.clearAttachments();
   }
 
+  const isCompactDraft = isCompactSlashPrefix(text);
+  const compactBlocked = isRunning || isWaitingApproval || isCompacting || !selectedSessionId || messages.length === 0;
   const attachDisabled = isRunning || isWaitingApproval || submitting || stopping;
   const pickerDisabled = attachDisabled || !attachmentPolicy.supportsAttachments;
   const hasUnsupportedStaged = !isRunning && unsupportedStaged.length > 0;
-  const submitDisabled = stopping
-    || isWaitingApproval
-    || submitting
-    || hasUnsupportedStaged
-    || !(isRunning ? text.trim().length > 0 : text.trim().length > 0 || attachments.attachments.length > 0);
+  const submitDisabled = isCompactDraft
+    ? stopping || isCompacting
+    : stopping
+      || isWaitingApproval
+      || submitting
+      || hasUnsupportedStaged
+      || !(isRunning ? text.trim().length > 0 : text.trim().length > 0 || attachments.attachments.length > 0);
 
   return (
     <div className="safe-bottom relative z-10 shrink-0 bg-gradient-to-t from-surface via-surface to-surface/0 px-3 pt-5 sm:px-6">
@@ -295,6 +335,23 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
           'rounded-2xl border bg-surface p-2 shadow-soft transition-colors focus-within:border-accent/45 focus-within:ring-4 focus-within:ring-accent/[0.06]',
           isWaitingApproval ? 'border-warning/35' : isRunning ? 'border-accent/30' : 'border-line',
         )}>
+          {isCompactDraft && (
+            <div className="mb-1 flex items-center px-1.5 pt-1" role="status">
+              <span className={cn(
+                'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium',
+                compactBlocked
+                  ? 'border-warning/25 bg-warning/[0.07] text-warning'
+                  : 'border-accent/20 bg-accent/[0.07] text-accent',
+              )}>
+                {isCompacting ? <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" /> : <Archive className="h-3 w-3" aria-hidden="true" />}
+                {isCompacting
+                  ? '正在压缩上下文…'
+                  : isRunning || isWaitingApproval
+                    ? '运行或审批结束后可执行 /compact（不会作为聊天消息发送）'
+                    : 'Enter 立即压缩当前上下文（可附带聚焦指令）'}
+              </span>
+            </div>
+          )}
           {attachments.attachments.length > 0 && (
             <div className="px-1.5 pb-1 pt-1">
               <AttachmentTray
@@ -360,6 +417,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
               </div>
             </div>
             <div className="ml-auto flex shrink-0 items-center gap-2">
+              <ContextBudgetMeter />
               {isRunning && (
                 <Button
                   type="button"
@@ -380,14 +438,25 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                 size="sm"
                 className="h-9 min-w-[76px] px-3"
                 onClick={() => void handleSubmit()}
-                loading={submitting}
+                loading={isCompactDraft ? isCompacting : submitting}
                 disabled={submitDisabled}
-                aria-label={isWaitingApproval ? '等待审批决策期间不可发送' : isRunning ? mode === 'steer' ? '提交即时引导' : '提交排队任务' : '发送消息'}
+                aria-label={isCompactDraft
+                  ? '执行上下文压缩'
+                  : isWaitingApproval ? '等待审批决策期间不可发送' : isRunning ? mode === 'steer' ? '提交即时引导' : '提交排队任务' : '发送消息'}
               >
-                {!submitting && (isRunning
-                  ? mode === 'steer' ? <Navigation className="h-4 w-4" /> : <ListPlus className="h-4 w-4" />
-                  : <ArrowUp className="h-4 w-4" />)}
-                {isRunning ? mode === 'steer' ? '引导' : '排队' : '发送'}
+                {isCompactDraft ? (
+                  <>
+                    {!isCompacting && <Archive className="h-4 w-4" />}
+                    压缩
+                  </>
+                ) : (
+                  <>
+                    {!submitting && (isRunning
+                      ? mode === 'steer' ? <Navigation className="h-4 w-4" /> : <ListPlus className="h-4 w-4" />
+                      : <ArrowUp className="h-4 w-4" />)}
+                    {isRunning ? mode === 'steer' ? '引导' : '排队' : '发送'}
+                  </>
+                )}
               </Button>
             </div>
           </div>

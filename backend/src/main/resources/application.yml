@@ -44,10 +44,25 @@ ja:
       initial-delay: 300ms
       max-delay: 10s
     compaction:
+      enabled: true
       context-window-tokens: 128000
       output-reserve-tokens: 8192
       auto-compact-threshold: 0.80
-      keep-recent-turns: 1
+      keep-recent-turns: 2
+      keep-recent-tokens: 16384
+      target-utilization: 0.55
+      safety-margin-tokens: 2048
+      pruning:
+        enabled: true
+        protect-recent-tokens: 8192
+        max-preview-chars: 1200
+      summary:
+        mode: auto
+        max-tokens: 3072
+        max-calls: 4
+      overflow-recovery:
+        enabled: true
+        max-attempts: 1
     observability:
       enabled: true
       metrics-enabled: true

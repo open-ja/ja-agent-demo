@@ -12,6 +12,7 @@ import {
   isStaleApprovalSnapshot,
   shouldApplyApprovalBatch,
 } from './approvalBatchGuard.ts';
+import { mergeContextUsagePayload } from './contextBudget.ts';
 
 /** Create a stable local identity; sequence-based IDs make replayed frames idempotent. */
 function localId(runId: string, kind: string, sequence?: number | string): string {
@@ -381,25 +382,66 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     return state;
   }
 
+  if (eventName === 'context_usage_updated') {
+    const contextUsage = mergeContextUsagePayload(event, state.contextUsage);
+    return { ...state, contextUsage };
+  }
+
+  if (eventName === 'context_compaction_started') {
+    return {
+      ...state,
+      isCompacting: true,
+      compactingTrigger: typeof event.trigger === 'string' ? event.trigger : 'auto',
+      compactingTokensBefore: typeof event.tokensBefore === 'number' ? event.tokensBefore : null,
+    };
+  }
+
+  if (eventName === 'context_compaction_failed') {
+    return {
+      ...state,
+      isCompacting: false,
+      compactingTrigger: null,
+      compactingTokensBefore: null,
+    };
+  }
+
   if (eventName === 'context_compacted') {
     const created = messageFromEvent(runId, event, 'system', sequence);
+    const details = event.details && typeof event.details === 'object'
+      ? event.details as Record<string, unknown>
+      : undefined;
+    const entryId = typeof event.entryId === 'string' && event.entryId.trim()
+      ? event.entryId.trim()
+      : created.entryId;
     const compactionMessage: ChatMessage = {
       ...created,
+      entryId,
       type: 'compaction',
+      role: 'compaction',
       text: '',
       streaming: false,
+      pending: false,
       compaction: {
         summary: event.summary ?? '',
         firstKeptEntryId: event.firstKeptEntryId ?? '',
         tokensBefore: event.tokensBefore ?? 0,
         tokensAfter: event.tokensAfter ?? 0,
+        ...(typeof details?.trigger === 'string' ? { trigger: details.trigger } : typeof event.trigger === 'string' ? { trigger: event.trigger } : {}),
+        ...(typeof details?.strategy === 'string' ? { strategy: details.strategy } : typeof event.strategy === 'string' ? { strategy: event.strategy } : {}),
+        ...(typeof details?.splitTurn === 'boolean' ? { splitTurn: details.splitTurn } : {}),
+        ...(typeof details?.removedMessages === 'number' ? { removedMessages: details.removedMessages } : {}),
+        ...(typeof details?.retainedMessages === 'number' ? { retainedMessages: details.retainedMessages } : {}),
+        ...(typeof details?.durationMillis === 'number' ? { durationMillis: details.durationMillis } : {}),
+        ...(typeof details?.customInstructions === 'string' ? { customInstructions: details.customInstructions } : {}),
       },
     };
+    const duplicate = state.messages.some((message) => isMatchingCompaction(message, compactionMessage));
     return {
       ...state,
-      messages: state.messages.some((message) => message.entryId === created.entryId)
-        ? state.messages
-        : [...state.messages, compactionMessage],
+      isCompacting: false,
+      compactingTrigger: null,
+      compactingTokensBefore: null,
+      messages: duplicate ? state.messages : [...state.messages, compactionMessage],
     };
   }
 
@@ -411,6 +453,9 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
       suspended: false,
       pendingApproval: null,
       correctionStatus: null,
+      isCompacting: false,
+      compactingTrigger: null,
+      compactingTokensBefore: null,
       structuredOutput: event.structuredOutput ?? state.structuredOutput ?? null,
       error: eventName === 'run_failed' ? event.error ?? event.errorMessage ?? '运行失败' : state.error,
       messages: state.messages.map((message) => ({
@@ -455,6 +500,42 @@ export function reduceStreamEvent(state: StreamState, eventName: string, event: 
   return { ...next, lastSequence: previous === undefined ? sequence : Math.max(previous, sequence) };
 }
 
+/**
+ * Identifies duplicate compaction projections between live SSE frames and persisted history.
+ * Ephemeral stream IDs differ from durable store entry IDs, so matching also compares the
+ * boundary anchor plus exact token accounting.
+ */
+function isMatchingCompaction(existing: ChatMessage, incoming: ChatMessage): boolean {
+  if (!existing.compaction || !incoming.compaction) return false;
+  if (existing.entryId === incoming.entryId) return true;
+  const a = existing.compaction;
+  const b = incoming.compaction;
+  return Boolean(
+    a.firstKeptEntryId
+    && b.firstKeptEntryId
+    && a.firstKeptEntryId === b.firstKeptEntryId
+    && a.tokensBefore === b.tokensBefore
+    && a.tokensAfter === b.tokensAfter,
+  );
+}
+
+/** Keeps the authoritative persisted compaction entry while backfilling optional live metadata. */
+function mergeCompactionMessage(existing: ChatMessage, incoming: ChatMessage): ChatMessage {
+  const existingEphemeral = existing.entryId.startsWith('stream-') || existing.entryId.startsWith('local-');
+  const incomingEphemeral = incoming.entryId.startsWith('stream-') || incoming.entryId.startsWith('local-');
+  const preferred = !existingEphemeral && incomingEphemeral ? existing : incoming;
+  const fallback = preferred === existing ? incoming : existing;
+  return {
+    ...fallback,
+    ...preferred,
+    compaction: {
+      ...fallback.compaction!,
+      ...preferred.compaction!,
+      summary: preferred.compaction!.summary || fallback.compaction!.summary,
+    },
+  };
+}
+
 /** Merge authoritative history with ephemeral output and collapse standalone tool results into their cards. */
 export function mergeMessages(persisted: ChatMessage[], drafts: ChatMessage[], streamed: ChatMessage[]): ChatMessage[] {
   const combined: ChatMessage[] = [];
@@ -462,6 +543,13 @@ export function mergeMessages(persisted: ChatMessage[], drafts: ChatMessage[], s
     const previous = combined.at(-1);
     if (message.pending && message.role === 'user' && previous && !previous.pending && previous.role === 'user' && previous.text === message.text) {
       continue;
+    }
+    if (message.compaction) {
+      const matchedCompactionIndex = combined.findIndex((item) => isMatchingCompaction(item, message));
+      if (matchedCompactionIndex >= 0) {
+        combined[matchedCompactionIndex] = mergeCompactionMessage(combined[matchedCompactionIndex], message);
+        continue;
+      }
     }
     const existingIndex = combined.findIndex((item) => item.entryId === message.entryId);
     if (existingIndex >= 0) combined[existingIndex] = { ...combined[existingIndex], ...message };
@@ -511,5 +599,9 @@ export function emptyStream(sessionId: string, runId: string, connection: Connec
     pendingApproval: null,
     correctionStatus: null,
     structuredOutput: null,
+    contextUsage: null,
+    isCompacting: false,
+    compactingTrigger: null,
+    compactingTokensBefore: null,
   };
 }

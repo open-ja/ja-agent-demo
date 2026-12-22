@@ -95,6 +95,8 @@ class DemoObservabilityServiceTest {
         metrics.recordSubRun("success");
         metrics.recordSubRun("error");
         metrics.recordSubRun("cancelled");
+        metrics.recordCompactionApplied(
+                "manual", "deterministic", 1200L, 400L, Duration.ofMillis(35), Usage.ZERO);
 
         DemoLatencyRecorder latencyRecorder = new DemoLatencyRecorder();
         latencyRecorder.record(Duration.ofMillis(100));
@@ -135,6 +137,8 @@ class DemoObservabilityServiceTest {
             assertThat(summary.subRuns().failed()).isEqualTo(1L);
             assertThat(summary.subRuns().cancelled()).isEqualTo(1L);
             assertThat(summary.recentLatenciesMs()).containsExactly(100L, 200L, 300L);
+            assertThat(summary.compactionsTotal()).isEqualTo(1L);
+            assertThat(summary.compactionTokensSaved()).isEqualTo(800L);
 
             latencyRecorder.record(Duration.ofMillis(400));
             metrics.recordModelCall(

@@ -16,6 +16,7 @@ interface MessageItemProps {
   branchDisabled: boolean;
   onBranch: (entryId: string) => Promise<boolean>;
   onPreviewAttachment: (item: AttachmentMeta) => void;
+  onJumpToEntry?: (entryId: string) => void;
 }
 
 function messageTime(value: string): string {
@@ -50,7 +51,7 @@ function isRawBase64Dump(text: string): boolean {
 }
 
 /** Persistent messages expose copy/branch on hover and keyboard focus; ephemeral frames cannot be branched. */
-export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttachment }: MessageItemProps) {
+export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttachment, onJumpToEntry }: MessageItemProps) {
   const { pushToast } = useToast();
   const [copied, setCopied] = useState(false);
   const [branching, setBranching] = useState(false);
@@ -85,7 +86,7 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
   }
 
   if (message.compaction || message.type.toLowerCase().includes('compact')) {
-    return message.compaction ? <CompactionCard compaction={message.compaction} /> : null;
+    return message.compaction ? <CompactionCard compaction={message.compaction} onJumpToEntry={onJumpToEntry} /> : null;
   }
 
   if (message.role === 'tool' || message.type === 'tool') {

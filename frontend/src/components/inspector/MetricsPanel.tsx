@@ -254,6 +254,20 @@ export function MetricsPanel({ visible }: MetricsPanelProps) {
               <MetricValue label="思考推理" value={formatCompact(tokens.reasoning)} tone="warning" />
               <MetricValue label="总计" value={formatCompact(tokens.total)} sub="tokens" tone="accent" className="col-span-2" />
             </div>
+            <p className="mb-1.5 mt-3 px-0.5 text-[10px] font-medium text-faint">上下文压缩</p>
+            <div className="grid grid-cols-2 gap-2">
+              <MetricValue
+                label="压缩次数"
+                value={formatCompact(summary.compactionsTotal ?? 0)}
+                tone={(summary.compactionsTotal ?? 0) > 0 ? 'cyan' : 'neutral'}
+              />
+              <MetricValue
+                label="累计节省 Token"
+                value={formatCompact(summary.compactionTokensSaved ?? 0)}
+                sub="tokens"
+                tone={(summary.compactionTokensSaved ?? 0) > 0 ? 'success' : 'neutral'}
+              />
+            </div>
           </MetricsSection>
 
           <MetricsSection title="工具与审批" icon={Wrench}>

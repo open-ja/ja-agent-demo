@@ -10,6 +10,7 @@ import {
   isOutcomeUnknownError,
 } from '../lib/errorCodes.ts';
 import { emptyStream, mergeMessages, reduceStreamEvent } from '../lib/stream';
+import { compactionSavedPercent, formatTokensCompact, mergeContextUsagePayload } from '../lib/contextBudget';
 import { lockBatchOutcomeUnknown, shouldApplyApprovalBatch } from '../lib/approvalBatchGuard.ts';
 import { matchOperationKey } from '../lib/operationRecovery.ts';
 import { submissionFingerprint } from '../lib/attachmentFingerprint.ts';
@@ -27,6 +28,7 @@ import type {
   ConfigUpdate,
   ConnectionState,
   OutputContract,
+  SessionContextUsage,
   SessionDetail,
   SessionSummary,
   SessionTree,
@@ -95,6 +97,11 @@ export interface StudioContextValue {
   treeLoading: boolean;
   detailError: string | null;
   treeError: string | null;
+  contextUsage: SessionContextUsage | null;
+  contextUsageLoading: boolean;
+  compactingBySessionId: Record<string, boolean>;
+  compacting: boolean;
+  isCompacting: boolean;
   config: ReturnType<typeof useConfigController>['config'];
   configLoading: boolean;
   health: ReturnType<typeof useConfigController>['health'];
@@ -123,6 +130,7 @@ export interface StudioContextValue {
   refreshSessions: () => Promise<void>;
   refreshSession: () => Promise<void>;
   refreshTree: () => Promise<void>;
+  refreshContextUsage: () => Promise<void>;
   submit: (text: string, mode?: ComposerMode, options?: StudioSubmitOptions) => Promise<boolean>;
   submitApprovalDecision: (
     approvalId: string,
@@ -136,7 +144,7 @@ export interface StudioContextValue {
   refreshChildren: (sessionId?: string, parentRunId?: string) => Promise<void>;
   abortRun: () => Promise<void>;
   branchTo: (targetEntryId: string) => Promise<boolean>;
-  compactSession: () => Promise<boolean>;
+  compactSession: (customInstructions?: string) => Promise<boolean>;
   refreshConfig: () => Promise<void>;
   saveConfig: (config: ConfigUpdate) => Promise<boolean>;
   testConfig: () => Promise<ConfigTestResult>;
@@ -543,7 +551,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   async function refreshSessionSnapshot(sessionId: string): Promise<void> {
     await catalog.loadSession(sessionId, false, true);
     await refreshSessionApprovals(sessionId);
-    await catalog.loadSessions(false, true);
+    await Promise.all([catalog.loadSessions(false, true), catalog.loadContextUsage(sessionId, true)]);
     reconcileStreamWithDetail(sessionId, detailsRef.current[sessionId]);
   }
 
@@ -660,6 +668,28 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
     }
 
+    if (eventName === 'context_usage_updated') {
+      const nextUsage = mergeContextUsagePayload(event, catalog.contextUsagesRef.current[sessionId]);
+      catalog.applyContextUsageUpdate(sessionId, nextUsage);
+    }
+    if (eventName === 'context_compacted') {
+      const before = Number(event.tokensBefore ?? 0);
+      const after = Number(event.tokensAfter ?? 0);
+      const savedPct = compactionSavedPercent(before, after);
+      const delta = before > 0 ? `${formatTokensCompact(before)} → ${formatTokensCompact(after)} tokens` : '';
+      const pct = savedPct > 0 ? `（节省 ${savedPct}%）` : '';
+      pushToast({
+        variant: 'success',
+        title: '上下文已自动压缩',
+        description: delta ? `${delta}${pct}` : '已保留关键上下文与近期对话',
+      });
+      void catalog.loadContextUsage(sessionId, true);
+      void catalog.loadTree(sessionId, false, true);
+    }
+    if (eventName === 'context_compaction_failed') {
+      const reason = typeof event.reason === 'string' && event.reason.trim() ? event.reason.trim() : '将沿用当前历史继续执行';
+      pushToast({ variant: 'info', title: '上下文压缩未完成', description: reason });
+    }
     if (eventName === 'sub_run_ended') {
       void catalog.loadSession(sessionId, false, true);
     }
@@ -799,6 +829,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     await Promise.all([
       catalog.loadTree(sessionId, false, true),
       catalog.loadSessions(false, true),
+      catalog.loadContextUsage(sessionId, true),
       refreshSessionApprovals(sessionId),
     ]);
     if (!mountedRef.current) return;
@@ -1689,6 +1720,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     treeLoading: selectedSessionId ? catalog.treeLoading[selectedSessionId] ?? false : false,
     detailError: selectedSessionId ? catalog.detailErrors[selectedSessionId] ?? null : null,
     treeError: selectedSessionId ? catalog.treeErrors[selectedSessionId] ?? null : null,
+    contextUsage: selectedSessionId ? liveStream?.contextUsage ?? catalog.contextUsages[selectedSessionId] ?? null : null,
+    contextUsageLoading: selectedSessionId ? catalog.contextUsageLoading[selectedSessionId] ?? false : false,
+    compactingBySessionId: catalog.compactingBySessionId,
+    compacting: selectedSessionId ? Boolean(catalog.compactingBySessionId[selectedSessionId]) : false,
+    isCompacting: selectedSessionId
+      ? Boolean(catalog.compactingBySessionId[selectedSessionId]) || Boolean(liveStream?.isCompacting)
+      : false,
     ...configController,
     activeRunId,
     suspendedRunId,
@@ -1731,6 +1769,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       await refreshSessionApprovals(sessionId);
     },
     refreshTree: async () => { if (selectedSessionId) await catalog.loadTree(selectedSessionId, true); },
+    refreshContextUsage: async () => { if (selectedSessionId) await catalog.loadContextUsage(selectedSessionId, false); },
     submit,
     submitApprovalDecision,
     resumeApprovalRun,

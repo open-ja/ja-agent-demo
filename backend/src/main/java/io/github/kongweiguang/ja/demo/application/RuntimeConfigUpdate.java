@@ -22,7 +22,52 @@ public record RuntimeConfigUpdate(
         ToolExecutionMode toolExecutionMode,
         Integer maxTurns,
         @JsonIgnore String apiKey,
-        Boolean clearApiKey) {
+        Boolean clearApiKey,
+        Boolean autoCompactEnabled,
+        Integer contextWindowTokens,
+        Integer outputReserveTokens,
+        Double autoCompactThreshold,
+        Integer keepRecentTokens,
+        Integer keepRecentTurns,
+        String summaryMode,
+        Boolean observationPruningEnabled,
+        Boolean overflowRecoveryEnabled) {
+    /** Backward-compatible partial update leaving all compaction settings unchanged. */
+    public RuntimeConfigUpdate(
+            String mode,
+            String provider,
+            String api,
+            String model,
+            String endpoint,
+            ThinkingLevel thinkingLevel,
+            String systemPrompt,
+            ToolExecutionMode toolExecutionMode,
+            Integer maxTurns,
+            String apiKey,
+            Boolean clearApiKey) {
+        this(
+                mode,
+                provider,
+                api,
+                model,
+                endpoint,
+                thinkingLevel,
+                systemPrompt,
+                toolExecutionMode,
+                maxTurns,
+                apiKey,
+                clearApiKey,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null);
+    }
+
     /** Prevents accidental credential disclosure through diagnostic string conversion. */
     @Override
     public String toString() {
@@ -35,6 +80,15 @@ public record RuntimeConfigUpdate(
                 + ", maxTurns=" + maxTurns
                 + ", apiKey=<redacted>"
                 + ", clearApiKey=" + clearApiKey
+                + ", autoCompactEnabled=" + autoCompactEnabled
+                + ", contextWindowTokens=" + contextWindowTokens
+                + ", outputReserveTokens=" + outputReserveTokens
+                + ", autoCompactThreshold=" + autoCompactThreshold
+                + ", keepRecentTokens=" + keepRecentTokens
+                + ", keepRecentTurns=" + keepRecentTurns
+                + ", summaryMode=" + summaryMode
+                + ", observationPruningEnabled=" + observationPruningEnabled
+                + ", overflowRecoveryEnabled=" + overflowRecoveryEnabled
                 + ")";
     }
 }

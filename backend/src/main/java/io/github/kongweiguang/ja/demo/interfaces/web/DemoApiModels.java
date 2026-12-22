@@ -2,6 +2,8 @@
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.validation.constraints.DecimalMax;
+import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -53,8 +55,17 @@ public final class DemoApiModels {
             String systemPrompt,
             String toolExecutionMode,
             int maxTurns,
-            ModelCapabilitiesView modelCapabilities) {
-        /** Backward-compatible configuration response without model capability metadata. */
+            ModelCapabilitiesView modelCapabilities,
+            boolean autoCompactEnabled,
+            int contextWindowTokens,
+            int outputReserveTokens,
+            double autoCompactThreshold,
+            int keepRecentTokens,
+            int keepRecentTurns,
+            String summaryMode,
+            boolean observationPruningEnabled,
+            boolean overflowRecoveryEnabled) {
+        /** Backward-compatible configuration response without model capability or compaction metadata. */
         public ConfigResponse(
                 String mode,
                 String provider,
@@ -70,7 +81,29 @@ public final class DemoApiModels {
                 int maxTurns) {
             this(
                     mode, provider, api, model, endpoint, hasApiKey, apiKeySource, apiKeyMask,
-                    thinkingLevel, systemPrompt, toolExecutionMode, maxTurns, null);
+                    thinkingLevel, systemPrompt, toolExecutionMode, maxTurns, null,
+                    true, 128_000, 8_192, 0.80, 16_384, 2, "auto", true, true);
+        }
+
+        /** Backward-compatible configuration response without compaction settings. */
+        public ConfigResponse(
+                String mode,
+                String provider,
+                String api,
+                String model,
+                String endpoint,
+                boolean hasApiKey,
+                String apiKeySource,
+                String apiKeyMask,
+                String thinkingLevel,
+                String systemPrompt,
+                String toolExecutionMode,
+                int maxTurns,
+                ModelCapabilitiesView modelCapabilities) {
+            this(
+                    mode, provider, api, model, endpoint, hasApiKey, apiKeySource, apiKeyMask,
+                    thinkingLevel, systemPrompt, toolExecutionMode, maxTurns, modelCapabilities,
+                    true, 128_000, 8_192, 0.80, 16_384, 2, "auto", true, true);
         }
     }
 
@@ -87,7 +120,35 @@ public final class DemoApiModels {
             @Min(1) @Max(100) Integer maxTurns,
             @Size(max = 4_096)
             @JsonProperty(access = JsonProperty.Access.WRITE_ONLY) String apiKey,
-            Boolean clearApiKey) {
+            Boolean clearApiKey,
+            Boolean autoCompactEnabled,
+            @Min(1) Integer contextWindowTokens,
+            @Min(0) Integer outputReserveTokens,
+            @DecimalMin(value = "0.0", inclusive = false) @DecimalMax("1.0") Double autoCompactThreshold,
+            @Min(1) Integer keepRecentTokens,
+            @Min(1) Integer keepRecentTurns,
+            @Size(max = 32) String summaryMode,
+            Boolean observationPruningEnabled,
+            Boolean overflowRecoveryEnabled) {
+        /** Backward-compatible update omitting compaction settings. */
+        public ConfigUpdateRequest(
+                String mode,
+                String provider,
+                String api,
+                String model,
+                String endpoint,
+                String thinkingLevel,
+                String systemPrompt,
+                String toolExecutionMode,
+                Integer maxTurns,
+                String apiKey,
+                Boolean clearApiKey) {
+            this(
+                    mode, provider, api, model, endpoint, thinkingLevel, systemPrompt,
+                    toolExecutionMode, maxTurns, apiKey, clearApiKey,
+                    null, null, null, null, null, null, null, null, null);
+        }
+
         /** Prevents accidental credential or prompt disclosure through diagnostic string conversion. */
         @Override
         public String toString() {
@@ -100,6 +161,15 @@ public final class DemoApiModels {
                     + ", maxTurns=" + maxTurns
                     + ", apiKey=<redacted>"
                     + ", clearApiKey=" + clearApiKey
+                    + ", autoCompactEnabled=" + autoCompactEnabled
+                    + ", contextWindowTokens=" + contextWindowTokens
+                    + ", outputReserveTokens=" + outputReserveTokens
+                    + ", autoCompactThreshold=" + autoCompactThreshold
+                    + ", keepRecentTokens=" + keepRecentTokens
+                    + ", keepRecentTurns=" + keepRecentTurns
+                    + ", summaryMode=" + summaryMode
+                    + ", observationPruningEnabled=" + observationPruningEnabled
+                    + ", overflowRecoveryEnabled=" + overflowRecoveryEnabled
                     + ")";
         }
     }
@@ -344,9 +414,25 @@ public final class DemoApiModels {
     public record ToolCallView(String id, String name, Object arguments) {
     }
 
-    /** Append-only compaction boundary. */
+    /** Append-only compaction boundary with optional extended telemetry metadata. */
     public record CompactionView(
-            String summary, String firstKeptEntryId, long tokensBefore, long tokensAfter) {
+            String summary,
+            String firstKeptEntryId,
+            long tokensBefore,
+            long tokensAfter,
+            String trigger,
+            String strategy,
+            Boolean splitTurn,
+            Integer removedMessages,
+            Integer retainedMessages,
+            Long durationMillis,
+            String customInstructions) {
+        /** Backward-compatible compaction boundary without extended metadata. */
+        public CompactionView(
+                String summary, String firstKeptEntryId, long tokensBefore, long tokensAfter) {
+            this(summary, firstKeptEntryId, tokensBefore, tokensAfter,
+                    null, null, null, null, null, null, null);
+        }
     }
 
     /** Complete session tree, including inactive branches. */
@@ -414,9 +500,59 @@ public final class DemoApiModels {
     public record AbortResponse(boolean aborted) {
     }
 
-    /** Manual compaction outcome. */
+    /** Optional manual compaction request body supporting custom focus instructions and idempotency. */
+    public record CompactRequest(
+            @Size(max = 2_000) String customInstructions,
+            @Size(max = 256) String operationKey) {
+    }
+
+    /** Manual compaction outcome with skip reason and telemetry diagnostics. */
     public record CompactResponse(
-            boolean compacted, String summary, long tokensBefore, long tokensAfter) {
+            boolean compacted,
+            String summary,
+            long tokensBefore,
+            long tokensAfter,
+            String entryId,
+            String firstKeptEntryId,
+            String reason,
+            String skipReason,
+            String trigger,
+            String strategy,
+            Boolean splitTurn,
+            Integer removedMessages,
+            Integer retainedMessages,
+            Long savedTokens,
+            Long durationMillis) {
+        /** Backward-compatible manual compaction outcome without extended diagnostics. */
+        public CompactResponse(
+                boolean compacted, String summary, long tokensBefore, long tokensAfter) {
+            this(compacted, summary, tokensBefore, tokensAfter,
+                    null, null, compacted ? "APPLIED" : null, null, null, null, null, null, null, null, null);
+        }
+    }
+
+    /** Current context-window token accounting and boundary counts for one session. */
+    public record SessionContextView(
+            long systemTokens,
+            long toolSchemaTokens,
+            long responseSchemaTokens,
+            long conversationTokens,
+            long toolObservationTokens,
+            long attachmentTokens,
+            long effectiveInputTokens,
+            long inputLimitTokens,
+            long triggerTokens,
+            long targetTokens,
+            long contextWindowTokens,
+            long outputReserveTokens,
+            double utilizationRatio,
+            String estimateSource,
+            String latestCompactionEntryId,
+            long compactionCount,
+            boolean autoCompactEnabled,
+            String summaryMode,
+            int activeMessageCount,
+            int compactedMessageCount) {
     }
 
     /** Authorized attachment metadata with a same-origin preview URL. */
@@ -560,7 +696,32 @@ public final class DemoApiModels {
             ApprovalMetricsView approvals,
             long outputCorrections,
             SubRunMetricsView subRuns,
-            List<Long> recentLatenciesMs) {
+            List<Long> recentLatenciesMs,
+            long compactionsTotal,
+            long compactionTokensSaved) {
+        /** Backward-compatible summary omitting compaction counters. */
+        public ObservabilitySummary(
+                boolean available,
+                Instant capturedAt,
+                long activeRuns,
+                long waitingRuns,
+                long completedRuns,
+                long failedRuns,
+                long cancelledRuns,
+                long modelCalls,
+                double modelAvgLatencyMs,
+                double modelP95LatencyMs,
+                TokenMetricsView tokens,
+                ToolMetricsView tools,
+                ApprovalMetricsView approvals,
+                long outputCorrections,
+                SubRunMetricsView subRuns,
+                List<Long> recentLatenciesMs) {
+            this(
+                    available, capturedAt, activeRuns, waitingRuns, completedRuns, failedRuns,
+                    cancelledRuns, modelCalls, modelAvgLatencyMs, modelP95LatencyMs, tokens, tools,
+                    approvals, outputCorrections, subRuns, recentLatenciesMs, 0L, 0L);
+        }
     }
 
     /** Token accounting counters grouped by usage kind. */

@@ -222,6 +222,8 @@ export interface ObservabilitySummary {
   outputCorrections: number;
   subRuns: SubRunMetrics;
   recentLatenciesMs: number[];
+  compactionsTotal?: number;
+  compactionTokensSaved?: number;
 }
 
 export interface ToolCall {
@@ -238,11 +240,67 @@ export interface ToolCall {
   approvalStatus?: ApprovalStatus;
 }
 
+export type ContextEstimateSource = 'HEURISTIC' | 'CALIBRATED' | 'PROVIDER_PLUS_DELTA';
+
+export type CompactionSkipReason =
+  | 'DISABLED'
+  | 'BELOW_THRESHOLD'
+  | 'NOTHING_TO_COMPACT'
+  | 'NO_SAFE_BOUNDARY'
+  | 'ALREADY_COMPACTED'
+  | 'NO_TOKEN_GAIN';
+
+export type ContextSummaryMode = 'auto' | 'model' | 'deterministic';
+
+/** Normalizes arbitrary backend summary mode values into the strict frontend union. */
+export function normalizeContextSummaryMode(value: unknown): ContextSummaryMode {
+  if (typeof value !== 'string') return 'auto';
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'model') return 'model';
+  if (normalized === 'deterministic') return 'deterministic';
+  return 'auto';
+}
+
+export interface SessionContextUsage {
+  systemTokens: number;
+  toolSchemaTokens: number;
+  responseSchemaTokens: number;
+  conversationTokens: number;
+  toolObservationTokens: number;
+  attachmentTokens: number;
+  effectiveInputTokens: number;
+  inputLimitTokens: number;
+  triggerTokens: number;
+  targetTokens: number;
+  contextWindowTokens: number;
+  outputReserveTokens: number;
+  utilizationRatio: number;
+  estimateSource: ContextEstimateSource;
+  latestCompactionEntryId: string | null;
+  compactionCount: number;
+  autoCompactEnabled: boolean;
+  summaryMode: string;
+  activeMessageCount: number;
+  compactedMessageCount: number;
+}
+
+export interface CompactRequest {
+  customInstructions?: string;
+  operationKey?: string;
+}
+
 export interface Compaction {
   summary: string;
   firstKeptEntryId: string;
   tokensBefore: number;
   tokensAfter: number;
+  trigger?: string | null;
+  strategy?: string | null;
+  splitTurn?: boolean | null;
+  removedMessages?: number | null;
+  retainedMessages?: number | null;
+  durationMillis?: number | null;
+  customInstructions?: string | null;
 }
 
 export interface ChatMessage {
@@ -361,6 +419,15 @@ export interface AgentConfig {
   toolExecutionMode: ToolExecutionMode;
   maxTurns: number;
   modelCapabilities?: ModelCapabilities;
+  autoCompactEnabled?: boolean;
+  contextWindowTokens?: number;
+  outputReserveTokens?: number;
+  autoCompactThreshold?: number;
+  keepRecentTokens?: number;
+  keepRecentTurns?: number;
+  summaryMode?: ContextSummaryMode;
+  observationPruningEnabled?: boolean;
+  overflowRecoveryEnabled?: boolean;
 }
 
 export interface ConfigUpdate {
@@ -375,6 +442,15 @@ export interface ConfigUpdate {
   maxTurns: number;
   apiKey?: string;
   clearApiKey?: boolean;
+  autoCompactEnabled?: boolean;
+  contextWindowTokens?: number;
+  outputReserveTokens?: number;
+  autoCompactThreshold?: number;
+  keepRecentTokens?: number;
+  keepRecentTurns?: number;
+  summaryMode?: ContextSummaryMode;
+  observationPruningEnabled?: boolean;
+  overflowRecoveryEnabled?: boolean;
 }
 
 export interface ConfigTestResult {
@@ -444,6 +520,17 @@ export interface CompactionResult {
   summary: string;
   tokensBefore: number;
   tokensAfter: number;
+  entryId?: string | null;
+  firstKeptEntryId?: string | null;
+  reason?: string | null;
+  skipReason?: CompactionSkipReason | null;
+  trigger?: string | null;
+  strategy?: string | null;
+  splitTurn?: boolean | null;
+  removedMessages?: number | null;
+  retainedMessages?: number | null;
+  savedTokens?: number | null;
+  durationMillis?: number | null;
 }
 
 export interface StreamState {
@@ -462,6 +549,10 @@ export interface StreamState {
   pendingApproval?: ApprovalBatch | null;
   correctionStatus?: string | null;
   structuredOutput?: StructuredOutputResult | null;
+  contextUsage?: SessionContextUsage | null;
+  isCompacting?: boolean;
+  compactingTrigger?: string | null;
+  compactingTokensBefore?: number | null;
 }
 
 export interface AgentStreamEvent {
@@ -484,7 +575,11 @@ export interface AgentStreamEvent {
   summary?: string;
   tokensBefore?: number;
   tokensAfter?: number;
+  savedTokens?: number;
   firstKeptEntryId?: string;
+  entryId?: string;
+  trigger?: string;
+  recoverable?: boolean;
   error?: string;
   errorMessage?: string;
   state?: string;

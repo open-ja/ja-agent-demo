@@ -19,6 +19,8 @@ ja:
       max-attempts: 1
       initial-delay: 1ms
       max-delay: 2ms
+    compaction:
+      keep-recent-turns: 1
   demo:
     mode: demo
     read-local-pi-auth: false
