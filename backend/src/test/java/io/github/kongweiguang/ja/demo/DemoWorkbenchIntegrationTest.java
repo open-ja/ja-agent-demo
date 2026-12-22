@@ -307,7 +307,7 @@ class DemoWorkbenchIntegrationTest extends AbstractRestJsonClient {
                 Map.of("type", "CANCEL", "reason", "integration test"), sessionId, runId);
         assertThat(cancelled.path("accepted").asBoolean()).isTrue();
         String events = observation.await();
-        assertThat(SseObservation.eventNames(events)).contains("run.failed");
+        assertThat(SseObservation.eventNames(events)).contains("run.cancelled");
         assertThat(getJson("/api/v1/health").path("activeRuns").asInt()).isZero();
     }
 }
