@@ -16,6 +16,7 @@ import io.github.kongweiguang.ja.agent.profile.RuntimeDescription;
 import io.github.kongweiguang.ja.agent.profile.ValidationIssue;
 import io.github.kongweiguang.ja.agent.profile.ValidationReport;
 import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.context.CompactionDetails;
 import io.github.kongweiguang.ja.agent.context.CompactionPayload;
 import io.github.kongweiguang.ja.agent.session.EntryType;
@@ -30,6 +31,7 @@ import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
+import io.github.kongweiguang.ja.agent.suspension.DefaultApprovalArgumentProjector;
 import io.github.kongweiguang.ja.agent.suspension.InputRequest;
 import io.github.kongweiguang.ja.agent.suspension.InputSubmission;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionAnswer;
@@ -37,8 +39,11 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionKind;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
+import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
 import io.github.kongweiguang.ja.ai.json.JsonBoolean;
+import io.github.kongweiguang.ja.ai.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.json.JsonString;
 import io.github.kongweiguang.ja.ai.json.JsonValue;
@@ -100,6 +105,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -111,6 +117,7 @@ import java.util.stream.Collectors;
  */
 final class DemoViewMapper {
     private static final ObjectMapper VALUE_MAPPER = new ObjectMapper();
+    private static final JsonCodec JSON_CODEC = new JacksonJsonCodec();
 
     /** Prevents instantiation of this static mapper. */
     private DemoViewMapper() {
@@ -252,11 +259,30 @@ final class DemoViewMapper {
             List<DemoRuntimeManager.UnknownOutcomeDetail> unknownOutcomes,
             List<AuditMiddleware.LoopGuardNotice> loopGuardNotices,
             ContextUsageView contextUsage) {
+        return runSnapshot(
+                stored, streamEpoch, lastCursor, suspension, children, Map.of(),
+                unknownOutcomes, loopGuardNotices, contextUsage);
+    }
+
+    /** Maps an authoritative {@link StoredRun} with optional plain-text child-run summaries. */
+    static RunSnapshotView runSnapshot(
+            StoredRun stored,
+            String streamEpoch,
+            long lastCursor,
+            SuspensionBatch suspension,
+            List<StoredRun> children,
+            Map<String, String> childSummaries,
+            List<DemoRuntimeManager.UnknownOutcomeDetail> unknownOutcomes,
+            List<AuditMiddleware.LoopGuardNotice> loopGuardNotices,
+            ContextUsageView contextUsage) {
         RunBudgetView budget = runBudget(stored.profile().budget(), stored.accounting());
         SuspensionBatchView suspensionView = suspensionBatch(suspension);
+        Map<String, String> summaries = childSummaries == null ? Map.of() : childSummaries;
         List<ChildRunView> childViews = children == null
                 ? List.of()
-                : children.stream().map(DemoViewMapper::childRun).toList();
+                : children.stream()
+                        .map(child -> childRun(child, summaries.get(child.runId())))
+                        .toList();
         List<UnknownOutcomeView> outcomeViews = unknownOutcomes == null
                 ? List.of()
                 : unknownOutcomes.stream().map(DemoViewMapper::unknownOutcome).toList();
@@ -365,7 +391,7 @@ final class DemoViewMapper {
         InputPayloadView input = null;
         ChildWaitPayloadView childWait = null;
         if (item.request() instanceof ApprovalRequest req) {
-            Map<String, Object> summary = toMap(req.argumentSummary());
+            Map<String, Object> summary = sanitizeMap(toMap(req.argumentSummary()));
             approval = new ApprovalPayloadView(
                     req.toolCallId(),
                     req.toolName(),
@@ -427,9 +453,22 @@ final class DemoViewMapper {
 
     /** Maps one {@link StoredRun} child row into {@link ChildRunView}. */
     static ChildRunView childRun(StoredRun child) {
-        String summary = child.terminalResultJson() == null
-                ? null
-                : clip(child.terminalResultJson().toString(), 2_000);
+        return childRun(child, null);
+    }
+
+    /**
+     * Maps one {@link StoredRun} child row into {@link ChildRunView}, serializing structured JSON
+     * via {@link JsonCodec} and falling back to {@code fallbackSummary} for plain-text subtasks.
+     */
+    static ChildRunView childRun(StoredRun child, String fallbackSummary) {
+        String summary;
+        if (child.terminalResultJson() != null && !child.terminalResultJson().fields().isEmpty()) {
+            summary = clip(JSON_CODEC.toJson(child.terminalResultJson()), 2_000);
+        } else if (fallbackSummary != null && !fallbackSummary.isBlank()) {
+            summary = clip(fallbackSummary, 2_000);
+        } else {
+            summary = null;
+        }
         long durationMillis = child.accounting().activeDuration().toMillis();
         return new ChildRunView(
                 child.sessionId(),
@@ -465,7 +504,7 @@ final class DemoViewMapper {
                 ledger.reason(),
                 ledger.executionKey(),
                 ledger.timestamp());
-        Map<String, Object> args = toMap(intent.arguments());
+        Map<String, Object> args = sanitizeMap(toMap(intent.arguments()));
         return new UnknownOutcomeView(
                 intent.intentId(),
                 intent.batchId(),
@@ -496,7 +535,7 @@ final class DemoViewMapper {
         try {
             rawJson = VALUE_MAPPER.writeValueAsString(value);
         } catch (Exception ignored) {
-            rawJson = stored.terminalResultJson().toString();
+            rawJson = JSON_CODEC.toJson(stored.terminalResultJson());
         }
         return new StructuredOutputView(
                 stored.runId(),
@@ -540,6 +579,37 @@ final class DemoViewMapper {
         return map;
     }
 
+    /** States representing an active execution stream safe to auto-subscribe without operator action. */
+    private static final Set<String> SUBSCRIBABLE_RUN_STATES = Set.of(
+            "ACCEPTED", "RUNNING", "RESUME_REQUESTED", "CANCEL_REQUESTED");
+
+    /** Returns true when a run state may be auto-subscribed by SSE clients. */
+    static boolean isSubscribableRunState(String runState) {
+        return runState != null
+                && SUBSCRIBABLE_RUN_STATES.contains(runState.trim().toUpperCase(Locale.ROOT));
+    }
+
+    /**
+     * Projects {@code activeRunId} and {@code suspendedRunId} consistently so {@code SUSPENDED}
+     * and {@code OUTCOME_UNKNOWN} runs never expose a subscribable {@code activeRunId}.
+     */
+    static String[] projectRunSlots(SessionSnapshot snapshot, StoredRun latestRun) {
+        String runState = latestRun == null ? "IDLE" : latestRun.state().name();
+        if (latestRun != null
+                && (latestRun.state() == RunState.SUSPENDED
+                        || latestRun.state() == RunState.OUTCOME_UNKNOWN)) {
+            return new String[] {null, latestRun.runId()};
+        }
+        String snapshotActiveRunId = snapshot.activeRunId();
+        if (snapshotActiveRunId != null
+                && latestRun != null
+                && snapshotActiveRunId.equals(latestRun.runId())
+                && !isSubscribableRunState(runState)) {
+            return new String[] {null, null};
+        }
+        return new String[] {snapshotActiveRunId, null};
+    }
+
     /** Maps one session summary with authoritative run and open-suspension counts. */
     static SessionSummary summary(
             SessionReadView readView,
@@ -549,10 +619,9 @@ final class DemoViewMapper {
         int messageCount = (int) readView.activeEntries().stream()
                 .filter(entry -> entry.type() == EntryType.MESSAGE)
                 .count();
-        String activeRunId = snapshot.activeRunId();
-        String suspendedRunId = latestRun != null && latestRun.state().name().equals("SUSPENDED")
-                ? latestRun.runId()
-                : null;
+        String[] slots = projectRunSlots(snapshot, latestRun);
+        String activeRunId = slots[0];
+        String suspendedRunId = slots[1];
         String runState = latestRun == null ? "IDLE" : latestRun.state().name();
         return new SessionSummary(
                 snapshot.sessionId(),
@@ -577,14 +646,30 @@ final class DemoViewMapper {
             Map<String, StructuredOutputView> structuredOutputs,
             String streamEpoch,
             boolean hasRuns) {
+        return detail(
+                session, latestRun, suspension, children, Map.of(), structuredOutputs,
+                streamEpoch, latestRun == null ? null : latestRun.runId(), hasRuns);
+    }
+
+    /** Maps one session detail view including plain-text child summaries and parent eligibility. */
+    static SessionDetail detail(
+            AgentSession session,
+            StoredRun latestRun,
+            SuspensionBatch suspension,
+            List<StoredRun> children,
+            Map<String, String> childSummaries,
+            Map<String, StructuredOutputView> structuredOutputs,
+            String streamEpoch,
+            String eligibleParentRunId,
+            boolean hasRuns) {
         SessionTree tree = session.readTree();
         SessionSnapshot snapshot = tree.snapshot();
-        String activeRunId = snapshot.activeRunId();
-        String suspendedRunId = latestRun != null && latestRun.state().name().equals("SUSPENDED")
-                ? latestRun.runId()
-                : null;
+        String[] slots = projectRunSlots(snapshot, latestRun);
+        String activeRunId = slots[0];
+        String suspendedRunId = slots[1];
         String runState = latestRun == null ? "IDLE" : latestRun.state().name();
         Map<String, StructuredOutputView> outputs = structuredOutputs == null ? Map.of() : structuredOutputs;
+        Map<String, String> summaries = childSummaries == null ? Map.of() : childSummaries;
         return new SessionDetail(
                 snapshot.sessionId(),
                 snapshot.title(),
@@ -597,9 +682,14 @@ final class DemoViewMapper {
                 tree.activePath().stream()
                         .map(entry -> message(entry, snapshot.sessionId(), outputs))
                         .toList(),
-                children == null ? List.of() : children.stream().map(DemoViewMapper::childRun).toList(),
+                children == null
+                        ? List.of()
+                        : children.stream()
+                                .map(child -> childRun(child, summaries.get(child.runId())))
+                                .toList(),
                 streamEpoch,
                 latestRun == null ? null : latestRun.runId(),
+                eligibleParentRunId,
                 hasRuns);
     }
 
@@ -889,7 +979,9 @@ final class DemoViewMapper {
             calls.add(new ToolCallView(
                     textField(block.get("id")),
                     textField(block.get("name")),
-                    arguments == null ? null : toPlainStringValue(JsonViews.toJava(arguments))));
+                    arguments == null
+                            ? null
+                            : sanitizeValue(toPlainStringValue(JsonViews.toJava(arguments)))));
         }
         return calls;
     }
@@ -928,6 +1020,52 @@ final class DemoViewMapper {
         Map<String, Object> result = new LinkedHashMap<>();
         mapped.forEach((key, item) -> result.put(key, toPlainStringValue(item)));
         return result;
+    }
+
+    /** Recursively redacts sensitive keys and embedded credential patterns inside projected maps. */
+    private static Map<String, Object> sanitizeMap(Map<String, Object> map) {
+        if (map == null) {
+            return null;
+        }
+        Map<String, Object> sanitized = new LinkedHashMap<>(map.size());
+        map.forEach((key, item) -> {
+            if (SensitiveDataSanitizer.isSensitiveKeyName(key)) {
+                sanitized.put(key, DefaultApprovalArgumentProjector.REDACTED);
+            } else {
+                sanitized.put(key, sanitizeValue(item));
+            }
+        });
+        return sanitized;
+    }
+
+    /** Recursively redacts credential-bearing keys and values inside arbitrary projected payloads. */
+    private static Object sanitizeValue(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof String text) {
+            return SensitiveDataSanitizer.sanitize(text);
+        }
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> sanitized = new LinkedHashMap<>(map.size());
+            map.forEach((key, item) -> {
+                String name = String.valueOf(key);
+                if (SensitiveDataSanitizer.isSensitiveKeyName(name)) {
+                    sanitized.put(name, DefaultApprovalArgumentProjector.REDACTED);
+                } else {
+                    sanitized.put(name, sanitizeValue(item));
+                }
+            });
+            return sanitized;
+        }
+        if (value instanceof List<?> list) {
+            List<Object> sanitized = new ArrayList<>(list.size());
+            for (Object item : list) {
+                sanitized.add(sanitizeValue(item));
+            }
+            return sanitized;
+        }
+        return value;
     }
 
     /** Converts {@link BigDecimal} values recursively to plain strings to avoid JS precision loss. */

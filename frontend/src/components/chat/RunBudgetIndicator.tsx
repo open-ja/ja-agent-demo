@@ -225,6 +225,9 @@ export function RunBudgetIndicator({ budget, placement = 'header', className }: 
 
           <div className="mt-3 flex items-center justify-between border-t border-line/70 pt-2.5 font-mono text-[10px] tabular-nums text-faint">
             <span>输入 {formatBudgetTokens(budget.usedInputTokens)}</span>
+            {typeof budget.turnCount === 'number' && Number.isFinite(budget.turnCount) && (
+              <span>轮次 {budget.turnCount}</span>
+            )}
             <span>输出 {formatBudgetTokens(budget.usedOutputTokens)}</span>
           </div>
 

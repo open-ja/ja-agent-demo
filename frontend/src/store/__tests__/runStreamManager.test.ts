@@ -24,6 +24,7 @@ interface Harness {
   events: Array<{ sessionId: string; runId: string; eventName: string }>;
   terminals: Array<{ sessionId: string; runId: string; eventName: string }>;
   suspended: Array<{ sessionId: string; runId: string }>;
+  outcomeUnknowns: Array<{ sessionId: string; runId: string }>;
   epochChanges: Array<{ sessionId: string; runId: string; epoch: string }>;
   unrecoverable: unknown[];
   waitCalls: number;
@@ -35,6 +36,7 @@ function createHarness(): Harness {
   const events: Harness['events'] = [];
   const terminals: Harness['terminals'] = [];
   const suspended: Harness['suspended'] = [];
+  const outcomeUnknowns: Harness['outcomeUnknowns'] = [];
   const epochChanges: Harness['epochChanges'] = [];
   const unrecoverable: unknown[] = [];
   const harness: Harness = {
@@ -44,6 +46,7 @@ function createHarness(): Harness {
     events,
     terminals,
     suspended,
+    outcomeUnknowns,
     epochChanges,
     unrecoverable,
     waitCalls: 0,
@@ -57,6 +60,7 @@ function createHarness(): Harness {
     onReconnected: () => undefined,
     onUnrecoverable: (_info, error) => unrecoverable.push(error),
     onSuspended: (sessionId, runId) => suspended.push({ sessionId, runId }),
+    onOutcomeUnknown: (sessionId, runId) => outcomeUnknowns.push({ sessionId, runId }),
     onEpochChange: (info, epoch) => epochChanges.push({ sessionId: info.sessionId, runId: info.runId, epoch }),
   };
   const dependencies: RunStreamDependencies = {
@@ -264,4 +268,27 @@ test('terminal event converges without reconnect and later ensure does not resta
   await flush();
   assert.equal(harness.streams.length, 1);
   assert.equal(harness.terminals.length, 1);
+});
+
+test('P1-17: tool.outcome_unknown parks the stream cleanly without scheduling reconnects', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-1', { streamEpoch: '1' });
+  await flush();
+  const stream = harness.streams[0];
+
+  emit(stream, 'tool.outcome_unknown', {
+    sequence: 1,
+    streamEpoch: '1',
+    batchId: 'sb-1',
+    callIndex: 0,
+    toolCallId: 'tc-1',
+  });
+  stream.resolve('outcome-unknown');
+  await flush(8);
+
+  assert.deepEqual(harness.outcomeUnknowns, [{ sessionId: 'sess-1', runId: 'run-1' }]);
+  assert.equal(harness.waitCalls, 0);
+  assert.equal(harness.streams.length, 1);
+  assert.equal(harness.connections.at(-1)?.state, 'closed');
+  assert.equal(harness.connections.some((item) => item.state === 'reconnecting'), false);
 });

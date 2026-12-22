@@ -55,6 +55,7 @@ export function ContextBudgetMeter() {
     contextUsageLoading,
     isRunning,
     isWaitingApproval,
+    interactionState,
     isCompacting,
     compactSession,
     refreshContextUsage,
@@ -108,7 +109,7 @@ export function ContextBudgetMeter() {
   const compactBlockedReason = !selectedSessionId
     ? '发送第一条消息创建会话后可压缩'
     : isWaitingApproval
-      ? '等待审批决策完成后可压缩上下文'
+      ? `${interactionState.headerLabel}期间暂不可压缩上下文`
       : isRunning
         ? '运行结束后可压缩上下文'
         : isCompacting

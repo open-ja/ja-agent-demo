@@ -294,6 +294,140 @@ class DemoViewMapperTest {
                 .structuredOutput()).isNull();
     }
 
+    /** Verifies childRun uses valid JSON for structured output and falls back to plain-text summaries. */
+    @Test
+    void childRunSerializesJsonProperlyAndFallsBackToPlainTextSummary() {
+        Instant now = Instant.parse("2026-12-22T08:00:00Z");
+        StoredRun structured = sampleStoredRun(
+                JsonObject.builder().put("verdict", "PASS").build(),
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                now);
+        DemoApiModels.ChildRunView structuredView = DemoViewMapper.childRun(structured, "ignored");
+        assertThat(structuredView.summary()).isEqualTo("{\"verdict\":\"PASS\"}");
+        assertThat(structuredView.summary()).doesNotContain("JsonObject[");
+
+        StoredRun plainText = sampleStoredRun(null, null, now);
+        DemoApiModels.ChildRunView plainView = DemoViewMapper.childRun(plainText, "风险审核通过：低风险");
+        assertThat(plainView.summary()).isEqualTo("风险审核通过：低风险");
+    }
+
+    /** Verifies approval summaries, unknown-outcome arguments, and tool calls redact secrets recursively. */
+    @Test
+    void projectedArgumentsRecursivelySanitizeSensitiveFields() {
+        Instant now = Instant.parse("2026-12-22T08:00:00Z");
+        RunKey runKey = RunKey.of(SessionKey.of("session-1"), "run-1");
+        JsonObject leakyArgs = JsonObject.builder()
+                .put("orderId", "ORD-1024")
+                .put("apiKey", "sk-secret-value-12345")
+                .put("nested", JsonObject.builder()
+                        .put("password", "hunter2")
+                        .put("note", "Bearer my-jwt-token")
+                        .build())
+                .build();
+        SuspensionItem approval = new SuspensionItem(
+                "item-1", 0, "intent-1",
+                new ApprovalRequest("call-1", "refund_order", leakyArgs, "需人工确认"),
+                now.plusSeconds(3600), ItemState.PENDING, null, null, null, null);
+        SuspensionBatch batch = new SuspensionBatch(
+                "batch-1", runKey, 1L, SuspensionState.OPEN, List.of(approval), now, null);
+
+        SuspensionBatchView mappedBatch = DemoViewMapper.suspensionBatch(batch);
+        Map<String, Object> summary = mappedBatch.items().getFirst().approval().argumentSummary();
+        assertThat(summary.get("orderId")).isEqualTo("ORD-1024");
+        assertThat(String.valueOf(summary.get("apiKey")))
+                .doesNotContain("sk-secret-value-12345")
+                .isEqualTo(io.github.kongweiguang.ja.agent.suspension.DefaultApprovalArgumentProjector.REDACTED);
+        assertThat(summary.get("nested").toString())
+                .doesNotContain("hunter2")
+                .doesNotContain("my-jwt-token");
+
+        ToolIntent intent = new ToolIntent(
+                runKey, "batch-1", 0, "call-1", "refund_order", leakyArgs, "hash-1",
+                ReplayPolicy.NEVER, "exec-1", ToolIntentState.OUTCOME_UNKNOWN, 1, 1L,
+                null, null, null, now);
+        UnknownOutcomeView outcomeView = DemoViewMapper.unknownOutcome(
+                new DemoRuntimeManager.UnknownOutcomeDetail(intent, 2L, null, "hint"));
+        assertThat(String.valueOf(outcomeView.argumentSummary().get("apiKey")))
+                .doesNotContain("sk-secret-value-12345")
+                .isEqualTo(io.github.kongweiguang.ja.agent.suspension.DefaultApprovalArgumentProjector.REDACTED);
+        assertThat(outcomeView.argumentSummary().get("nested").toString())
+                .doesNotContain("hunter2")
+                .doesNotContain("my-jwt-token");
+
+        JsonObject assistantPayload = JsonObject.builder()
+                .put("type", "assistant")
+                .put("content", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                        JsonObject.builder()
+                                .put("type", "tool-call")
+                                .put("id", "tc-1")
+                                .put("name", "refund_order")
+                                .put("arguments", leakyArgs)
+                                .build()))
+                .build();
+        SessionEntry entry = new SessionEntry(
+                "entry-a", "session-1", null, 1L, EntryType.MESSAGE, assistantPayload, now);
+        MessageView message = DemoViewMapper.message(entry, "session-1", Map.of());
+        assertThat(message.toolCalls()).hasSize(1);
+        assertThat(message.toolCalls().getFirst().arguments().toString())
+                .doesNotContain("sk-secret-value-12345")
+                .doesNotContain("hunter2")
+                .doesNotContain("my-jwt-token");
+    }
+
+    /** Verifies OUTCOME_UNKNOWN and SUSPENDED never expose a subscribable activeRunId across refreshes. */
+    @Test
+    void projectRunSlotsParksOutcomeUnknownAndSuspendedRuns() {
+        Instant now = Instant.parse("2026-12-22T08:00:00Z");
+        io.github.kongweiguang.ja.agent.session.SessionSnapshot snapshotWithActive =
+                new io.github.kongweiguang.ja.agent.session.SessionSnapshot(
+                        SessionKey.of("session-1"), 1L, "entry-1", "run-1", "title", Map.of(), now, now, null);
+
+        StoredRun unknown = sampleStoredRunWithState(RunState.OUTCOME_UNKNOWN, now);
+        assertThat(DemoViewMapper.projectRunSlots(snapshotWithActive, unknown))
+                .containsExactly(null, "run-1");
+
+        StoredRun suspended = sampleStoredRunWithState(RunState.SUSPENDED, now);
+        assertThat(DemoViewMapper.projectRunSlots(snapshotWithActive, suspended))
+                .containsExactly(null, "run-1");
+
+        StoredRun running = sampleStoredRunWithState(RunState.RUNNING, now);
+        assertThat(DemoViewMapper.projectRunSlots(snapshotWithActive, running))
+                .containsExactly("run-1", null);
+
+        StoredRun cancelRequested = sampleStoredRunWithState(RunState.CANCEL_REQUESTED, now);
+        assertThat(DemoViewMapper.projectRunSlots(snapshotWithActive, cancelRequested))
+                .containsExactly("run-1", null);
+
+        StoredRun completed = sampleStoredRunWithState(RunState.COMPLETED, now);
+        assertThat(DemoViewMapper.projectRunSlots(snapshotWithActive, completed))
+                .containsExactly(null, null);
+    }
+
+    private static StoredRun sampleStoredRunWithState(RunState state, Instant now) {
+        StoredRun base = sampleStoredRun(null, null, now);
+        return new StoredRun(
+                base.key(),
+                state,
+                base.phase(),
+                base.revision(),
+                base.fence(),
+                base.firstEntryId(),
+                base.finalEntryId(),
+                base.profile(),
+                base.accounting(),
+                base.outputContractId(),
+                base.outputContractFingerprint(),
+                base.parentSessionId(),
+                base.parentRunId(),
+                base.subrunDepth(),
+                base.errorCode(),
+                base.errorMessage(),
+                base.terminalResultJson(),
+                base.createdAt(),
+                base.updatedAt(),
+                base.completedAt());
+    }
+
     private static StoredRun sampleStoredRun(JsonObject resultJson, String contractId, Instant now) {
         SessionKey sessionKey = SessionKey.of("session-1");
         RunProfileSnapshot profile = new RunProfileSnapshot(

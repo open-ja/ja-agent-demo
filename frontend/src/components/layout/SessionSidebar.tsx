@@ -1,7 +1,9 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   Check,
+  HelpCircle,
   LoaderCircle,
   MessageSquare,
   PanelLeftClose,
@@ -16,6 +18,8 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
 import type { SessionSummary } from '../../types';
+import { deriveRunInteractionState } from '../../lib/runInteractionState.ts';
+import type { RunInteractionState } from '../../lib/runInteractionState.ts';
 import { cn, formatRelativeTime } from '../../lib/utils';
 import { BrandMark } from '../ui/BrandMark';
 import { Button, IconButton } from '../ui/Button';
@@ -37,27 +41,20 @@ const providerNames: Record<string, string> = {
   demo: 'Demo',
 };
 
-interface SessionRunStatus {
-  waiting: boolean;
-  running: boolean;
-  pendingCount: number;
-}
-
-/** Derives one sidebar status from the authoritative summary plus the selected live projection. */
+/** Derives one sidebar status from the authoritative summary plus the selected live interactionState. */
 function sessionRunStatus(
   session: SessionSummary,
   selected: boolean,
-  selectedWaiting: boolean,
-  selectedRunning: boolean,
-): SessionRunStatus {
-  const pendingCount = session.pendingApprovalCount ?? 0;
-  const runState = (session.runState ?? '').toUpperCase();
-  const waiting = pendingCount > 0
-    || (selected && selectedWaiting)
-    || runState === 'SUSPENDED'
-    || (Boolean(session.suspendedRunId) && !session.activeRunId && !runState);
-  const running = !waiting && (Boolean(session.activeRunId) || (selected && selectedRunning));
-  return { waiting, running, pendingCount };
+  selectedState: RunInteractionState,
+): RunInteractionState {
+  if (selected) return selectedState;
+  return deriveRunInteractionState({
+    activeRunId: session.activeRunId,
+    suspendedRunId: session.suspendedRunId,
+    runState: session.runState,
+    pendingApprovalCount: session.pendingApprovalCount,
+    hasSession: true,
+  });
 }
 
 /** Session navigation keeps search, inline rename and destructive confirmation in one compact rail. */
@@ -67,11 +64,9 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
     sessionsLoading,
     sessionsError,
     selectedSessionId,
-    isRunning,
-    isWaitingApproval,
+    interactionState,
     isCompacting,
     compactingBySessionId,
-    activeRunId,
     config,
     health,
     selectSession,
@@ -221,16 +216,13 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
               {filtered.map((session, index) => {
                 const selected = session.sessionId === selectedSessionId;
                 const sessionCompacting = Boolean(compactingBySessionId[session.sessionId]) || (selected && isCompacting);
-                const status = sessionRunStatus(
-                  session,
-                  selected,
-                  isWaitingApproval,
-                  isRunning && Boolean(activeRunId),
-                );
-                const waitingLabel = status.pendingCount > 0 ? `${status.pendingCount} 项待审批` : '等待审批';
-                const statusTitle = status.waiting
-                  ? status.pendingCount > 0 ? `${status.pendingCount} 项审批等待处理` : '运行已挂起，等待审批决策'
-                  : status.running ? '正在工作' : '';
+                const status = sessionRunStatus(session, selected, interactionState);
+                const waiting = status.isBlocked;
+                const running = status.kind === 'running';
+                const waitingLabel = status.sidebarLabel || status.headerLabel;
+                const statusTitle = waiting
+                  ? status.headerTitle
+                  : running ? '正在工作' : '';
                 if (collapsed) {
                   return (
                     <button
@@ -243,20 +235,32 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                       className={cn(
                         'relative mx-auto flex h-10 w-10 items-center justify-center rounded-xl font-mono text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
                         selected ? 'bg-accent/[0.12] text-accent' : 'text-muted hover:bg-surface hover:text-ink',
-                        status.waiting && !selected && 'bg-warning/[0.08] text-warning hover:bg-warning/[0.14]',
+                        waiting && !selected && (
+                          status.tone === 'danger'
+                            ? 'bg-danger/[0.08] text-danger hover:bg-danger/[0.14]'
+                            : status.tone === 'accent'
+                              ? 'bg-accent/[0.08] text-accent hover:bg-accent/[0.14]'
+                              : 'bg-warning/[0.08] text-warning hover:bg-warning/[0.14]'
+                        ),
                       )}
                     >
                       {session.title.slice(0, 1).toUpperCase() || <MessageSquare className="h-4 w-4" />}
-                      {status.waiting && (
+                      {waiting && (
                         status.pendingCount > 0 ? (
-                          <span className="absolute right-0 top-0 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-warning px-1 text-[9px] font-bold leading-none text-white ring-2 ring-sidebar" aria-hidden="true">
+                          <span className={cn(
+                            'absolute right-0 top-0 flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white ring-2 ring-sidebar',
+                            status.tone === 'danger' ? 'bg-danger' : status.tone === 'accent' ? 'bg-accent' : 'bg-warning',
+                          )} aria-hidden="true">
                             {status.pendingCount}
                           </span>
                         ) : (
-                          <span className="absolute right-0 top-0 h-2.5 w-2.5 animate-soft-pulse rounded-full bg-warning ring-2 ring-sidebar" aria-hidden="true" />
+                          <span className={cn(
+                            'absolute right-0 top-0 h-2.5 w-2.5 animate-soft-pulse rounded-full ring-2 ring-sidebar',
+                            status.tone === 'danger' ? 'bg-danger' : status.tone === 'accent' ? 'bg-accent' : 'bg-warning',
+                          )} aria-hidden="true" />
                         )
                       )}
-                      {!status.waiting && status.running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
+                      {!waiting && running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
                       <span className="sr-only">{index + 1}</span>
                     </button>
                   );
@@ -267,11 +271,19 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                     className={cn(
                       'group relative rounded-xl border transition-colors',
                       selected
-                        ? status.waiting
-                          ? 'border-warning/35 bg-warning/[0.06] shadow-sm'
+                        ? waiting
+                          ? status.tone === 'danger'
+                            ? 'border-danger/35 bg-danger/[0.06] shadow-sm'
+                            : status.tone === 'accent'
+                              ? 'border-accent/35 bg-accent/[0.06] shadow-sm'
+                              : 'border-warning/35 bg-warning/[0.06] shadow-sm'
                           : 'border-accent/15 bg-surface shadow-sm'
-                        : status.waiting
-                          ? 'border-warning/20 bg-warning/[0.03] hover:bg-warning/[0.06]'
+                        : waiting
+                          ? status.tone === 'danger'
+                            ? 'border-danger/20 bg-danger/[0.03] hover:bg-danger/[0.06]'
+                            : status.tone === 'accent'
+                              ? 'border-accent/20 bg-accent/[0.03] hover:bg-accent/[0.06]'
+                              : 'border-warning/20 bg-warning/[0.03] hover:bg-warning/[0.06]'
                           : 'border-transparent hover:bg-surface/65',
                     )}
                   >
@@ -309,9 +321,17 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                         <div className="flex items-center gap-2 pr-12">
                           {sessionCompacting ? (
                             <Archive className="h-3.5 w-3.5 shrink-0 animate-soft-pulse text-cyan" aria-hidden="true" />
-                          ) : status.waiting ? (
-                            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
-                          ) : status.running ? (
+                          ) : waiting ? (
+                            status.kind === 'awaiting_reconciliation' ? (
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-danger" aria-hidden="true" />
+                            ) : status.kind === 'awaiting_input' ? (
+                              <HelpCircle className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                            ) : status.kind === 'waiting_children' ? (
+                              <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" aria-hidden="true" />
+                            ) : (
+                              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
+                            )
+                          ) : running ? (
                             <span className="h-1.5 w-1.5 shrink-0 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
                           ) : null}
                           <span className={cn('min-w-0 flex-1 truncate text-[13px] leading-5', selected ? 'font-medium text-ink' : 'text-muted group-hover:text-ink')}>{session.title}</span>
@@ -323,16 +343,24 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                               压缩中
                             </span>
                           )}
-                          {!sessionCompacting && status.waiting && (
+                          {!sessionCompacting && waiting && (
                             <span
-                              className="inline-flex items-center gap-1 rounded-md border border-warning/25 bg-warning/10 px-1.5 py-0.5 text-[10px] font-semibold leading-4 text-warning"
+                              className={cn(
+                                'inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold leading-4',
+                                status.tone === 'danger' && 'border-danger/25 bg-danger/10 text-danger',
+                                status.tone === 'accent' && 'border-accent/25 bg-accent/10 text-accent',
+                                status.tone !== 'danger' && status.tone !== 'accent' && 'border-warning/25 bg-warning/10 text-warning',
+                              )}
                               title={statusTitle}
                             >
-                              <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-warning" aria-hidden="true" />
+                              <span className={cn(
+                                'h-1.5 w-1.5 animate-soft-pulse rounded-full',
+                                status.tone === 'danger' ? 'bg-danger' : status.tone === 'accent' ? 'bg-accent' : 'bg-warning',
+                              )} aria-hidden="true" />
                               {waitingLabel}
                             </span>
                           )}
-                          {!sessionCompacting && status.running && (
+                          {!sessionCompacting && running && (
                             <span className="inline-flex items-center gap-1 rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-accent">
                               <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
                               正在工作

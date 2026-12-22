@@ -215,6 +215,7 @@ public class DemoSessionController {
         StoredRun latestRun = runs.isEmpty() ? null : runs.getLast();
         SuspensionBatch suspension = manager.openSuspensionForSession(key).orElse(null);
         List<StoredRun> children = manager.listSessionChildren(sessionId, operator);
+        Map<String, String> childSummaries = manager.childRunSummaries(children);
         Map<String, StructuredOutputView> structuredOutputs = new LinkedHashMap<>();
         for (StoredRun run : runs) {
             StructuredOutputView output = DemoViewMapper.structuredOutput(run);
@@ -223,7 +224,9 @@ public class DemoSessionController {
             }
         }
         String streamEpoch = latestRun == null ? null : epochResolver.epochFor(latestRun.runId());
+        String eligibleParentRunId = manager.eligibleParentRunId(runs).orElse(null);
         return DemoViewMapper.detail(
-                session, latestRun, suspension, children, structuredOutputs, streamEpoch, !runs.isEmpty());
+                session, latestRun, suspension, children, childSummaries,
+                structuredOutputs, streamEpoch, eligibleParentRunId, !runs.isEmpty());
     }
 }

@@ -4,6 +4,7 @@ import {
   Archive,
   ArrowUp,
   CircleAlert,
+  FlaskConical,
   ListPlus,
   LoaderCircle,
   Navigation,
@@ -54,6 +55,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     activeRunId,
     suspendedRunId,
     isWaitingApproval,
+    interactionState,
     isCompacting,
     messages,
     correctionStatus,
@@ -72,6 +74,8 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     profiles,
     selectedProfileId,
     setSelectedProfileId,
+    drillOutcomeUnknown,
+    setDrillOutcomeUnknown,
     runBudget,
   } = useStudio();
   const { pushToast } = useToast();
@@ -110,7 +114,11 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
         return;
       }
       if (isWaitingApproval) {
-        pushToast({ variant: 'info', title: '等待审批中暂不能压缩', description: '请先处理上方审批决策或取消本次运行；指令已保留' });
+        pushToast({
+          variant: 'info',
+          title: `${interactionState.headerLabel}，暂不能压缩`,
+          description: `${interactionState.composerBanner ?? '请先完成当前等待事项'}；指令已保留`,
+        });
         return;
       }
       if (isRunning) {
@@ -160,7 +168,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
 
   /** Aborts a live run or a suspended approval wait; finally resets loading so errors cannot lock the control. */
   async function handleAbort(): Promise<void> {
-    if (stopping) return;
+    if (stopping || !interactionState.canCancel) return;
     setStopping(true);
     try {
       await abortRun();
@@ -170,7 +178,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   }
 
   useEffect(() => {
-    if (!isRunning && !isWaitingApproval) return;
+    if (!interactionState.canCancel) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       event.preventDefault();
@@ -178,7 +186,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isRunning, isWaitingApproval, activeRunId, suspendedRunId, stopping]);
+  }, [interactionState.canCancel, activeRunId, suspendedRunId, stopping]);
 
   /** Accepts picker files and clears the native value so selecting the same file twice still fires change. */
   function handleFileChange(event: ChangeEvent<HTMLInputElement>): void {
@@ -250,23 +258,35 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
             <span className="min-w-0 flex-1 break-words">{streamError}</span>
           </div>
         )}
-        {isWaitingApproval && (
-          <div role="alert" className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/30 bg-warning/[0.08] px-3 py-2 text-xs leading-5 text-warning">
+        {interactionState.composerBanner && (
+          <div
+            role="alert"
+            className={cn(
+              'mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs leading-5',
+              interactionState.tone === 'danger' && 'border-danger/30 bg-danger/[0.08] text-danger',
+              interactionState.tone === 'warning' && 'border-warning/30 bg-warning/[0.08] text-warning',
+              interactionState.tone === 'accent' && 'border-accent/25 bg-accent/[0.08] text-accent',
+              interactionState.tone === 'neutral' && 'border-line bg-subtle text-muted',
+              interactionState.tone === 'success' && 'border-success/25 bg-success/[0.08] text-success',
+            )}
+          >
             <div className="flex min-w-0 flex-1 items-start gap-2">
               <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <span className="min-w-0 flex-1">当前会话正在等待审批决策，请先完成上方审批卡片或取消本次运行</span>
+              <span className="min-w-0 flex-1">{interactionState.composerBanner}</span>
             </div>
-            <Button
-              type="button"
-              variant="danger"
-              size="sm"
-              className="h-7 px-2.5 text-[11px]"
-              onClick={() => void handleAbort()}
-              loading={stopping}
-              disabled={stopping}
-            >
-              取消等待
-            </Button>
+            {interactionState.canCancel && (
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                className="h-7 px-2.5 text-[11px]"
+                onClick={() => void handleAbort()}
+                loading={stopping}
+                disabled={stopping}
+              >
+                {interactionState.kind === 'waiting_children' ? '取消运行' : '取消等待'}
+              </Button>
+            )}
           </div>
         )}
         {correctionStatus != null && (
@@ -339,7 +359,13 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
         )}
         <div className={cn(
           'rounded-2xl border bg-surface p-2 shadow-soft transition-colors focus-within:border-accent/45 focus-within:ring-4 focus-within:ring-accent/[0.06]',
-          isWaitingApproval ? 'border-warning/35' : isRunning ? 'border-accent/30' : 'border-line',
+          isWaitingApproval
+            ? interactionState.tone === 'danger'
+              ? 'border-danger/35'
+              : interactionState.tone === 'accent'
+                ? 'border-accent/35'
+                : 'border-warning/35'
+            : isRunning ? 'border-accent/30' : 'border-line',
         )}>
           {isCompactDraft && (
             <div className="mb-1 flex items-center px-1.5 pt-1" role="status">
@@ -382,10 +408,10 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
             rows={1}
             aria-label="消息内容"
             placeholder={isWaitingApproval
-              ? '请先处理上方审批决策，或取消本次运行…'
+              ? interactionState.composerPlaceholder
               : isRunning
                 ? mode === 'steer' ? '输入即时引导，当前工具轮结束后注入…' : '输入后续任务，当前回复结束后执行…'
-                : selectedSessionId ? '输入消息，让 Ja 开始工作…' : '输入第一条消息，自动创建会话…'}
+                : interactionState.composerPlaceholder}
             className="max-h-[168px] min-h-[46px] w-full resize-none overflow-y-auto bg-transparent px-3 py-2.5 text-[15px] leading-6 text-ink outline-none placeholder:text-faint"
           />
           <div className="flex flex-col gap-2 px-1 pb-0.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
@@ -425,6 +451,28 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                   onChange={setSelectedOutputContract}
                 />
               )}
+              {!isRunning && !isWaitingApproval && config?.mode === 'demo' && (
+                <button
+                  type="button"
+                  aria-pressed={drillOutcomeUnknown}
+                  onClick={() => setDrillOutcomeUnknown(!drillOutcomeUnknown)}
+                  title={drillOutcomeUnknown
+                    ? '已开启故障演练：下次发送将模拟执行结果未知（点击取消）'
+                    : 'Demo 演练：开启后下次发送将模拟工具执行结果未知，用于体验人工核对恢复流程'}
+                  className={cn(
+                    'inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                    drillOutcomeUnknown
+                      ? 'border-warning/40 bg-warning/[0.12] text-warning hover:bg-warning/[0.18]'
+                      : 'border-transparent text-muted hover:bg-subtle hover:text-ink',
+                  )}
+                >
+                  <FlaskConical className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="whitespace-nowrap">故障演练</span>
+                  {drillOutcomeUnknown && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />
+                  )}
+                </button>
+              )}
               <div className="hidden min-w-0 truncate pb-0.5 text-[10px] leading-4 text-faint sm:block">
                 <span className="font-medium text-muted">Enter</span> 发送 · <span className="font-medium text-muted">Shift + Enter</span> 换行
                 {isRunning && <span className="ml-2 text-accent/80">{mode === 'steer' ? '工具轮后注入' : '回复后继续'}</span>}
@@ -460,7 +508,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                 disabled={submitDisabled}
                 aria-label={isCompactDraft
                   ? '执行上下文压缩'
-                  : isWaitingApproval ? '等待审批决策期间不可发送' : isRunning ? mode === 'steer' ? '提交即时引导' : '提交排队任务' : '发送消息'}
+                  : isWaitingApproval ? `${interactionState.headerLabel}期间不可发送` : isRunning ? mode === 'steer' ? '提交即时引导' : '提交排队任务' : '发送消息'}
               >
                 {isCompactDraft ? (
                   <>

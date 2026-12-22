@@ -367,6 +367,21 @@ class DemoV1ApiIntegrationTest {
         JsonNode children = rest.getForObject(
                 "/api/v1/sessions/{sid}/runs/{rid}/children", JsonNode.class, sessionId, parentRunId);
         assertThat(children.toString()).contains(childRunId);
+        assertThat(children.get(0).path("summary").asText()).isNotBlank();
+        String childSessionId = children.get(0).path("childSessionId").asText();
+
+        // P2-03: Child session is excluded from top-level session list, yet directly readable.
+        JsonNode sessionList = rest.getForObject("/api/v1/sessions", JsonNode.class);
+        assertThat(sessionList.toString()).contains(sessionId).doesNotContain(childSessionId);
+        ResponseEntity<JsonNode> childDetail = rest.getForEntity(
+                "/api/v1/sessions/{sid}", JsonNode.class, childSessionId);
+        assertThat(childDetail.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(childDetail.getBody().path("sessionId").asText()).isEqualTo(childSessionId);
+
+        // P2-05: Parent SessionDetail exposes both latestRunId and eligibleParentRunId.
+        JsonNode parentDetail = rest.getForObject("/api/v1/sessions/{sid}", JsonNode.class, sessionId);
+        assertThat(parentDetail.path("latestRunId").asText()).isEqualTo(parentRunId);
+        assertThat(parentDetail.path("eligibleParentRunId").asText()).isEqualTo(parentRunId);
 
         ResponseEntity<JsonNode> cancel = rest.postForEntity(
                 "/api/v1/sessions/{sid}/runs/{rid}/children/{cid}/cancel",

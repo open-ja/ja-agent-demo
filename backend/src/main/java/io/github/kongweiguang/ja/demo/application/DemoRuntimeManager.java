@@ -142,7 +142,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
     private static final int SESSION_LIST_PAGE_SIZE = 200;
     private static final Map<String, Set<String>> APPROVAL_ARGUMENT_ALLOWLIST = Map.of(
-            "refund_order", Set.of("orderId", "amount", "reason", "currency"),
+            "refund_order", Set.of("orderId", "amount", "reason", "refundMethod", "currency"),
             "check_inventory", Set.of("orderId", "sku"),
             "query_order", Set.of("orderId"));
     private static final DefaultApprovalArgumentProjector APPROVAL_ARGUMENT_PROJECTOR =
@@ -462,7 +462,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
         }
     }
 
-    /** Lists durable sessions owned by the resolved operator, newest first. */
+    /**
+     * Lists top-level durable sessions owned by the resolved operator, newest first.
+     *
+     * <p>Internal subtask sessions are identified strictly by the trusted {@code parentSessionId}
+     * metadata written during child admission rather than by session-id prefix conventions.
+     * Excluded child sessions remain directly accessible through {@link #session(String,
+     * DemoOperatorContext)}.
+     */
     public List<SessionSnapshot> listSessions(DemoOperatorContext operator) {
         Objects.requireNonNull(operator, "operator");
         ensureOpen();
@@ -471,12 +478,23 @@ public final class DemoRuntimeManager implements AutoCloseable {
         while (true) {
             List<SessionSnapshot> page = store.listSessions(
                     operator.tenantId(), operator.userId(), SESSION_LIST_PAGE_SIZE, offset);
-            result.addAll(page);
+            for (SessionSnapshot snapshot : page) {
+                if (!isInternalSubtaskSession(snapshot)) {
+                    result.add(snapshot);
+                }
+            }
             if (page.size() < SESSION_LIST_PAGE_SIZE) {
                 return List.copyOf(result);
             }
             offset += page.size();
         }
+    }
+
+    /** Identifies internal delegated child sessions from store-backed session metadata. */
+    private static boolean isInternalSubtaskSession(SessionSnapshot snapshot) {
+        return snapshot != null
+                && snapshot.metadata() != null
+                && snapshot.metadata().containsKey("parentSessionId");
     }
 
     /** Returns an owned session facade or throws {@link DemoNotFoundException}. */
@@ -798,9 +816,18 @@ public final class DemoRuntimeManager implements AutoCloseable {
             DemoOperatorContext operator) {
         StoredRun stored = requireRun(sessionId, runId, operator);
         AgentSession session = session(stored.sessionKey());
-        SuspensionBatch batch = store.findOpen(stored.key())
-                .orElseThrow(() -> JaException.suspensionConflict("No open suspension batch for run: " + runId));
-        if (!batch.batchId().equals(requireId(batchId, "batchId"))) {
+        String normalizedBatchId = batchId == null || batchId.isBlank()
+                ? null
+                : requireId(batchId, "batchId");
+        // Look up by explicit batchId so same-operationKey retries replay durably even after READY.
+        SuspensionBatch batch = normalizedBatchId != null
+                ? store.findBatch(stored.key(), normalizedBatchId)
+                        .orElseThrow(() -> JaException.suspensionConflict(
+                                "Suspension batch not found for run: " + runId))
+                : store.findOpen(stored.key())
+                        .orElseThrow(() -> JaException.suspensionConflict(
+                                "No open suspension batch for run: " + runId));
+        if (normalizedBatchId != null && !batch.batchId().equals(normalizedBatchId)) {
             throw JaException.suspensionConflict("Suspension batchId mismatch");
         }
         SuspensionItem item = batch.items().stream()
@@ -835,7 +862,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
         };
         SuspensionSubmission submission = new SuspensionSubmission(
                 itemId, expectedRevision, requireId(operationKey, "operationKey"), operator.identity(), answer);
-        return session.submitSuspension(runId, batchId, submission);
+        return session.submitSuspension(runId, batch.batchId(), submission);
     }
 
     /** Lists all child runs belonging to an owned parent run. */
@@ -855,6 +882,115 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return List.copyOf(children);
     }
 
+    /**
+     * Resolves bounded plain-text summaries for child runs lacking structured {@code
+     * terminalResultJson} by reading their child session's {@code finalEntryId} message text.
+     */
+    public Map<String, String> childRunSummaries(List<StoredRun> children) {
+        if (children == null || children.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> summaries = new LinkedHashMap<>();
+        for (StoredRun child : children) {
+            String summary = childRunSummary(child);
+            if (summary != null) {
+                summaries.put(child.runId(), summary);
+            }
+        }
+        return summaries;
+    }
+
+    /**
+     * Extracts the fallback plain-text conclusion for one plain-text child run from its {@code
+     * finalEntryId} entry without failing projection when a child session is absent.
+     */
+    public String childRunSummary(StoredRun child) {
+        if (child == null) {
+            return null;
+        }
+        if (child.terminalResultJson() != null && !child.terminalResultJson().fields().isEmpty()) {
+            return null;
+        }
+        String finalEntryId = child.finalEntryId();
+        if (finalEntryId == null || finalEntryId.isBlank()) {
+            return null;
+        }
+        try {
+            return store.readTree(child.sessionKey()).findEntry(finalEntryId)
+                    .map(DemoRuntimeManager::extractEntryText)
+                    .filter(text -> !text.isBlank())
+                    .orElse(null);
+        } catch (RuntimeException error) {
+            LOGGER.debug("Unable to read child finalEntryId {} for run {}: {}",
+                    finalEntryId, child.runId(), error.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /** Returns visible text stored inside a session message entry payload. */
+    private static String extractEntryText(io.github.kongweiguang.ja.agent.session.SessionEntry entry) {
+        if (entry == null || entry.type() != EntryType.MESSAGE
+                || !(entry.payload() instanceof JsonObject payload)) {
+            return "";
+        }
+        if (payload.get("content") instanceof io.github.kongweiguang.ja.ai.json.JsonArray array) {
+            StringBuilder text = new StringBuilder();
+            for (io.github.kongweiguang.ja.ai.json.JsonValue blockValue : array.values()) {
+                if (blockValue instanceof JsonObject block
+                        && "text".equals(block.getString("type"))) {
+                    String chunk = block.getString("text");
+                    if (chunk != null) {
+                        text.append(chunk);
+                    }
+                }
+            }
+            return text.toString().strip();
+        }
+        String content = payload.getString("content");
+        return content == null ? "" : content.strip();
+    }
+
+    /**
+     * Checks whether {@code parent} can currently spawn a child run using the exact same rules
+     * enforced by {@link #spawnChild} and {@code DefaultSubRunExecutor}.
+     */
+    public Optional<String> childSpawnEligibilityError(StoredRun parent) {
+        if (parent == null) {
+            return Optional.of("Parent run is required");
+        }
+        RunState state = parent.state();
+        if (state == RunState.CANCELLED || state == RunState.CANCEL_REQUESTED) {
+            return Optional.of("Cannot spawn a child run from cancelled parent run: " + parent.runId());
+        }
+        SubRunPolicy policy = parent.profile().subRunPolicy();
+        int childDepth = parent.subrunDepth() + 1;
+        if (policy == null || childDepth > policy.maxDepth()) {
+            return Optional.of("Parent run cannot spawn child runs under its sub-run depth policy: "
+                    + parent.runId());
+        }
+        long activeChildren = store.findChildren(parent.key()).stream()
+                .filter(child -> !child.state().isTerminal())
+                .count();
+        if (activeChildren >= policy.maxConcurrentChildren()) {
+            return Optional.of("Parent run reached max concurrent children limit: " + parent.runId());
+        }
+        return Optional.empty();
+    }
+
+    /** Selects the newest run in {@code runs} eligible for manual child-run delegation. */
+    public Optional<String> eligibleParentRunId(List<StoredRun> runs) {
+        if (runs == null || runs.isEmpty()) {
+            return Optional.empty();
+        }
+        for (int index = runs.size() - 1; index >= 0; index--) {
+            StoredRun candidate = runs.get(index);
+            if (childSpawnEligibilityError(candidate).isEmpty()) {
+                return Optional.of(candidate.runId());
+            }
+        }
+        return Optional.empty();
+    }
+
     /** Spawns one isolated child run with an optional registered role profile. */
     public StoredRun spawnChild(
             String sessionId,
@@ -866,6 +1002,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String outputContractId,
             DemoOperatorContext operator) {
         StoredRun parent = requireRun(sessionId, parentRunId, operator);
+        childSpawnEligibilityError(parent).ifPresent(message -> {
+            throw JaException.invalidArgument(message);
+        });
         AgentSession session = session(parent.sessionKey());
         String resolvedProfile = profileId == null || profileId.isBlank()
                 ? RISK_REVIEWER_PROFILE_ID
@@ -1017,6 +1156,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 payload.put("refundId", ledgerRecord.refundId());
                 payload.put("orderId", ledgerRecord.orderId());
                 payload.put("amount", ledgerRecord.amount().toPlainString());
+                payload.put("refundMethod", ledgerRecord.refundMethod());
                 payload.put("executionKey", ledgerRecord.executionKey());
                 payload.put("reconciled", true);
                 resultText = serializeJson(payload);

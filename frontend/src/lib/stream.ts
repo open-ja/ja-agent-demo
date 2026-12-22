@@ -7,13 +7,15 @@ import type {
   ToolCallStatus,
 } from '../types';
 import { mergeContextUsagePayload } from './contextBudget.ts';
+import { compareDualCursor, formatDualCursor, normalizeDualCursor, parseDualCursor } from './dualCursor.ts';
+import { normalizeWireBudget } from './wireDecoder.ts';
 
 /** Create a stable local identity; sequence-based IDs make replayed frames idempotent. */
 function localId(runId: string, kind: string, sequence?: number | string): string {
   return `stream-${runId}-${kind}-${sequence ?? 'live'}`;
 }
 
-function messageFromEvent(runId: string, event: AgentStreamEvent, role: string, sequence?: number): ChatMessage {
+function messageFromEvent(runId: string, event: AgentStreamEvent, role: string, sequence?: number | string): ChatMessage {
   return {
     entryId: localId(runId, role, sequence),
     parentId: null,
@@ -29,7 +31,7 @@ function messageFromEvent(runId: string, event: AgentStreamEvent, role: string, 
 }
 
 /** Insert or patch a tool call on whichever assistant message owns its toolCallId. */
-function upsertTool(state: StreamState, call: ToolCall, sequence?: number): StreamState {
+function upsertTool(state: StreamState, call: ToolCall, sequence?: number | string): StreamState {
   let found = false;
   let messages = state.messages.map((message) => {
     if (!message.toolCalls?.some((item) => item.id === call.id)) return message;
@@ -80,7 +82,11 @@ function updateToolCalls(state: StreamState, updater: (call: ToolCall) => ToolCa
 
 /** Apply exactly one serializer event to the ephemeral stream projection. */
 function applyStreamEvent(state: StreamState, eventName: string, event: AgentStreamEvent): StreamState {
-  const sequence = event.sequence;
+  // Use dual cursor / journalCursor as identity key when live sequence is absent or 0 so
+  // consecutive journal replay frames never collide on `stream-<runId>-<role>-0`.
+  const sequence: number | string | undefined = (typeof event.sequence === 'number' && event.sequence > 0)
+    ? event.sequence
+    : (event.cursor ?? event.journalCursor ?? event.sequence);
   const runId = state.runId;
   const normalizedName = eventName.trim().toLowerCase();
 
@@ -100,7 +106,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
   }
 
   if (normalizedName === 'budget.updated') {
-    const budget = event.budget ?? null;
+    const budget = event.budget ?? normalizeWireBudget(event);
     return budget ? { ...state, budget } : state;
   }
 
@@ -147,6 +153,24 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     return next;
   }
 
+  if (normalizedName === 'tool.outcome_resolved') {
+    const prev = state.unknownOutcomes ?? [];
+    const filtered = prev.filter((item) => {
+      if (event.intentId && item.intentId === event.intentId) return false;
+      if (event.batchId && event.callIndex !== undefined && item.batchId === event.batchId && item.callIndex === event.callIndex) return false;
+      if (event.toolCallId && item.toolCallId === event.toolCallId) return false;
+      return true;
+    });
+    const next = filtered.length === prev.length ? state : { ...state, unknownOutcomes: filtered };
+    if (event.toolCallId) {
+      return updateToolCalls(next, (call) =>
+        call.id === event.toolCallId && call.status === 'outcome_unknown'
+          ? { ...call, status: event.disposition === 'CONFIRM_FAILED' ? 'error' : 'success' }
+          : null);
+    }
+    return next;
+  }
+
   if (
     normalizedName === 'suspension.opened'
     || normalizedName === 'suspension.updated'
@@ -155,40 +179,90 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
   ) {
     const incoming = event.suspension ?? null;
     const current = state.suspension ?? null;
+    // Patch a single item emitted by real AgentEventWireCodec `suspension.item_resolved`.
+    let effectiveBatch = incoming;
+    if (!effectiveBatch && normalizedName === 'suspension.item_resolved' && event.suspensionItem && current) {
+      const nextRev = typeof event.batchRevision === 'number' && Number.isFinite(event.batchRevision)
+        ? event.batchRevision
+        : current.revision;
+      if (current.batchId === (event.batchId ?? current.batchId) && (current.state === 'OUTCOME_UNKNOWN' ? nextRev > current.revision : nextRev >= current.revision)) {
+        const patched = event.suspensionItem;
+        const found = current.items.some((item) => item.itemId === patched.itemId);
+        effectiveBatch = {
+          ...current,
+          revision: nextRev,
+          items: found
+            ? current.items.map((item) => item.itemId === patched.itemId ? patched : item)
+            : [...current.items, patched],
+        };
+      } else {
+        return state;
+      }
+    }
     // Monotonic (batchId, revision) guard; equal-revision snapshots never clear an OUTCOME_UNKNOWN lock.
-    const canApply = !incoming || !current || incoming.batchId !== current.batchId
-      || (current.state === 'OUTCOME_UNKNOWN' ? incoming.revision > current.revision : incoming.revision >= current.revision);
+    const canApply = !effectiveBatch || !current || effectiveBatch.batchId !== current.batchId
+      || (current.state === 'OUTCOME_UNKNOWN' ? effectiveBatch.revision > current.revision : effectiveBatch.revision >= current.revision);
     if (!canApply) return state;
     let next: StreamState = {
       ...state,
-      suspension: incoming ?? current,
+      suspension: effectiveBatch ?? current,
       suspended: normalizedName === 'suspension.resolved' ? false : true,
       connection: normalizedName === 'suspension.resolved' ? 'connected' : 'closed',
     };
-    if (incoming) {
-      for (const item of incoming.items) {
-        if (item.kind === 'APPROVAL' && item.approval) {
-          const toolStatus: ToolCallStatus = item.state === 'PENDING' || item.state === 'WAITING'
-            ? 'awaiting_approval'
-            : item.state === 'DENIED' || item.state === 'CANCELLED'
-              ? 'denied'
-              : item.state === 'EXPIRED'
-                ? 'expired'
-                : 'pending';
-          next = upsertTool(next, {
-            id: item.approval.toolCallId,
-            name: item.approval.toolName,
-            status: toolStatus,
-            intentId: item.intentId ?? undefined,
-            batchId: incoming.batchId,
-            callIndex: item.callIndex,
-          }, sequence);
-        } else if (item.kind === 'INPUT' && item.input && (item.state === 'PENDING' || item.state === 'WAITING')) {
+    const itemsToSync = effectiveBatch?.items ?? (event.suspensionItem ? [event.suspensionItem] : []);
+    for (const item of itemsToSync) {
+      if (item.kind === 'APPROVAL' && item.approval) {
+        const toolStatus: ToolCallStatus = item.state === 'PENDING' || item.state === 'WAITING'
+          ? 'awaiting_approval'
+          : item.state === 'DENIED' || item.state === 'CANCELLED'
+            ? 'denied'
+            : item.state === 'EXPIRED'
+              ? 'expired'
+              : 'pending';
+        next = upsertTool(next, {
+          id: item.approval.toolCallId,
+          name: item.approval.toolName,
+          status: toolStatus,
+          intentId: item.intentId ?? undefined,
+          batchId: effectiveBatch?.batchId ?? event.batchId,
+          callIndex: item.callIndex,
+        }, sequence);
+      } else if (item.kind === 'INPUT' && item.input) {
+        const isOpen = item.state === 'PENDING' || item.state === 'WAITING';
+        const nextStatus: ToolCallStatus = isOpen
+          ? 'awaiting_input'
+          : item.state === 'ANSWERED'
+            ? 'success'
+            : item.state === 'EXPIRED'
+              ? 'expired'
+              : 'denied';
+        // Patch the real ask_user tool call in place instead of synthesizing `input-<itemId>`
+        // which never matches the model's toolCallId and creates a duplicate card.
+        const latestAssistant = [...next.messages].reverse().find((message) => message.role === 'assistant');
+        const assistantCalls = latestAssistant?.toolCalls ?? [];
+        const matchedCall = (item.intentId ? assistantCalls.find((call) => call.intentId === item.intentId) : undefined)
+          ?? assistantCalls.find((call) => call.name === 'ask_user' && !call.intentId && call.status !== 'success' && call.status !== 'error');
+        if (matchedCall) {
+          next = updateToolCalls(next, (call) =>
+            call.id === matchedCall.id
+              ? {
+                ...call,
+                status: nextStatus,
+                progress: isOpen ? item.input!.title : undefined,
+                intentId: item.intentId ?? call.intentId,
+                batchId: effectiveBatch?.batchId ?? event.batchId ?? call.batchId,
+                callIndex: item.callIndex ?? call.callIndex,
+              }
+              : null);
+        } else if (isOpen) {
           next = upsertTool(next, {
             id: `input-${item.itemId}`,
             name: 'ask_user',
             status: 'awaiting_input',
             progress: item.input.title,
+            intentId: item.intentId ?? undefined,
+            batchId: effectiveBatch?.batchId ?? event.batchId,
+            callIndex: item.callIndex,
           }, sequence);
         }
       }
@@ -330,7 +404,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     };
   }
 
-  if ((normalizedName === 'tool.started' || normalizedName === 'tool.execution_start') && event.toolCallId) {
+  if ((normalizedName === 'tool.start' || normalizedName === 'tool.started' || normalizedName === 'tool.execution_start') && event.toolCallId) {
     return upsertTool(state, {
       id: event.toolCallId,
       name: event.toolName ?? 'tool',
@@ -342,7 +416,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     }, sequence);
   }
 
-  if ((normalizedName === 'tool.progress' || normalizedName === 'tool.execution_update') && event.toolCallId) {
+  if ((normalizedName === 'tool.update' || normalizedName === 'tool.progress' || normalizedName === 'tool.execution_update') && event.toolCallId) {
     const progress = event.text ?? (event.details === undefined ? undefined : JSON.stringify(event.details));
     return upsertTool(state, {
       id: event.toolCallId,
@@ -352,7 +426,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     }, sequence);
   }
 
-  if ((normalizedName === 'tool.completed' || normalizedName === 'tool.execution_end' || normalizedName === 'tool.failed') && event.toolCallId) {
+  if ((normalizedName === 'tool.end' || normalizedName === 'tool.completed' || normalizedName === 'tool.execution_end' || normalizedName === 'tool.failed') && event.toolCallId) {
     const existing = state.messages.flatMap((message) => message.toolCalls ?? []).find((call) => call.id === event.toolCallId);
     // Denied/expired tools keep their approval outcome even if the backend also emits an error result.
     const preservedStatus = existing?.status === 'denied' || existing?.status === 'expired' ? existing.status : undefined;
@@ -429,7 +503,11 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     };
   }
 
-  if (normalizedName === 'context.compaction_failed') {
+  if (
+    normalizedName === 'context.compaction_failed'
+    || normalizedName === 'context.compaction_skipped'
+    || normalizedName === 'context.compaction_cancelled'
+  ) {
     return {
       ...state,
       isCompacting: false,
@@ -439,6 +517,19 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
   }
 
   if (normalizedName === 'context.compacted' || normalizedName === 'context.compaction_ended') {
+    const outcomeStatus = typeof event.outcome === 'string' && event.outcome.trim()
+      ? event.outcome.trim().toUpperCase()
+      : 'APPLIED';
+    if (outcomeStatus !== 'APPLIED') {
+      // Non-APPLIED outcomes (SKIPPED / FAILED / CANCELLED) clear the active flag without
+      // inserting a misleading compaction card into the transcript.
+      return {
+        ...state,
+        isCompacting: false,
+        compactingTrigger: null,
+        compactingTokensBefore: null,
+      };
+    }
     const created = messageFromEvent(runId, event, 'system', sequence);
     const details = event.details && typeof event.details === 'object'
       ? event.details as Record<string, unknown>
@@ -512,8 +603,10 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
 }
 
 /**
- * Scope sequence deduplication by streamEpoch: replay of an already-applied sequence inside the
- * same epoch returns the identical state, while a new epoch resets the local high-water mark.
+ * Deduplicates incoming frames via canonical dual-cursor comparison (`journalCursor:epoch:liveSeq`)
+ * whenever present so consecutive journal replay frames with `liveSequence = 0` (`10:100:0`,
+ * `11:100:0`, ...) are all accepted, falling back to epoch-scoped numeric `sequence` only when
+ * no dual cursor is supplied.
  */
 export function reduceStreamEvent(state: StreamState, eventName: string, event: AgentStreamEvent): StreamState {
   const incomingEpoch = typeof event.streamEpoch === 'string' && event.streamEpoch ? event.streamEpoch : null;
@@ -522,20 +615,57 @@ export function reduceStreamEvent(state: StreamState, eventName: string, event: 
   if (incomingEpoch) {
     if (working.streamEpoch && working.streamEpoch !== incomingEpoch) {
       epochChanged = true;
-      working = { ...working, streamEpoch: incomingEpoch, lastSequence: undefined };
+      working = { ...working, streamEpoch: incomingEpoch, lastSequence: undefined, lastCursor: null };
     } else if (!working.streamEpoch) {
       working = { ...working, streamEpoch: incomingEpoch };
     }
   }
 
+  const effectiveEpoch = incomingEpoch ?? working.streamEpoch ?? null;
+  const fallbackLiveSeq = typeof event.liveSequence === 'number' && Number.isFinite(event.liveSequence)
+    ? event.liveSequence
+    : (typeof event.sequence === 'number' && Number.isFinite(event.sequence) ? event.sequence : 0);
+  const incomingCursor = normalizeDualCursor(event.cursor, effectiveEpoch)
+    ?? (typeof event.journalCursor === 'number' && Number.isFinite(event.journalCursor) && effectiveEpoch
+      ? formatDualCursor(event.journalCursor, effectiveEpoch, fallbackLiveSeq)
+      : null);
+
   const sequence = typeof event.sequence === 'number' && Number.isFinite(event.sequence)
     ? event.sequence
     : undefined;
-  if (!epochChanged && sequence !== undefined && typeof working.lastSequence === 'number' && sequence <= working.lastSequence) {
+
+  if (incomingCursor) {
+    const currentCursor = normalizeDualCursor(working.lastCursor, working.streamEpoch);
+    const cmp = compareDualCursor(currentCursor, incomingCursor);
+    if (cmp === 'epoch-changed') {
+      epochChanged = true;
+      working = { ...working, lastSequence: undefined, lastCursor: null };
+    } else if (cmp === 'duplicate') {
+      return state;
+    }
+    const parsedIncoming = parseDualCursor(incomingCursor);
+    if (parsedIncoming && (!working.streamEpoch || working.streamEpoch !== parsedIncoming.epoch)) {
+      working = { ...working, streamEpoch: parsedIncoming.epoch };
+    }
+  } else if (!epochChanged && sequence !== undefined && typeof working.lastSequence === 'number' && sequence <= working.lastSequence) {
     return state;
   }
 
   const next = applyStreamEvent(working, eventName, event);
+  if (incomingCursor) {
+    const parsed = parseDualCursor(incomingCursor);
+    // Keep journal-only replay frames (`liveSeq = 0`) from pinning `lastSequence` to 0.
+    const liveSeq = parsed && parsed.liveSeq > 0 ? parsed.liveSeq : undefined;
+    const prevSeq = epochChanged ? undefined : next.lastSequence;
+    const nextSeq = liveSeq !== undefined
+      ? (prevSeq === undefined ? liveSeq : Math.max(prevSeq, liveSeq))
+      : prevSeq;
+    return {
+      ...next,
+      lastCursor: incomingCursor,
+      lastSequence: nextSeq,
+    };
+  }
   if (sequence === undefined) return next;
   const previous = epochChanged ? undefined : next.lastSequence;
   return { ...next, lastSequence: previous === undefined ? sequence : Math.max(previous, sequence) };
@@ -579,23 +709,45 @@ function mergeCompactionMessage(existing: ChatMessage, incoming: ChatMessage): C
 
 /** Merge authoritative history with ephemeral output and collapse standalone tool results into their cards. */
 export function mergeMessages(persisted: ChatMessage[], drafts: ChatMessage[], streamed: ChatMessage[]): ChatMessage[] {
+  const isSameUserContent = (a: ChatMessage, b: ChatMessage): boolean =>
+    a.role === 'user'
+    && !a.pending
+    && a.text === b.text
+    && (a.attachments?.length ?? 0) === (b.attachments?.length ?? 0);
+  const lastPersisted = persisted.at(-1);
+  const lastPersistedUser = [...persisted].reverse().find((item) => !item.pending && item.role === 'user');
+  const streamHasNonUser = streamed.some((item) => item.role !== 'user');
+  const isOptimisticPendingUser = (message: ChatMessage): boolean =>
+    Boolean(message.pending)
+    && message.role === 'user'
+    && (message.entryId.startsWith('local-') || message.entryId.startsWith('stream-'));
+
   const combined: ChatMessage[] = [];
-  for (const message of [...persisted, ...drafts, ...streamed]) {
-    const previous = combined.at(-1);
-    if (message.pending && message.role === 'user' && previous && !previous.pending && previous.role === 'user' && previous.text === message.text) {
-      continue;
+  const pushMessage = (message: ChatMessage, source: 'persisted' | 'draft' | 'stream'): void => {
+    if (source === 'draft' && isOptimisticPendingUser(message)) {
+      // Only suppress a pre-202 draft when the persisted tail is already this exact prompt so
+      // intentionally repeating an earlier prompt after an assistant reply is preserved.
+      if (lastPersisted && isSameUserContent(lastPersisted, message)) return;
+    } else if (source === 'stream' && isOptimisticPendingUser(message)) {
+      const matchesTail = Boolean(lastPersisted && isSameUserContent(lastPersisted, message));
+      const matchesRunTurn = streamHasNonUser && Boolean(lastPersistedUser && isSameUserContent(lastPersistedUser, message));
+      if (matchesTail || matchesRunTurn) return;
     }
     if (message.compaction) {
       const matchedCompactionIndex = combined.findIndex((item) => isMatchingCompaction(item, message));
       if (matchedCompactionIndex >= 0) {
         combined[matchedCompactionIndex] = mergeCompactionMessage(combined[matchedCompactionIndex], message);
-        continue;
+        return;
       }
     }
     const existingIndex = combined.findIndex((item) => item.entryId === message.entryId);
     if (existingIndex >= 0) combined[existingIndex] = { ...combined[existingIndex], ...message };
     else combined.push(message);
-  }
+  };
+
+  for (const message of persisted) pushMessage(message, 'persisted');
+  for (const message of drafts) pushMessage(message, 'draft');
+  for (const message of streamed) pushMessage(message, 'stream');
 
   const results = new Map<string, ChatMessage>();
   for (const message of combined) {

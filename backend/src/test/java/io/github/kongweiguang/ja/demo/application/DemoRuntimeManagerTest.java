@@ -223,7 +223,7 @@ class DemoRuntimeManagerTest {
             manager.submitSuspensionItem(
                     sessionId, runId, inputItem.itemId(), inputBatch.batchId(), inputBatch.revision(),
                     "answer-input-1", null, null,
-                    Map.of("refundReason", "商品破损", "refundMethod", "ORIGINAL_PAYMENT"),
+                    Map.of("refundReason", "商品破损", "refundMethod", "STORE_CREDIT"),
                     DEFAULT_OP);
 
             // Step 2: approve refund_order (after risk-reviewer child finishes).
@@ -246,6 +246,7 @@ class DemoRuntimeManagerTest {
             assertThat(detail.ledgerRecord()).isNotNull();
             assertThat(detail.ledgerRecord().refundId()).startsWith("RF-");
             assertThat(detail.ledgerRecord().executionKey()).isEqualTo(detail.intent().executionKey());
+            assertThat(detail.ledgerRecord().refundMethod()).isEqualTo("STORE_CREDIT");
 
             // Step 4: resolve with CONFIRM_SUCCEEDED — must NOT execute refund_order a second time.
             manager.resolveUnknownOutcome(
@@ -265,6 +266,21 @@ class DemoRuntimeManagerTest {
             assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
             assertThat(ledger.totalCount()).isEqualTo(1);
             assertThat(manager.unknownOutcomeRunCount()).isZero();
+
+            String reconciledToolPayload = manager.session(sessionId, DEFAULT_OP)
+                    .readActive()
+                    .activeEntries()
+                    .stream()
+                    .map(entry -> entry.payload())
+                    .filter(JsonObject.class::isInstance)
+                    .map(JsonObject.class::cast)
+                    .filter(payload -> "refund_order".equals(payload.getString("toolName")))
+                    .map(payload -> new JacksonJsonCodec().toJson(payload))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(reconciledToolPayload)
+                    .contains("\\\"refundMethod\\\":\\\"STORE_CREDIT\\\"")
+                    .contains("\\\"reconciled\\\":true");
         }
     }
 
@@ -358,12 +374,67 @@ class DemoRuntimeManagerTest {
                     .extracting(StoredRun::runId)
                     .containsExactly(child.runId());
 
+            // P2-03: Internal child sessions are hidden from listSessions but directly readable.
+            assertThat(manager.listSessions(DEFAULT_OP))
+                    .extracting(s -> s.sessionId())
+                    .containsExactly(sessionId)
+                    .doesNotContain(child.sessionId());
+            assertThat(manager.session(child.sessionId(), DEFAULT_OP).sessionId())
+                    .isEqualTo(child.sessionId());
+
+            // P2-04: Plain-text child run summary is extracted from finalEntryId.
+            StoredRun completedChild = manager.store().findRun(child.key()).orElseThrow();
+            assertThat(manager.childRunSummary(completedChild)).contains("risk review ok");
+
+            // P2-05: eligibleParentRunId matches spawnChild eligibility.
+            assertThat(manager.eligibleParentRunId(manager.store().listRuns(DEFAULT_OP.sessionKey(sessionId))))
+                    .contains(parent.runId());
+
             StoredRun slowChild = manager.spawnChild(
                     sessionId, parent.runId(), "slow-child task",
                     DemoRuntimeManager.RISK_REVIEWER_PROFILE_ID, "background", false, null, DEFAULT_OP);
             var cancelled = manager.cancelChild(
                     sessionId, parent.runId(), slowChild.runId(), "operator stop", DEFAULT_OP);
             assertThat(cancelled.cancelled()).isTrue();
+        }
+    }
+
+    /** Verifies same-operationKey suspension submission replays idempotently after leaving OPEN. */
+    @Test
+    void submitSuspensionItemReplaysIdempotentlyAfterBatchLeavesOpen() throws Exception {
+        AtomicInteger executions = new AtomicInteger();
+        AgentTool refundTool = refundTool(executions);
+        TestProvider provider = new TestProvider(request -> {
+            MockModelProvider mock = new MockModelProvider();
+            if (request.messages().stream().anyMatch(ToolResultMessage.class::isInstance)) {
+                mock.enqueueText("done");
+            } else {
+                mock.enqueueToolCall(
+                        "call-1", "refund_order",
+                        JsonObject.builder().put("orderId", "O-1002").put("amount", 10.0).put("reason", "ok").build());
+            }
+            return mock;
+        });
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of(refundTool))) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
+            String runId = manager.startOrEnqueueRun(
+                    sessionId, "演示一笔退款审批", List.of(), "general-assistant", null, "idem-susp-run",
+                    "start", null, null, null, false, DEFAULT_OP).run().runId();
+            SuspensionBatch batch = awaitSuspension(manager, sessionId, runId, DEFAULT_OP);
+            String itemId = batch.items().getFirst().itemId();
+
+            SuspensionSubmitResult first = manager.submitSuspensionItem(
+                    sessionId, runId, itemId, batch.batchId(), batch.revision(),
+                    "idem-submit-key", "APPROVE", "ok", null, DEFAULT_OP);
+            assertThat(first.becameReady()).isTrue();
+            awaitTerminal(manager, sessionId, runId, DEFAULT_OP);
+
+            SuspensionSubmitResult replay = manager.submitSuspensionItem(
+                    sessionId, runId, itemId, batch.batchId(), batch.revision(),
+                    "idem-submit-key", "APPROVE", "ok", null, DEFAULT_OP);
+            assertThat(replay.batch().batchId()).isEqualTo(batch.batchId());
+            assertThat(executions).hasValue(1);
         }
     }
 

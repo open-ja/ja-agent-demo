@@ -166,3 +166,66 @@ test('reduceRunEvent updates budget, loop_guard notices, suspension, tool outcom
   snap = reduceRunEvent(snap, { type: 'stream.gap', cursor: '10:ep-1:1', revision: 7 });
   assert.equal(snap.phase, 'RESYNC_REQUIRED');
 });
+
+test('reduceRunEvent handles tool.outcome_resolved, wire budget decimal strings, and single-item suspension.item_resolved', () => {
+  let snap = createAcceptedRunSnapshot({ sessionId: 'sess-1', runId: 'run-1' });
+  snap = reduceRunEvent(snap, {
+    type: 'budget.updated',
+    budget: makeBudget({ estimatedCostAmount: '0.085', maxCostAmount: '2.50', turnCount: 3 }),
+    cursor: '1:ep-1:1',
+    revision: 1,
+  });
+  assert.equal(snap.budget?.estimatedCostAmount, '0.085');
+  assert.equal(snap.budget?.maxCostAmount, '2.50');
+  assert.equal(snap.budget?.turnCount, 3);
+
+  snap = reduceRunEvent(snap, {
+    type: 'suspension.opened',
+    suspension: makeSuspension(1),
+    cursor: '2:ep-1:2',
+    revision: 2,
+  });
+  snap = reduceRunEvent(snap, {
+    type: 'suspension.item_resolved',
+    batchId: 'sb-1',
+    batchRevision: 2,
+    suspensionItem: {
+      itemId: 'item-1',
+      callIndex: 0,
+      intentId: 'intent-1',
+      kind: 'APPROVAL',
+      state: 'ANSWERED',
+      answer: { kind: 'APPROVAL', approved: true },
+    },
+    cursor: '3:ep-1:3',
+    revision: 3,
+  });
+  assert.equal(snap.suspension?.revision, 2);
+  assert.equal(snap.suspension?.items[0].state, 'ANSWERED');
+
+  const outcome: UnknownOutcome = {
+    intentId: 'intent-9',
+    batchId: 'sb-1',
+    callIndex: 0,
+    toolCallId: 'tc-9',
+    toolName: 'refund_order',
+    executionKey: 'exec-9',
+    state: 'OUTCOME_UNKNOWN',
+    revision: 1,
+    attempt: 1,
+  };
+  snap = reduceRunEvent(snap, { type: 'tool.outcome_unknown', unknownOutcome: outcome, cursor: '4:ep-1:4', revision: 4 });
+  assert.equal(snap.unknownOutcomes.length, 1);
+
+  snap = reduceRunEvent(snap, {
+    type: 'tool.outcome_resolved',
+    batchId: 'sb-1',
+    callIndex: 0,
+    toolCallId: 'tc-9',
+    disposition: 'CONFIRM_SUCCEEDED',
+    cursor: '5:ep-1:5',
+    revision: 5,
+  });
+  assert.equal(snap.unknownOutcomes.length, 0);
+  assert.equal(snap.phase, 'OUTCOME_RESOLVED');
+});

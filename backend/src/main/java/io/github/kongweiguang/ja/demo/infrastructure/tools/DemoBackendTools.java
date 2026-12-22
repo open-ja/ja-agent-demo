@@ -37,6 +37,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
@@ -57,6 +59,7 @@ import org.springframework.stereotype.Component;
  */
 @Component
 public class DemoBackendTools {
+    private static final Logger LOGGER = LoggerFactory.getLogger(DemoBackendTools.class);
     private static final int BATCH_STEPS = 5;
     private static final long BATCH_STEP_MILLIS = 500L;
     private final boolean virtualThreadsEnabled;
@@ -536,7 +539,13 @@ public class DemoBackendTools {
 
     /** Preserves the direct Java calling convention for isolated non-runtime tool tests. */
     public Map<String, Object> refundOrder(String orderId, BigDecimal amount, String reason) {
-        return refundOrder(orderId, amount, reason, null);
+        return refundOrder(orderId, amount, reason, null, null);
+    }
+
+    /** Preserves the 4-argument direct Java calling convention for callers without {@code refundMethod}. */
+    public Map<String, Object> refundOrder(
+            String orderId, BigDecimal amount, String reason, ToolCallContext context) {
+        return refundOrder(orderId, amount, reason, null, context);
     }
 
     /**
@@ -549,8 +558,10 @@ public class DemoBackendTools {
      * transitions the intent and run to {@code OUTCOME_UNKNOWN} with a real voucher ready for
      * reconciliation.
      *
-     * <p>All counts returned to the model are strictly scoped to the caller's {@link SessionKey} so
-     * cross-user or global ledger totals are never exposed.
+     * <p>Secondary read-only count queries run after the ledger commit inside defensive {@code
+     * try/catch} blocks so transient read failures can never turn an already-committed refund into
+     * a failed tool call. All counts returned to the model remain strictly scoped to the caller's
+     * {@link SessionKey}.
      */
     @JaTool(
             name = "refund_order",
@@ -563,6 +574,10 @@ public class DemoBackendTools {
             @JaParam(description = "Order identifier such as ORD-20261221-1024") String orderId,
             @JaParam(description = "Refund amount in CNY, at most 2 decimal places") BigDecimal amount,
             @JaParam(description = "Refund reason") String reason,
+            @JaParam(
+                    description = "Optional refund method: ORIGINAL_PAYMENT or STORE_CREDIT",
+                    required = false)
+            String refundMethod,
             ToolCallContext context) {
         if (orderId == null || orderId.isBlank()) {
             throw JaException.invalidArgument("orderId must not be blank");
@@ -571,15 +586,17 @@ public class DemoBackendTools {
         if (reason == null || reason.isBlank()) {
             throw JaException.invalidArgument("reason must not be blank");
         }
+        String normalizedMethod = normalizeRefundMethod(refundMethod);
         DemoRefundLedger.RefundRecord record = context == null
-                ? refundLedger.record(orderId, normalizedAmount, reason)
+                ? refundLedger.record(orderId, normalizedAmount, reason, normalizedMethod)
                 : refundLedger.record(
                         context.sessionKey(),
                         context.executionKey(),
                         context.toolCallId(),
                         orderId,
                         normalizedAmount,
-                        reason);
+                        reason,
+                        normalizedMethod);
         if (consumeOutcomeUnknownDrill(context)) {
             // Simulate an unknown outcome after the real ledger side effect committed so
             // ToolBatchExecutor moves this non-SAFE intent and its parent run into OUTCOME_UNKNOWN.
@@ -590,13 +607,16 @@ public class DemoBackendTools {
         SessionKey scope = context != null
                 ? context.sessionKey()
                 : new SessionKey(record.tenantId(), record.userId(), record.sessionId());
-        int orderCount = refundLedger.countForOrder(scope, record.orderId());
-        int sessionCount = refundLedger.countForSession(scope);
+        int orderCount = safeOrderCount(scope, record.orderId());
+        int sessionCount = safeSessionCount(scope);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("status", "REFUNDED");
         result.put("orderId", record.orderId());
         result.put("amount", record.amount().toPlainString());
         result.put("reason", record.reason());
+        if (normalizedMethod != null) {
+            result.put("refundMethod", record.refundMethod());
+        }
         result.put("refundId", record.refundId());
         result.put("executionKey", record.executionKey());
         result.put("timestamp", record.timestamp().toString());
@@ -605,6 +625,39 @@ public class DemoBackendTools {
         result.put("message", "Refund recorded for order " + record.orderId()
                 + " (CNY " + record.amount().toPlainString() + ")");
         return result;
+    }
+
+    /**
+     * Validates optional {@code refundMethod} values while keeping omitted values {@code null} so
+     * existing 3-argument refund callers omit the optional field from the tool response.
+     */
+    private static String normalizeRefundMethod(String refundMethod) {
+        if (refundMethod == null || refundMethod.isBlank()) {
+            return null;
+        }
+        return DemoRefundLedger.normalizeRefundMethod(refundMethod);
+    }
+
+    /** Isolates post-commit per-order count reads so failures never mask a committed refund. */
+    private int safeOrderCount(SessionKey scope, String orderId) {
+        try {
+            return refundLedger.countForOrder(scope, orderId);
+        } catch (RuntimeException error) {
+            LOGGER.warn("Post-commit ledger order count failed for order {}: {}",
+                    orderId, error.getClass().getSimpleName());
+            return -1;
+        }
+    }
+
+    /** Isolates post-commit per-session count reads so failures never mask a committed refund. */
+    private int safeSessionCount(SessionKey scope) {
+        try {
+            return refundLedger.countForSession(scope);
+        } catch (RuntimeException error) {
+            LOGGER.warn("Post-commit ledger session count failed for session {}: {}",
+                    scope.sessionId(), error.getClass().getSimpleName());
+            return -1;
+        }
     }
 
     /**

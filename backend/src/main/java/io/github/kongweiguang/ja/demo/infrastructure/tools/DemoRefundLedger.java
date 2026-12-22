@@ -17,6 +17,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -30,10 +31,10 @@ import org.springframework.stereotype.Component;
  *
  * <p>Every runtime refund write is idempotent across retries, owner failovers, and restarts via the
  * composite unique constraint on {@code (tenant_id, user_id, session_id, execution_key)}. Reusing
- * an {@code executionKey} with different {@code orderId}, {@code amount}, or {@code reason} is
- * rejected with {@code SUSPENSION_CONFLICT} (HTTP 409) instead of silently returning a mismatched
- * voucher. {@link #findByExecutionKey(SessionKey, String)} enables real voucher reconciliation when
- * resolving {@code OUTCOME_UNKNOWN} tool intents.
+ * an {@code executionKey} with different {@code orderId}, {@code amount}, {@code reason}, or
+ * {@code refundMethod} is rejected with {@code SUSPENSION_CONFLICT} (HTTP 409) instead of silently
+ * returning a mismatched voucher. {@link #findByExecutionKey(SessionKey, String)} enables real
+ * voucher reconciliation when resolving {@code OUTCOME_UNKNOWN} tool intents.
  *
  * @author kongweiguang
  */
@@ -51,25 +52,32 @@ public class DemoRefundLedger {
                 order_id VARCHAR(512) NOT NULL,
                 amount VARCHAR(100) NOT NULL,
                 reason VARCHAR(2000) NOT NULL,
+                refund_method VARCHAR(32) NOT NULL DEFAULT 'ORIGINAL_PAYMENT',
                 refunded_at TIMESTAMP WITH TIME ZONE NOT NULL,
                 CONSTRAINT uq_ja_demo_refund_execution
                     UNIQUE (tenant_id, user_id, session_id, execution_key)
             )
             """;
+    private static final String ADD_REFUND_METHOD_COLUMN_SQL =
+            "ALTER TABLE ja_demo_refund_ledger ADD COLUMN IF NOT EXISTS "
+                    + "refund_method VARCHAR(32) NOT NULL DEFAULT 'ORIGINAL_PAYMENT'";
     private static final String CREATE_REFUND_ID_INDEX_SQL =
             "CREATE UNIQUE INDEX IF NOT EXISTS uk_ja_demo_refund_ledger_refund_id "
                     + "ON ja_demo_refund_ledger (refund_id)";
     private static final String INSERT_SQL = """
             INSERT INTO ja_demo_refund_ledger
                 (refund_id, tenant_id, user_id, session_id, execution_key, tool_call_id,
-                 order_id, amount, reason, refunded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 order_id, amount, reason, refund_method, refunded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """;
     private static final String SELECT_COLUMNS = """
             SELECT refund_id, tenant_id, user_id, session_id, execution_key, tool_call_id,
-                   order_id, amount, reason, refunded_at
+                   order_id, amount, reason, refund_method, refunded_at
             FROM ja_demo_refund_ledger
             """;
+
+    /** Default refund destination persisted when a caller omits {@code refundMethod}. */
+    public static final String DEFAULT_REFUND_METHOD = "ORIGINAL_PAYMENT";
 
     /** Maximum accepted CNY refund amount; larger values are rejected before approval. */
     static final BigDecimal MAX_REFUND_AMOUNT = new BigDecimal("1000000.00");
@@ -114,8 +122,28 @@ public class DemoRefundLedger {
     }
 
     /**
+     * Records one runtime refund idempotently using {@link #DEFAULT_REFUND_METHOD}.
+     */
+    public synchronized RefundRecord record(
+            SessionKey sessionKey,
+            String executionKey,
+            String toolCallId,
+            String orderId,
+            BigDecimal amount,
+            String reason) {
+        return record(
+                sessionKey,
+                executionKey,
+                toolCallId,
+                orderId,
+                amount,
+                reason,
+                DEFAULT_REFUND_METHOD);
+    }
+
+    /**
      * Records one runtime refund idempotently within the tenant-scoped {@link SessionKey} and
-     * stable {@code executionKey}.
+     * stable {@code executionKey}, persisting and verifying {@code refundMethod}.
      *
      * <p>Concurrent calls within one JVM serialize via {@code synchronized}; concurrent processes
      * rely on the database UNIQUE constraint and re-read on SQLState {@code 23*} violations.
@@ -126,7 +154,8 @@ public class DemoRefundLedger {
             String toolCallId,
             String orderId,
             BigDecimal amount,
-            String reason) {
+            String reason,
+            String refundMethod) {
         Objects.requireNonNull(sessionKey, "sessionKey");
         String normalizedExecutionKey = required(executionKey, "executionKey");
         String normalizedToolCallId = toolCallId == null || toolCallId.isBlank()
@@ -134,13 +163,15 @@ public class DemoRefundLedger {
                 : toolCallId.strip();
         String normalizedOrder = required(orderId, "orderId");
         String normalizedReason = required(reason, "reason");
+        String normalizedMethod = normalizeRefundMethod(refundMethod);
         BigDecimal normalizedAmount = validateAndNormalizeAmount(amount);
         ExecutionRefundKey key = new ExecutionRefundKey(sessionKey, normalizedExecutionKey);
 
         if (dataSource == null) {
             RefundRecord existing = recordsByExecutionKey.get(key);
             if (existing != null) {
-                return verifyExisting(existing, normalizedOrder, normalizedAmount, normalizedReason);
+                return verifyExisting(
+                        existing, normalizedOrder, normalizedAmount, normalizedReason, normalizedMethod);
             }
             RefundRecord record = newRefundRecord(
                     sessionKey,
@@ -148,7 +179,8 @@ public class DemoRefundLedger {
                     normalizedToolCallId,
                     normalizedOrder,
                     normalizedAmount,
-                    normalizedReason);
+                    normalizedReason,
+                    normalizedMethod);
             records.add(record);
             recordsByExecutionKey.put(key, record);
             return record;
@@ -156,7 +188,8 @@ public class DemoRefundLedger {
 
         Optional<RefundRecord> existing = findJdbc(key);
         if (existing.isPresent()) {
-            return verifyExisting(existing.get(), normalizedOrder, normalizedAmount, normalizedReason);
+            return verifyExisting(
+                    existing.get(), normalizedOrder, normalizedAmount, normalizedReason, normalizedMethod);
         }
         RefundRecord record = newRefundRecord(
                 sessionKey,
@@ -164,7 +197,8 @@ public class DemoRefundLedger {
                 normalizedToolCallId,
                 normalizedOrder,
                 normalizedAmount,
-                normalizedReason);
+                normalizedReason,
+                normalizedMethod);
         try (Connection connection = dataSource.getConnection();
                 PreparedStatement statement = connection.prepareStatement(INSERT_SQL)) {
             statement.setString(1, record.refundId());
@@ -176,14 +210,19 @@ public class DemoRefundLedger {
             statement.setString(7, record.orderId());
             statement.setString(8, record.amount().toPlainString());
             statement.setString(9, record.reason());
-            statement.setObject(10, OffsetDateTime.ofInstant(record.timestamp(), ZoneOffset.UTC));
+            statement.setString(10, record.refundMethod());
+            statement.setObject(11, OffsetDateTime.ofInstant(record.timestamp(), ZoneOffset.UTC));
             statement.executeUpdate();
             return record;
         } catch (SQLException error) {
             if (isIntegrityViolation(error)) {
                 return findJdbc(key)
                         .map(found -> verifyExisting(
-                                found, normalizedOrder, normalizedAmount, normalizedReason))
+                                found,
+                                normalizedOrder,
+                                normalizedAmount,
+                                normalizedReason,
+                                normalizedMethod))
                         .orElseThrow(() -> new IllegalStateException(
                                 "Refund ledger conflict could not be resolved", error));
             }
@@ -191,8 +230,27 @@ public class DemoRefundLedger {
         }
     }
 
+    /** Validates optional {@code refundMethod} values, defaulting blank/omitted values to {@link #DEFAULT_REFUND_METHOD}. */
+    public static String normalizeRefundMethod(String refundMethod) {
+        if (refundMethod == null || refundMethod.isBlank()) {
+            return DEFAULT_REFUND_METHOD;
+        }
+        String normalized = refundMethod.strip().toUpperCase(Locale.ROOT);
+        if (!"ORIGINAL_PAYMENT".equals(normalized) && !"STORE_CREDIT".equals(normalized)) {
+            throw JaException.invalidArgument(
+                    "refundMethod must be ORIGINAL_PAYMENT or STORE_CREDIT");
+        }
+        return normalized;
+    }
+
     /** Convenience overload for isolated unit tests invoking direct refunds without a runtime context. */
     public synchronized RefundRecord record(String orderId, BigDecimal amount, String reason) {
+        return record(orderId, amount, reason, DEFAULT_REFUND_METHOD);
+    }
+
+    /** Convenience overload for isolated unit tests specifying {@code refundMethod} without a runtime context. */
+    public synchronized RefundRecord record(
+            String orderId, BigDecimal amount, String reason, String refundMethod) {
         String syntheticKey = "direct-" + UUID.randomUUID();
         return record(
                 SessionKey.of("direct"),
@@ -200,7 +258,8 @@ public class DemoRefundLedger {
                 null,
                 orderId,
                 amount,
-                reason);
+                reason,
+                refundMethod);
     }
 
     /** Looks up a committed refund voucher for {@code OUTCOME_UNKNOWN} reconciliation. */
@@ -401,6 +460,7 @@ public class DemoRefundLedger {
             try (Connection connection = dataSource.getConnection();
                     Statement statement = connection.createStatement()) {
                 statement.execute(CREATE_TABLE_SQL);
+                statement.execute(ADD_REFUND_METHOD_COLUMN_SQL);
                 statement.execute(CREATE_REFUND_ID_INDEX_SQL);
                 return;
             } catch (SQLException error) {
@@ -450,6 +510,7 @@ public class DemoRefundLedger {
                 resultSet.getString("order_id"),
                 new BigDecimal(resultSet.getString("amount")),
                 resultSet.getString("reason"),
+                resultSet.getString("refund_method"),
                 timestamp.toInstant());
     }
 
@@ -460,7 +521,8 @@ public class DemoRefundLedger {
             String toolCallId,
             String orderId,
             BigDecimal amount,
-            String reason) {
+            String reason,
+            String refundMethod) {
         return new RefundRecord(
                 generateRefundId(orderId),
                 sessionKey.tenantId(),
@@ -471,6 +533,7 @@ public class DemoRefundLedger {
                 orderId,
                 amount,
                 reason,
+                refundMethod,
                 Instant.now().truncatedTo(ChronoUnit.MILLIS));
     }
 
@@ -489,10 +552,12 @@ public class DemoRefundLedger {
             RefundRecord existing,
             String normalizedOrder,
             BigDecimal amount,
-            String normalizedReason) {
+            String normalizedReason,
+            String normalizedMethod) {
         if (!existing.orderId().equals(normalizedOrder)
                 || existing.amount().compareTo(amount) != 0
-                || !existing.reason().equals(normalizedReason)) {
+                || !existing.reason().equals(normalizedReason)
+                || !existing.refundMethod().equals(normalizedMethod)) {
             throw JaException.suspensionConflict(
                     "executionKey was already recorded with different refund parameters");
         }
@@ -532,8 +597,9 @@ public class DemoRefundLedger {
             String orderId,
             BigDecimal amount,
             String reason,
+            String refundMethod,
             Instant timestamp) {
-        /** Rejects incomplete ledger records at construction time. */
+        /** Rejects incomplete ledger records and normalizes omitted refund methods. */
         public RefundRecord {
             Objects.requireNonNull(refundId, "refundId");
             Objects.requireNonNull(tenantId, "tenantId");
@@ -543,7 +609,34 @@ public class DemoRefundLedger {
             Objects.requireNonNull(orderId, "orderId");
             Objects.requireNonNull(amount, "amount");
             Objects.requireNonNull(reason, "reason");
+            refundMethod = normalizeRefundMethod(refundMethod);
             Objects.requireNonNull(timestamp, "timestamp");
+        }
+
+        /** Convenience constructor defaulting {@code refundMethod} to {@link #DEFAULT_REFUND_METHOD}. */
+        public RefundRecord(
+                String refundId,
+                String tenantId,
+                String userId,
+                String sessionId,
+                String executionKey,
+                String toolCallId,
+                String orderId,
+                BigDecimal amount,
+                String reason,
+                Instant timestamp) {
+            this(
+                    refundId,
+                    tenantId,
+                    userId,
+                    sessionId,
+                    executionKey,
+                    toolCallId,
+                    orderId,
+                    amount,
+                    reason,
+                    DEFAULT_REFUND_METHOD,
+                    timestamp);
         }
     }
 }

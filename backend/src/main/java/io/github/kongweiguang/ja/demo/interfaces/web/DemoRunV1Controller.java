@@ -217,8 +217,10 @@ public class DemoRunV1Controller {
             @PathVariable String rid,
             HttpServletRequest request) {
         DemoOperatorContext operator = principalResolver.resolve(request);
-        return manager.listChildren(sid, rid, operator).stream()
-                .map(DemoViewMapper::childRun)
+        List<StoredRun> children = manager.listChildren(sid, rid, operator);
+        var summaries = manager.childRunSummaries(children);
+        return children.stream()
+                .map(child -> DemoViewMapper.childRun(child, summaries.get(child.runId())))
                 .toList();
     }
 
@@ -239,7 +241,8 @@ public class DemoRunV1Controller {
                 Boolean.TRUE.equals(request.inheritContext()),
                 request.outputContractId(),
                 operator);
-        return ResponseEntity.status(HttpStatus.ACCEPTED).body(DemoViewMapper.childRun(child));
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .body(DemoViewMapper.childRun(child, manager.childRunSummary(child)));
     }
 
     /** Performs a bounded wait across selected or all child runs of an owned parent run. */
@@ -369,6 +372,7 @@ public class DemoRunV1Controller {
             String sessionId, String runId, StoredRun stored, DemoOperatorContext operator) {
         SuspensionBatch suspension = manager.openSuspension(sessionId, runId, operator).orElse(null);
         List<StoredRun> children = manager.listChildren(sessionId, runId, operator);
+        var childSummaries = manager.childRunSummaries(children);
         List<DemoRuntimeManager.UnknownOutcomeDetail> outcomes =
                 manager.listUnknownOutcomes(sessionId, runId, operator);
         DemoRuntimeManager.ContextUsageSnapshot usageSnapshot =
@@ -379,6 +383,7 @@ public class DemoRunV1Controller {
                 manager.lastCursor(stored.key()),
                 suspension,
                 children,
+                childSummaries,
                 outcomes,
                 manager.loopGuardNotices(stored.key()),
                 DemoViewMapper.contextUsage(

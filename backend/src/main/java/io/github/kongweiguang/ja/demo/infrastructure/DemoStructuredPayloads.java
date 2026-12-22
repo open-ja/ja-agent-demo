@@ -250,10 +250,34 @@ final class DemoStructuredPayloads {
         return schemaPlaceholder(contractSchema(request));
     }
 
+    /**
+     * Builds a schema-valid {@code OrderAnalysis} payload explicitly recording why {@code
+     * refund_order} was blocked before approval or execution.
+     */
+    static JsonObject blockedOrderAnalysisPayload(
+            CompletionRequest request, String status, String blockReason, String refundMethod) {
+        ToolResultMessage inventory = lastCurrentToolResult(request, "check_inventory");
+        String prompt = latestUserText(request.messages());
+        String orderId = firstOrderId(null, inventory, prompt, "ORD-20261221-1024");
+        List<String> risks = new ArrayList<>();
+        risks.add(blockReason);
+        if (refundMethod != null && !refundMethod.isBlank()) {
+            risks.add("退款方式：" + refundMethod);
+        }
+        appendInventoryRisks(inventory, risks);
+        return JsonObject.builder()
+                .put("orderId", orderId)
+                .put("status", status)
+                .put("amount", JsonNumber.of(new BigDecimal("128.00")))
+                .put("risks", strings(risks))
+                .build();
+    }
+
     /** Builds an order analysis payload from actual current-run tool results and attachments. */
     private static JsonObject orderAnalysisPayload(CompletionRequest request) {
         ToolResultMessage refund = lastCurrentToolResult(request, "refund_order");
         ToolResultMessage inventory = lastCurrentToolResult(request, "check_inventory");
+        ToolResultMessage ask = lastCurrentToolResult(request, "ask_user");
         String prompt = latestUserText(request.messages());
         String orderId = firstOrderId(refund, inventory, prompt, "ORD-20261221-1024");
         BigDecimal amount = amountOf(refund, new BigDecimal("128.00"));
@@ -269,6 +293,28 @@ final class DemoStructuredPayloads {
             status = "REFUND_APPROVED";
             risks.add("退款已按真实审批结果执行并写入账本");
         }
+        String refundMethod = refundMethodOf(refund, ask);
+        if (refundMethod != null && !refundMethod.isBlank()) {
+            risks.add("退款方式：" + refundMethod);
+        }
+        appendInventoryRisks(inventory, risks);
+        int attachmentCount = attachments(request).size();
+        if (attachmentCount > 0) {
+            risks.add("已核对 " + attachmentCount + " 个订单凭证附件");
+        }
+        if (risks.isEmpty()) {
+            risks.add("未发现额外风险");
+        }
+        return JsonObject.builder()
+                .put("orderId", orderId)
+                .put("status", status)
+                .put("amount", JsonNumber.of(amount))
+                .put("risks", strings(risks))
+                .build();
+    }
+
+    /** Appends real inventory and fulfillment status observations to an order analysis risk list. */
+    private static void appendInventoryRisks(ToolResultMessage inventory, List<String> risks) {
         if (inventory == null) {
             risks.add("尚未获取仓库库存结果");
         } else if (inventory.isError()) {
@@ -284,19 +330,23 @@ final class DemoStructuredPayloads {
                 risks.add("库存不足，履约可能延迟");
             }
         }
-        int attachmentCount = attachments(request).size();
-        if (attachmentCount > 0) {
-            risks.add("已核对 " + attachmentCount + " 个订单凭证附件");
+    }
+
+    /** Extracts {@code refundMethod} from the refund result first, then the {@code ask_user} result. */
+    private static String refundMethodOf(ToolResultMessage refund, ToolResultMessage ask) {
+        if (refund != null && !refund.isError()) {
+            String method = jsonString(toolText(refund), "refundMethod");
+            if (method != null && !method.isBlank()) {
+                return method;
+            }
         }
-        if (risks.isEmpty()) {
-            risks.add("未发现额外风险");
+        if (ask != null && !ask.isError()) {
+            String method = jsonString(toolText(ask), "refundMethod");
+            if (method != null && !method.isBlank()) {
+                return method;
+            }
         }
-        return JsonObject.builder()
-                .put("orderId", orderId)
-                .put("status", status)
-                .put("amount", JsonNumber.of(amount))
-                .put("risks", strings(risks))
-                .build();
+        return null;
     }
 
     /** Resolves the contract schema from responseFormat or synthetic tool when present. */

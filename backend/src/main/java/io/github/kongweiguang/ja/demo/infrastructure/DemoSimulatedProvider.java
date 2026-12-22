@@ -2,9 +2,14 @@
 package io.github.kongweiguang.ja.demo.infrastructure;
 
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.ai.json.JsonArray;
+import io.github.kongweiguang.ja.ai.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonString;
+import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
@@ -26,7 +31,6 @@ import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
 import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
 import io.github.kongweiguang.ja.ai.stream.EventStream;
-import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.provider.AssistantMessageAccumulator;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -229,13 +233,13 @@ public final class DemoSimulatedProvider implements ModelProvider {
                             .put("refundMethod", JsonObject.builder()
                                     .put("type", "string")
                                     .put("title", "退款方式")
-                                    .put("enum", io.github.kongweiguang.ja.ai.json.JsonArray.of(
-                                            new io.github.kongweiguang.ja.ai.json.JsonString("ORIGINAL_PAYMENT"),
-                                            new io.github.kongweiguang.ja.ai.json.JsonString("STORE_CREDIT")))
+                                    .put("enum", JsonArray.of(
+                                            new JsonString("ORIGINAL_PAYMENT"),
+                                            new JsonString("STORE_CREDIT")))
                                     .build())
                             .build())
-                    .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
-                            new io.github.kongweiguang.ja.ai.json.JsonString("refundReason")))
+                    .put("required", JsonArray.of(
+                            new JsonString("refundReason")))
                     .build();
             JsonObject askArgs = JsonObject.builder()
                     .put("title", "待补充退款信息")
@@ -261,18 +265,18 @@ public final class DemoSimulatedProvider implements ModelProvider {
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
         }
+        ToolResultMessage waitResult = DemoStructuredPayloads.lastCurrentToolResult(request, "wait_subtasks");
         if (hasTool(request, "wait_subtasks")
                 && delegate != null
                 && !delegate.isError()
-                && DemoStructuredPayloads.lastCurrentToolResult(request, "wait_subtasks") == null) {
+                && waitResult == null) {
             String childRunId = extractChildRunId(delegate);
             if (childRunId != null) {
                 emitThinking(accumulator,
                         "等待只读风险审核子任务完成并汇总结果。",
                         cancellation);
                 JsonObject waitArgs = JsonObject.builder()
-                        .put("childRunIds", io.github.kongweiguang.ja.ai.json.JsonArray.of(
-                                new io.github.kongweiguang.ja.ai.json.JsonString(childRunId)))
+                        .put("childRunIds", JsonArray.of(new JsonString(childRunId)))
                         .put("requireAll", true)
                         .put("timeoutSeconds", 15)
                         .build();
@@ -283,13 +287,69 @@ public final class DemoSimulatedProvider implements ModelProvider {
         }
         if (hasTool(request, "refund_order")
                 && DemoStructuredPayloads.lastCurrentToolResult(request, "refund_order") == null) {
-            String reason = extractRefundReason(askResult);
-            emitThinking(accumulator,
-                    "风险审核已结束，现在发起需人工批准的 refund_order；审批通过后写入 DemoRefundLedger。",
+            String refundMethod = null;
+            if (hasTool(request, "ask_user")) {
+                RefundInput input = extractRefundInput(askResult);
+                if (input.error() != null) {
+                    emitBlockedFlagship(
+                            accumulator,
+                            stream,
+                            request,
+                            script,
+                            "PENDING_USER_INPUT",
+                            input.error(),
+                            null,
+                            cancellation);
+                    return;
+                }
+                refundMethod = input.method();
+                if (hasTool(request, "delegate_subtask") || hasTool(request, "wait_subtasks")) {
+                    RiskReviewResult review = validateRiskReview(delegate, waitResult);
+                    if (!review.passed()) {
+                        emitBlockedFlagship(
+                                accumulator,
+                                stream,
+                                request,
+                                script,
+                                "RISK_REVIEW_BLOCKED",
+                                review.blockReason(),
+                                refundMethod,
+                                cancellation);
+                        return;
+                    }
+                }
+                emitThinking(accumulator,
+                        "风险审核已通过且操作员信息完整，现在发起需人工批准的 refund_order；审批通过后写入 DemoRefundLedger。",
+                        cancellation);
+                emitToolCall(accumulator, script, "refund_order",
+                        refundArgs(orderId, "128.00", input.reason(), refundMethod), cancellation);
+                complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+                return;
+            }
+            if (hasTool(request, "delegate_subtask") || hasTool(request, "wait_subtasks")) {
+                RiskReviewResult review = validateRiskReview(delegate, waitResult);
+                if (!review.passed()) {
+                    emitBlockedFlagship(
+                            accumulator,
+                            stream,
+                            request,
+                            script,
+                            "RISK_REVIEW_BLOCKED",
+                            review.blockReason(),
+                            null,
+                            cancellation);
+                    return;
+                }
+            }
+            emitBlockedFlagship(
+                    accumulator,
+                    stream,
+                    request,
+                    script,
+                    "PENDING_USER_INPUT",
+                    "缺少操作员补充的退款原因（refundReason），已暂停发起退款。",
+                    null,
                     cancellation);
-            emitToolCall(accumulator, script, "refund_order",
-                    refundArgs(orderId, "128.00", reason), cancellation);
-            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
         }
         if (DemoStructuredPayloads.isStructured(request)) {
@@ -705,13 +765,22 @@ public final class DemoSimulatedProvider implements ModelProvider {
         return false;
     }
 
-    /** Builds refund_order arguments with an exact decimal amount. */
-    private static JsonObject refundArgs(String orderId, String amount, String reason) {
-        return JsonObject.builder()
+    /** Builds refund_order arguments with an exact decimal amount and optional refund method. */
+    private static JsonObject refundArgs(
+            String orderId, String amount, String reason, String refundMethod) {
+        JsonObject.Builder builder = JsonObject.builder()
                 .put("orderId", orderId)
                 .put("amount", JsonNumber.of(new BigDecimal(amount)))
-                .put("reason", reason)
-                .build();
+                .put("reason", reason);
+        if (refundMethod != null && !refundMethod.isBlank()) {
+            builder.put("refundMethod", refundMethod);
+        }
+        return builder.build();
+    }
+
+    /** Builds refund_order arguments without an explicit refund method for legacy scenarios. */
+    private static JsonObject refundArgs(String orderId, String amount, String reason) {
+        return refundArgs(orderId, amount, reason, null);
     }
 
     /** Builds a deterministic subtask request matching Ja 1.0 {@code DelegateSubtaskTool} schema. */
@@ -730,24 +799,156 @@ public final class DemoSimulatedProvider implements ModelProvider {
         return handle == null ? null : handle.getString("childRunId");
     }
 
-    /** Extracts the operator-supplied refund reason from an {@code ask_user} result. */
-    private String extractRefundReason(ToolResultMessage askResult) {
+    /**
+     * Parses canonical JSON {@code refundReason} and optional {@code refundMethod} from an {@code
+     * ask_user} tool result without silently fabricating a default reason.
+     */
+    private RefundInput extractRefundInput(ToolResultMessage askResult) {
         if (askResult == null || askResult.isError()) {
-            return "商品运输破损";
+            return new RefundInput(null, null, "未收到有效的 ask_user 补充信息，请操作员提供退款原因（refundReason）。");
         }
+        String raw = textOf(askResult.content());
+        if (raw == null || !raw.stripLeading().startsWith("{")) {
+            return new RefundInput(null, null, "ask_user 返回结果不是合法 JSON，无法解析 refundReason。");
+        }
+        JsonObject parsed;
         try {
-            String raw = textOf(askResult.content());
-            if (raw.stripLeading().startsWith("{")) {
-                JsonObject parsed = codec.parseObject(raw);
-                String reason = parsed.getString("refundReason");
-                if (reason != null && !reason.isBlank()) {
-                    return reason.strip();
-                }
-            }
-        } catch (RuntimeException ignored) {
-            // Fall through to deterministic default reason.
+            parsed = codec.parseObject(raw);
+        } catch (RuntimeException error) {
+            return new RefundInput(null, null, "ask_user JSON 解析失败，请操作员重新提交退款原因（refundReason）。");
         }
-        return "商品运输破损";
+        String reason = stringValue(parsed, "refundReason");
+        if (reason == null || reason.isBlank()) {
+            return new RefundInput(null, null, "退款原因（refundReason）为空，请操作员明确填写后再发起退款。");
+        }
+        String methodRaw = stringValue(parsed, "refundMethod");
+        String method = null;
+        if (methodRaw != null && !methodRaw.isBlank()) {
+            String normalized = methodRaw.strip().toUpperCase(Locale.ROOT);
+            if (!"ORIGINAL_PAYMENT".equals(normalized) && !"STORE_CREDIT".equals(normalized)) {
+                return new RefundInput(
+                        null,
+                        null,
+                        "不支持的退款方式（refundMethod=" + normalized
+                                + "），仅支持 ORIGINAL_PAYMENT 或 STORE_CREDIT。");
+            }
+            method = normalized;
+        }
+        return new RefundInput(reason.strip(), method, null);
+    }
+
+    /**
+     * Validates that the {@code risk-reviewer} subtask completed with a non-empty summary and no
+     * timeout before allowing the flagship workflow to initiate {@code refund_order}.
+     */
+    private RiskReviewResult validateRiskReview(
+            ToolResultMessage delegate, ToolResultMessage waitResult) {
+        if (delegate == null || delegate.isError()) {
+            return RiskReviewResult.blocked("风险审核子任务派生失败，已阻止发起退款并转为人工复核。");
+        }
+        String expectedChildRunId = extractChildRunId(delegate);
+        if (expectedChildRunId == null || expectedChildRunId.isBlank()) {
+            return RiskReviewResult.blocked("缺少风险审核子任务句柄（childRunId），已阻止发起退款。");
+        }
+        if (waitResult == null || waitResult.isError()) {
+            return RiskReviewResult.blocked("风险审核子任务等待失败或未返回结果，已阻止发起退款。");
+        }
+        String raw = textOf(waitResult.content());
+        if (raw == null || !raw.stripLeading().startsWith("{")) {
+            return RiskReviewResult.blocked("wait_subtasks 返回非 JSON 结果，无法核验风险审核结论，已阻止发起退款。");
+        }
+        JsonObject parsed;
+        try {
+            parsed = codec.parseObject(raw);
+        } catch (RuntimeException error) {
+            return RiskReviewResult.blocked("wait_subtasks 结果 JSON 解析失败，无法核验风险审核结论，已阻止发起退款。");
+        }
+        if (!(parsed.get("timedOut") instanceof JsonBoolean timedOut) || timedOut.value()) {
+            return RiskReviewResult.blocked("风险审核子任务（" + expectedChildRunId + "）等待超时，已阻止发起退款。");
+        }
+        JsonArray outcomes = parsed.getArray("outcomes");
+        if (outcomes == null || outcomes.size() == 0) {
+            return RiskReviewResult.blocked("风险审核子任务（" + expectedChildRunId + "）未返回任何审核结果，已阻止发起退款。");
+        }
+        for (JsonValue item : outcomes.values()) {
+            if (!(item instanceof JsonObject outcome)) {
+                continue;
+            }
+            if (!expectedChildRunId.equals(stringValue(outcome, "childRunId"))) {
+                continue;
+            }
+            String state = stringValue(outcome, "state");
+            if (!"COMPLETED".equals(state)) {
+                String error = stringValue(outcome, "errorMessage");
+                String detail = error == null || error.isBlank() ? "" : "：" + error.strip();
+                return RiskReviewResult.blocked(
+                        "风险审核子任务（" + expectedChildRunId + "）未完成，当前状态="
+                                + (state == null ? "UNKNOWN" : state) + detail + "，已阻止发起退款。");
+            }
+            String summary = stringValue(outcome, "summaryText");
+            if (summary == null || summary.isBlank()) {
+                summary = stringValue(outcome, "summary");
+            }
+            if (summary == null || summary.isBlank()) {
+                return RiskReviewResult.blocked(
+                        "风险审核子任务（" + expectedChildRunId + "）缺少审核意见摘要，已阻止发起退款。");
+            }
+            return RiskReviewResult.passed(summary.strip());
+        }
+        return RiskReviewResult.blocked(
+                "wait_subtasks 结果中未找到目标风险审核子任务（" + expectedChildRunId + "），已阻止发起退款。");
+    }
+
+    /** Emits an explicit escalation response when user input or risk review blocks refunding. */
+    private void emitBlockedFlagship(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            String status,
+            String reason,
+            String refundMethod,
+            CancellationToken cancellation) {
+        if (DemoStructuredPayloads.isStructured(request)) {
+            JsonObject payload = DemoStructuredPayloads.blockedOrderAnalysisPayload(
+                    request, status, reason, refundMethod);
+            emitStructuredPayload(accumulator, stream, request, script, payload, reason, cancellation);
+            return;
+        }
+        StringBuilder message = new StringBuilder()
+                .append("## 退款已暂停（未发起 refund_order）\n\n")
+                .append("- **状态**：`").append(status).append("`\n")
+                .append("- **原因**：").append(reason).append('\n');
+        if (refundMethod != null && !refundMethod.isBlank()) {
+            message.append("- **退款方式**：`").append(refundMethod).append("`\n");
+        }
+        message.append("\n请补充所需信息或完成人工风险复核后再重新发起退款审批。\n");
+        emitThinking(accumulator, reason, cancellation);
+        emitText(accumulator, message.toString(), cancellation);
+        complete(accumulator, stream, request, script, StopReason.STOP, message.toString());
+    }
+
+    /** Safely reads a string field without throwing when the JSON type does not match. */
+    private static String stringValue(JsonObject object, String field) {
+        if (object == null) {
+            return null;
+        }
+        return object.get(field) instanceof JsonString text ? text.value() : null;
+    }
+
+    /** Parsed operator supplement from {@code ask_user}. */
+    private record RefundInput(String reason, String method, String error) {
+    }
+
+    /** Outcome of validating {@code risk-reviewer} subtask execution before refunding. */
+    private record RiskReviewResult(boolean passed, String summary, String blockReason) {
+        private static RiskReviewResult passed(String summary) {
+            return new RiskReviewResult(true, summary, null);
+        }
+
+        private static RiskReviewResult blocked(String reason) {
+            return new RiskReviewResult(false, null, reason);
+        }
     }
 
     /** Extracts childSessionId and childRunId from a real delegate_subtask result. */

@@ -460,3 +460,335 @@ test('mergeMessages deduplicates ephemeral streamed compaction cards against per
   assert.equal(compactions[0].compaction?.durationMillis, 1200);
   assert.equal(compactions[1].entryId, 'stream-run-1-system-8');
 });
+
+test('P1-I: consecutive journal replay frames with dual cursor and liveSequence 0 are all accepted', () => {
+  let state = emptyStream('sess-1', 'run-1');
+
+  state = reduceStreamEvent(state, 'turn.started', {
+    cursor: '10:100:0',
+    journalCursor: 10,
+    streamEpoch: '100',
+    liveSequence: 0,
+    sequence: 0,
+    turnIndex: 1,
+  });
+  assert.equal(state.activeTurn, 1);
+  assert.equal(state.lastCursor, '10:100:0');
+
+  state = reduceStreamEvent(state, 'message.start', {
+    cursor: '11:100:0',
+    journalCursor: 11,
+    streamEpoch: '100',
+    liveSequence: 0,
+    sequence: 0,
+    messageType: 'assistant',
+    text: 'first',
+  });
+  assert.equal(state.messages.length, 1);
+  assert.equal(state.messages[0].text, 'first');
+  assert.equal(state.lastCursor, '11:100:0');
+
+  state = reduceStreamEvent(state, 'message.end', {
+    cursor: '12:100:0',
+    journalCursor: 12,
+    streamEpoch: '100',
+    liveSequence: 0,
+    sequence: 0,
+    text: 'first complete',
+  });
+  assert.equal(state.messages[0].text, 'first complete');
+  assert.equal(state.lastCursor, '12:100:0');
+
+  state = reduceStreamEvent(state, 'turn.started', {
+    cursor: '13:100:0',
+    journalCursor: 13,
+    streamEpoch: '100',
+    liveSequence: 0,
+    sequence: 0,
+    turnIndex: 2,
+  });
+  assert.equal(state.activeTurn, 2);
+  assert.equal(state.lastCursor, '13:100:0');
+
+  // Re-delivery of an earlier journal cursor is ignored idempotently.
+  const duplicate = reduceStreamEvent(state, 'turn.started', {
+    cursor: '12:100:0',
+    journalCursor: 12,
+    streamEpoch: '100',
+    liveSequence: 0,
+    sequence: 0,
+    turnIndex: 99,
+  });
+  assert.equal(duplicate, state);
+  assert.equal(duplicate.activeTurn, 2);
+
+  // Real-time-to-replay transition: older live frame at same journal cursor is dropped, newer journal cursor advances.
+  const liveState = reduceStreamEvent(state, 'message.delta', {
+    cursor: '13:100:5',
+    journalCursor: 13,
+    streamEpoch: '100',
+    liveSequence: 5,
+    sequence: 5,
+    deltaType: 'text_delta',
+    delta: ' live',
+  });
+  assert.equal(liveState.lastCursor, '13:100:5');
+  assert.equal(liveState.lastSequence, 5);
+  const staleReplay = reduceStreamEvent(liveState, 'turn.started', {
+    cursor: '13:100:0',
+    journalCursor: 13,
+    streamEpoch: '100',
+    liveSequence: 0,
+    turnIndex: 99,
+  });
+  assert.equal(staleReplay, liveState);
+  const nextJournal = reduceStreamEvent(liveState, 'turn.started', {
+    cursor: '14:100:0',
+    journalCursor: 14,
+    streamEpoch: '100',
+    liveSequence: 0,
+    turnIndex: 3,
+  });
+  assert.equal(nextJournal.activeTurn, 3);
+  assert.equal(nextJournal.lastCursor, '14:100:0');
+  assert.equal(nextJournal.lastSequence, 5);
+});
+
+test('P2-E: all 4 CompactionStatus outcomes clear isCompacting and only APPLIED emits a compaction card', () => {
+  for (const status of ['SKIPPED', 'FAILED', 'CANCELLED'] as const) {
+    let state = emptyStream('sess-1', 'run-1');
+    state = reduceStreamEvent(state, 'context.compaction_started', {
+      sequence: 1,
+      streamEpoch: 'epoch-1',
+      trigger: 'auto',
+      tokensBefore: 80000,
+    });
+    assert.equal(state.isCompacting, true);
+
+    state = reduceStreamEvent(state, 'context.compaction_ended', {
+      sequence: 2,
+      streamEpoch: 'epoch-1',
+      outcome: status,
+      reason: `status=${status}`,
+    });
+    assert.equal(state.isCompacting, false, `${status} via compaction_ended must clear isCompacting`);
+    assert.equal(state.messages.length, 0, `${status} must not emit a compaction card`);
+
+    // Normalized event names also clear isCompacting without adding a card.
+    const normalizedName = `context.compaction_${status.toLowerCase()}`;
+    state = reduceStreamEvent(state, 'context.compaction_started', {
+      sequence: 3,
+      streamEpoch: 'epoch-1',
+      trigger: 'manual',
+    });
+    assert.equal(state.isCompacting, true);
+    state = reduceStreamEvent(state, normalizedName, {
+      sequence: 4,
+      streamEpoch: 'epoch-1',
+      outcome: status,
+    });
+    assert.equal(state.isCompacting, false, `${normalizedName} must clear isCompacting`);
+    assert.equal(state.messages.length, 0);
+  }
+
+  let applied = reduceStreamEvent(emptyStream('sess-1', 'run-1'), 'context.compaction_started', {
+    sequence: 1,
+    streamEpoch: 'epoch-1',
+    trigger: 'auto',
+  });
+  applied = reduceStreamEvent(applied, 'context.compaction_ended', {
+    sequence: 2,
+    streamEpoch: 'epoch-1',
+    outcome: 'APPLIED',
+    firstKeptEntryId: 'entry-k',
+    summary: 'summary',
+    tokensBefore: 90000,
+    tokensAfter: 30000,
+  });
+  assert.equal(applied.isCompacting, false);
+  assert.equal(applied.messages.length, 1);
+  assert.equal(applied.messages[0].role, 'compaction');
+});
+
+test('suspension.opened for INPUT patches existing ask_user tool call in place without duplicating', () => {
+  let state = emptyStream('sess-1', 'run-1');
+  state = reduceStreamEvent(state, 'message.start', {
+    sequence: 1,
+    streamEpoch: 'epoch-1',
+    messageType: 'assistant',
+  });
+  state = reduceStreamEvent(state, 'tool.started', {
+    sequence: 2,
+    streamEpoch: 'epoch-1',
+    toolCallId: 'demo-2-ask_user',
+    toolName: 'ask_user',
+  });
+  state = reduceStreamEvent(state, 'suspension.opened', {
+    sequence: 3,
+    streamEpoch: 'epoch-1',
+    suspension: {
+      batchId: 'batch-1',
+      runId: 'run-1',
+      revision: 0,
+      state: 'OPEN',
+      createdAt: '2026-12-22T00:00:00Z',
+      serverTime: '2026-12-22T00:00:00Z',
+      items: [
+        {
+          itemId: 'batch-1:s0',
+          callIndex: 0,
+          intentId: 'batch-1:0',
+          kind: 'INPUT',
+          state: 'PENDING',
+          expiresAt: '2026-12-23T00:00:00Z',
+          input: { title: '待补充退款信息', description: '请填写', schema: {} },
+        },
+      ],
+    },
+  });
+  const calls = state.messages[0]?.toolCalls ?? [];
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, 'demo-2-ask_user');
+  assert.equal(calls[0].status, 'awaiting_input');
+  assert.equal(calls[0].progress, '待补充退款信息');
+  assert.equal(calls[0].intentId, 'batch-1:0');
+});
+
+test('suspension.opened for multiple INPUT items binds distinct ask_user calls without overwriting', () => {
+  let state = emptyStream('sess-1', 'run-1');
+  state = reduceStreamEvent(state, 'message.start', {
+    sequence: 1,
+    streamEpoch: 'epoch-1',
+    messageType: 'assistant',
+  });
+  state = reduceStreamEvent(state, 'tool.started', {
+    sequence: 2,
+    streamEpoch: 'epoch-1',
+    toolCallId: 'real0',
+    toolName: 'ask_user',
+  });
+  state = reduceStreamEvent(state, 'tool.started', {
+    sequence: 3,
+    streamEpoch: 'epoch-1',
+    toolCallId: 'real1',
+    toolName: 'ask_user',
+  });
+  state = reduceStreamEvent(state, 'suspension.opened', {
+    sequence: 4,
+    streamEpoch: 'epoch-1',
+    suspension: {
+      batchId: 'b',
+      runId: 'run-1',
+      revision: 0,
+      state: 'OPEN',
+      createdAt: '2026-12-22T00:00:00Z',
+      serverTime: '2026-12-22T00:00:00Z',
+      items: [
+        {
+          itemId: 'b:s0',
+          callIndex: 0,
+          intentId: 'b:0',
+          kind: 'INPUT',
+          state: 'PENDING',
+          expiresAt: '2026-12-23T00:00:00Z',
+          input: { title: 'Input 0', description: 'first', schema: {} },
+        },
+        {
+          itemId: 'b:s1',
+          callIndex: 1,
+          intentId: 'b:1',
+          kind: 'INPUT',
+          state: 'PENDING',
+          expiresAt: '2026-12-23T00:00:00Z',
+          input: { title: 'Input 1', description: 'second', schema: {} },
+        },
+      ],
+    },
+  });
+  const calls = state.messages[0]?.toolCalls ?? [];
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].id, 'real0');
+  assert.equal(calls[0].intentId, 'b:0');
+  assert.equal(calls[0].progress, 'Input 0');
+  assert.equal(calls[0].status, 'awaiting_input');
+  assert.equal(calls[1].id, 'real1');
+  assert.equal(calls[1].intentId, 'b:1');
+  assert.equal(calls[1].progress, 'Input 1');
+  assert.equal(calls[1].status, 'awaiting_input');
+});
+
+test('mergeMessages preserves legitimate repeated draft prompt after an assistant reply', () => {
+  const persisted: ChatMessage[] = [
+    {
+      entryId: 'old',
+      parentId: null,
+      type: 'message',
+      role: 'user',
+      text: '订单退款分析 ORD-20261221-1024',
+      createdAt: '2026-12-22T00:00:00Z',
+    },
+    {
+      entryId: 'reply',
+      parentId: 'old',
+      type: 'message',
+      role: 'assistant',
+      text: '上次分析已完成',
+      createdAt: '2026-12-22T00:00:01Z',
+    },
+  ];
+  const drafts: ChatMessage[] = [
+    {
+      entryId: 'local-new',
+      parentId: null,
+      type: 'message',
+      role: 'user',
+      text: '订单退款分析 ORD-20261221-1024',
+      createdAt: '2026-12-22T00:00:05Z',
+      pending: true,
+    },
+  ];
+  const merged = mergeMessages(persisted, drafts, []);
+  assert.deepEqual(merged.map((m) => m.entryId), ['old', 'reply', 'local-new']);
+});
+
+test('mergeMessages deduplicates stale local user message in streamed when persisted run has matching user and assistant turns', () => {
+  const persisted: ChatMessage[] = [
+    {
+      entryId: 'ent-u1',
+      parentId: null,
+      type: 'message',
+      role: 'user',
+      text: '订单退款分析 ORD-20261221-1024',
+      createdAt: '2026-12-22T00:00:00Z',
+    },
+    {
+      entryId: 'ent-a1',
+      parentId: 'ent-u1',
+      type: 'message',
+      role: 'assistant',
+      text: '正在分析',
+      createdAt: '2026-12-22T00:00:01Z',
+    },
+  ];
+  const streamed: ChatMessage[] = [
+    {
+      entryId: 'local-1797939877',
+      parentId: null,
+      type: 'message',
+      role: 'user',
+      text: '订单退款分析 ORD-20261221-1024',
+      createdAt: '2026-12-22T00:00:00Z',
+      pending: true,
+    },
+    {
+      entryId: 'stream-run-1-assistant-1',
+      parentId: null,
+      type: 'message',
+      role: 'assistant',
+      text: '继续输出',
+      createdAt: '2026-12-22T00:00:02Z',
+    },
+  ];
+  const merged = mergeMessages(persisted, [], streamed);
+  assert.deepEqual(merged.map((m) => m.entryId), ['ent-u1', 'ent-a1', 'stream-run-1-assistant-1']);
+});

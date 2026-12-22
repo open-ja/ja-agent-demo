@@ -6,14 +6,15 @@ import {
   compactionSkipMessage,
   formatTokensCompact,
 } from '../lib/contextBudget';
+import { isSubscribableRunState } from '../lib/runInteractionState.ts';
 import { createOperationKey, storageGet, storageSet } from '../lib/utils';
 import type { SessionContextUsage, SessionDetail, SessionSummary, SessionTree } from '../types';
 import { useToast } from '../components/ui/ToastProvider';
 import { GenerationGuard, mergeDetailIntoSummary } from './catalogGuards.ts';
 
 interface CatalogOptions {
-  /** streamEpoch is forwarded so recovery never drops the authoritative SSE epoch (P1-03). */
-  onActiveRun: (sessionId: string, runId: string, streamEpoch?: string | null) => void;
+  /** streamEpoch and runState are forwarded so recovery guards epoch and non-subscribable states. */
+  onActiveRun: (sessionId: string, runId: string, streamEpoch?: string | null, runState?: string | null) => void;
   getActiveRun: (sessionId: string) => string | null;
   onClearStream: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
@@ -34,6 +35,7 @@ function normalizeDetail(detail: SessionDetail): SessionDetail {
     ...detail,
     activeRunId: detail.activeRunId ?? null,
     suspendedRunId: detail.suspendedRunId ?? null,
+    latestRunId: detail.latestRunId ?? null,
     runState: detail.runState ?? null,
     pendingApproval: detail.pendingApproval ?? null,
     streamEpoch: detail.streamEpoch ?? null,
@@ -165,10 +167,19 @@ export function useSessionCatalog(options: CatalogOptions) {
         });
         return changed ? next : current;
       });
-      // SUSPENDED sessions release the execution slot; only an active non-suspended run opens SSE.
-      if (normalized.activeRunId && !normalized.suspendedRunId) {
+      // Only genuinely subscribable active runs may auto-open SSE; OUTCOME_UNKNOWN/SUSPENDED stay parked.
+      if (
+        normalized.activeRunId
+        && !normalized.suspendedRunId
+        && isSubscribableRunState(normalized.runState)
+      ) {
         // P1-03: forward detail.streamEpoch — dropping it would reuse a stale-epoch cursor.
-        optionsRef.current.onActiveRun(sessionId, normalized.activeRunId, normalized.streamEpoch ?? null);
+        optionsRef.current.onActiveRun(
+          sessionId,
+          normalized.activeRunId,
+          normalized.streamEpoch ?? null,
+          normalized.runState ?? null,
+        );
       }
       return true;
     } catch (error) {

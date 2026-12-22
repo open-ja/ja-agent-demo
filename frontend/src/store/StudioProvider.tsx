@@ -8,6 +8,8 @@ import {
 import { emptyStream, mergeMessages, reduceStreamEvent } from '../lib/stream';
 import { createAcceptedRunSnapshot, reduceRunEvent } from './runReducer.ts';
 import { normalizeDualCursor } from '../lib/dualCursor.ts';
+import { deriveRunInteractionState, isSubscribableRunState } from '../lib/runInteractionState.ts';
+import type { RunInteractionState } from '../lib/runInteractionState.ts';
 import { compactionSavedPercent, formatTokensCompact, mergeContextUsagePayload } from '../lib/contextBudget';
 import { matchOperationKey } from '../lib/operationRecovery.ts';
 import { submissionFingerprint } from '../lib/attachmentFingerprint.ts';
@@ -130,6 +132,7 @@ export interface StudioContextValue {
   streamGap: boolean;
   isRunning: boolean;
   isWaitingApproval: boolean;
+  interactionState: RunInteractionState;
   pendingApproval: ApprovalBatch | null;
   connection: ConnectionState;
   streamError: string | null;
@@ -191,6 +194,7 @@ function normalizeSessionDetail(detail: SessionDetail): SessionDetail {
     ...detail,
     activeRunId: detail.activeRunId ?? null,
     suspendedRunId: detail.suspendedRunId ?? null,
+    latestRunId: detail.latestRunId ?? null,
     runState: detail.runState ?? null,
     pendingApproval: detail.pendingApproval ?? null,
     streamEpoch: detail.streamEpoch ?? null,
@@ -219,6 +223,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const runContractsRef = useRef<Record<string, string>>({});
   /** Per-session approval fetch generations; stale responses are dropped (P1-06). */
   const approvalGuardRef = useRef(new SessionGenerationGuard());
+  /** Per-session RunSnapshot fetch generations; prevents stale async responses from overwriting newer runs. */
+  const runSnapshotGuardRef = useRef(new SessionGenerationGuard());
   /** Per-session title revision counter; guards optimistic title rollback against manual renames (Fix 2). */
   const titleRevisionRef = useRef<Map<string, number>>(new Map());
   /** Monotonic per-session draft revisions; guards text settlement against newer edits (P1-05). */
@@ -254,8 +260,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   sessionOutputSelectionsRef.current = sessionOutputSelections;
 
   const catalog = useSessionCatalog({
-    // P1-03: forward the authoritative detail epoch into the stream manager on recovery.
-    onActiveRun: (sessionId, runId, streamEpoch) => ensureStream(sessionId, runId, { streamEpoch: streamEpoch ?? null }),
+    // P1-03 + P1-J: forward authoritative epoch and guard against non-subscribable states.
+    onActiveRun: (sessionId, runId, streamEpoch, runState) => {
+      if (runState !== undefined && !isSubscribableRunState(runState)) return;
+      const effectiveState = runState
+        ?? runSnapshotsRef.current[sessionId]?.state
+        ?? detailsRef.current[sessionId]?.runState
+        ?? sessionsRef.current.find((s) => s.sessionId === sessionId)?.runState;
+      if (!isSubscribableRunState(effectiveState)) return;
+      ensureStream(sessionId, runId, { streamEpoch: streamEpoch ?? null });
+    },
     getActiveRun: blockingRunForSession,
     onClearStream: clearSessionStream,
     onDeleteSession: handleDeletedSession,
@@ -410,6 +424,20 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       sessionOutputSelectionsRef.current = nextOutput;
       setSessionOutputSelections(nextOutput);
     }
+    if (sessionId in sessionProfilesRef.current) {
+      const nextProfiles = { ...sessionProfilesRef.current };
+      delete nextProfiles[sessionId];
+      sessionProfilesRef.current = nextProfiles;
+      setSessionProfiles(nextProfiles);
+    }
+    runSnapshotGuardRef.current.invalidate(sessionId);
+    setRunSnapshots((current) => {
+      if (!(sessionId in current)) return current;
+      const next = { ...current };
+      delete next[sessionId];
+      runSnapshotsRef.current = next;
+      return next;
+    });
     setDrafts((current) => {
       if (!(sessionId in current)) return current;
       const next = { ...current };
@@ -519,7 +547,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
     const activeMatch = detail.activeRunId === stream.runId;
     const suspendedMatch = detail.suspendedRunId === stream.runId;
-    if (activeMatch && !detail.suspendedRunId) {
+    if (activeMatch && !detail.suspendedRunId && isSubscribableRunState(detail.runState)) {
       ensureStream(sessionId, stream.runId, {
         streamEpoch: detailEpoch ?? stream.streamEpoch,
         allowResume: true,
@@ -670,31 +698,71 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    if (normalizedEvent === 'outcome.unknown' || normalizedEvent === 'outcome.resolved' || normalizedEvent === 'tool.outcome_unknown') {
+    if (
+      normalizedEvent === 'outcome.unknown'
+      || normalizedEvent === 'outcome.resolved'
+      || normalizedEvent === 'tool.outcome_unknown'
+      || normalizedEvent === 'tool.outcome_resolved'
+      || normalizedEvent === 'run.outcome_unknown'
+    ) {
       void refreshRunSnapshot(sessionId, runId);
       void catalog.loadSession(sessionId, false, true);
+    } else if (event.requiresSnapshotResync) {
+      void refreshRunSnapshot(sessionId, runId);
     }
     if (normalizedEvent === 'context.usage_updated') {
       const nextUsage = mergeContextUsagePayload(event, catalog.contextUsagesRef.current[sessionId]);
       catalog.applyContextUsageUpdate(sessionId, nextUsage);
     }
-    if (normalizedEvent === 'context.compacted' || normalizedEvent === 'context.compaction_ended') {
-      const before = Number(event.tokensBefore ?? 0);
-      const after = Number(event.tokensAfter ?? 0);
-      const savedPct = compactionSavedPercent(before, after);
-      const delta = before > 0 ? `${formatTokensCompact(before)} → ${formatTokensCompact(after)} tokens` : '';
-      const pct = savedPct > 0 ? `（节省 ${savedPct}%）` : '';
-      pushToast({
-        variant: 'success',
-        title: '上下文已自动压缩',
-        description: delta ? `${delta}${pct}` : '已保留关键上下文与近期对话',
-      });
-      void catalog.loadContextUsage(sessionId, true);
-      void catalog.loadTree(sessionId, false, true);
-    }
-    if (normalizedEvent === 'context.compaction_failed') {
-      const reason = typeof event.reason === 'string' && event.reason.trim() ? event.reason.trim() : '将沿用当前历史继续执行';
-      pushToast({ variant: 'info', title: '上下文压缩未完成', description: reason });
+    if (
+      normalizedEvent === 'context.compacted'
+      || normalizedEvent === 'context.compaction_ended'
+      || normalizedEvent === 'context.compaction_skipped'
+      || normalizedEvent === 'context.compaction_failed'
+      || normalizedEvent === 'context.compaction_cancelled'
+    ) {
+      const rawStatus = typeof event.outcome === 'string' && event.outcome.trim()
+        ? event.outcome.trim().toUpperCase()
+        : normalizedEvent === 'context.compaction_skipped'
+          ? 'SKIPPED'
+          : normalizedEvent === 'context.compaction_failed'
+            ? 'FAILED'
+            : normalizedEvent === 'context.compaction_cancelled'
+              ? 'CANCELLED'
+              : 'APPLIED';
+      const reason = typeof event.reason === 'string' && event.reason.trim() ? event.reason.trim() : '';
+      if (rawStatus === 'APPLIED') {
+        const before = Number(event.tokensBefore ?? 0);
+        const after = Number(event.tokensAfter ?? 0);
+        const savedPct = compactionSavedPercent(before, after);
+        const delta = before > 0 ? `${formatTokensCompact(before)} → ${formatTokensCompact(after)} tokens` : '';
+        const pct = savedPct > 0 ? `（节省 ${savedPct}%）` : '';
+        pushToast({
+          variant: 'success',
+          title: '上下文已自动压缩',
+          description: delta ? `${delta}${pct}` : '已保留关键上下文与近期对话',
+        });
+        void catalog.loadContextUsage(sessionId, true);
+        void catalog.loadTree(sessionId, false, true);
+      } else if (rawStatus === 'SKIPPED') {
+        pushToast({
+          variant: 'info',
+          title: '已跳过上下文压缩',
+          description: reason || '当前上下文无需压缩，将继续沿用现有历史',
+        });
+      } else if (rawStatus === 'CANCELLED') {
+        pushToast({
+          variant: 'info',
+          title: '上下文压缩已取消',
+          description: reason || '本次压缩在完成前已取消，将沿用当前历史继续执行',
+        });
+      } else if (rawStatus === 'FAILED') {
+        pushToast({
+          variant: 'error',
+          title: '上下文压缩失败',
+          description: reason || '摘要生成失败，将沿用当前历史继续执行',
+        });
+      }
     }
     if (
       normalizedEvent === 'child.started'
@@ -713,46 +781,156 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  /** Fetches the authoritative Ja 1.0.0 RunSnapshot and converges local stream state. */
-  async function refreshRunSnapshot(sessionIdParam?: string, runIdParam?: string): Promise<RunSnapshot | null> {
-    const sessionId = sessionIdParam ?? selectedSessionIdRef.current;
-    if (!sessionId) return null;
-    const runs = currentRunIdsForSession(sessionId);
-    const runId = runIdParam ?? runs.active ?? runs.suspended ?? runSnapshotsRef.current[sessionId]?.runId ?? null;
-    if (!runId) return null;
-    try {
-      const snapshot = await api.getRun(sessionId, runId);
-      if (!mountedRef.current || !snapshot) return null;
-      const normalizedCursor = normalizeDualCursor(snapshot.lastCursor, snapshot.streamEpoch);
-      const normalizedSnapshot: RunSnapshot = { ...snapshot, lastCursor: normalizedCursor };
-      setRunSnapshots((current) => {
-        const next = { ...current, [sessionId]: normalizedSnapshot };
-        runSnapshotsRef.current = next;
-        return next;
-      });
-      commitStreams((current) => {
-        const stream = current[sessionId];
-        if (!stream || stream.runId !== runId) return current;
+  function hasOpenBlockingSuspension(suspension: SuspensionBatch | null | undefined): boolean {
+    if (!suspension?.items?.length) return false;
+    return suspension.items.some((item) => {
+      const s = (item.state ?? '').trim().toUpperCase();
+      return s === 'PENDING' || s === 'WAITING' || s === 'OPEN';
+    });
+  }
+
+  /**
+   * Single authoritative reconciliation entry point for RunSnapshot updates coming from REST
+   * (`GET /runs/{rid}`, `resolveUnknownOutcome`, `submitSuspensionItem`).
+   * Ensures `runSnapshots`, `streams`, `details`, `sessions`, and SSE lifecycle always agree.
+   */
+  function applyAuthoritativeSnapshot(
+    sessionId: string,
+    snapshot: RunSnapshot,
+    options?: { syncStreamState?: boolean },
+  ): RunSnapshot {
+    const normalizedCursor = normalizeDualCursor(snapshot.lastCursor, snapshot.streamEpoch);
+    const normalizedSnapshot: RunSnapshot = {
+      ...snapshot,
+      lastCursor: normalizedCursor,
+      unknownOutcomes: Array.isArray(snapshot.unknownOutcomes) ? snapshot.unknownOutcomes : [],
+      loopGuardNotices: Array.isArray(snapshot.loopGuardNotices) ? snapshot.loopGuardNotices : [],
+      children: Array.isArray(snapshot.children) ? snapshot.children : [],
+    };
+    const stateUpper = (normalizedSnapshot.state ?? '').trim().toUpperCase();
+    const isTerminalState = stateUpper === 'COMPLETED' || stateUpper === 'FAILED' || stateUpper === 'CANCELLED';
+    const isOutcomeUnknown = stateUpper === 'OUTCOME_UNKNOWN';
+    const isSuspended = stateUpper === 'SUSPENDED';
+    const isRunningState = stateUpper === 'RUNNING' || stateUpper === 'ACCEPTED' || stateUpper === 'RESUME_REQUESTED';
+
+    setRunSnapshots((current) => {
+      const next = { ...current, [sessionId]: normalizedSnapshot };
+      runSnapshotsRef.current = next;
+      return next;
+    });
+
+    commitStreams((current) => {
+      const stream = current[sessionId];
+      if (!stream || stream.runId !== normalizedSnapshot.runId) return current;
+      const nextConnection: ConnectionState = isTerminalState || isOutcomeUnknown || isSuspended
+        ? 'closed'
+        : isRunningState && options?.syncStreamState
+          ? 'connecting'
+          : stream.connection;
+      return {
+        ...current,
+        [sessionId]: {
+          ...stream,
+          streamGap: false,
+          ...(normalizedCursor ? { lastCursor: normalizedCursor } : {}),
+          budget: normalizedSnapshot.budget ?? null,
+          suspension: isTerminalState ? null : (normalizedSnapshot.suspension ?? null),
+          unknownOutcomes: normalizedSnapshot.unknownOutcomes,
+          loopGuardNotices: normalizedSnapshot.loopGuardNotices,
+          phase: normalizedSnapshot.phase ?? stream.phase ?? null,
+          activeTurn: normalizedSnapshot.activeTurn ?? stream.activeTurn ?? 0,
+          revision: normalizedSnapshot.revision ?? stream.revision ?? 0,
+          ...(options?.syncStreamState ? {
+            terminal: isTerminalState,
+            suspended: isOutcomeUnknown || isSuspended,
+            connection: nextConnection,
+            ...(isRunningState ? { error: null } : {}),
+          } : {}),
+        },
+      };
+    });
+
+    if (normalizedSnapshot.contextUsage) {
+      catalog.applyContextUsageUpdate(sessionId, normalizedSnapshot.contextUsage);
+    }
+
+    if (options?.syncStreamState) {
+      const nextActiveRunId = isRunningState ? normalizedSnapshot.runId : null;
+      const nextSuspendedRunId = (isSuspended || isOutcomeUnknown) ? normalizedSnapshot.runId : null;
+      const openPendingCount = normalizedSnapshot.suspension
+        ? normalizedSnapshot.suspension.items.filter((item) => {
+          const s = (item.state ?? '').trim().toUpperCase();
+          return s === 'PENDING' || s === 'WAITING' || s === 'OPEN';
+        }).length
+        : 0;
+      catalog.setDetails((current) => {
+        const detail = current[sessionId];
+        if (!detail) return current;
         return {
           ...current,
           [sessionId]: {
-            ...stream,
-            streamGap: false,
-            ...(normalizedCursor ? { lastCursor: normalizedCursor } : {}),
-            budget: normalizedSnapshot.budget ?? stream.budget ?? null,
-            suspension: normalizedSnapshot.suspension ?? null,
-            unknownOutcomes: normalizedSnapshot.unknownOutcomes ?? [],
-            loopGuardNotices: normalizedSnapshot.loopGuardNotices ?? [],
-            phase: normalizedSnapshot.phase ?? stream.phase ?? null,
-            activeTurn: normalizedSnapshot.activeTurn ?? stream.activeTurn ?? 0,
-            revision: normalizedSnapshot.revision ?? stream.revision ?? 0,
+            ...detail,
+            activeRunId: nextActiveRunId,
+            suspendedRunId: nextSuspendedRunId,
+            latestRunId: normalizedSnapshot.runId,
+            runState: normalizedSnapshot.state,
+            ...(isTerminalState || isRunningState ? { pendingApproval: null } : {}),
           },
         };
       });
-      if (normalizedSnapshot.contextUsage) {
-        catalog.applyContextUsageUpdate(sessionId, normalizedSnapshot.contextUsage);
+      catalog.setSessions((current) => current.map((session) => session.sessionId === sessionId
+        ? {
+          ...session,
+          activeRunId: nextActiveRunId,
+          suspendedRunId: nextSuspendedRunId,
+          runState: normalizedSnapshot.state,
+          pendingApprovalCount: isTerminalState || isRunningState ? 0 : openPendingCount,
+        }
+        : session));
+
+      if (isTerminalState) {
+        getRunManager().closeRun(normalizedSnapshot.runId);
+      } else if (isOutcomeUnknown || isSuspended) {
+        getRunManager().parkRun(sessionId, normalizedSnapshot.runId);
+      } else if (isRunningState && normalizedSnapshot.unknownOutcomes.length === 0 && !hasOpenBlockingSuspension(normalizedSnapshot.suspension)) {
+        markRunResumed(sessionId, normalizedSnapshot.runId, normalizedSnapshot.state, normalizedSnapshot.streamEpoch ?? null);
       }
-      return normalizedSnapshot;
+    }
+
+    return normalizedSnapshot;
+  }
+
+  /** Fetches the authoritative Ja 1.0.0 RunSnapshot with per-session generation & runId guards. */
+  async function refreshRunSnapshot(
+    sessionIdParam?: string,
+    runIdParam?: string,
+    options?: { syncStreamState?: boolean },
+  ): Promise<RunSnapshot | null> {
+    const sessionId = sessionIdParam ?? selectedSessionIdRef.current;
+    if (!sessionId) return null;
+    const detail = detailsRef.current[sessionId];
+    const runs = currentRunIdsForSession(sessionId);
+    const runId = runIdParam
+      ?? runs.active
+      ?? runs.suspended
+      ?? detail?.latestRunId
+      ?? runSnapshotsRef.current[sessionId]?.runId
+      ?? null;
+    if (!runId) return null;
+    const seq = runSnapshotGuardRef.current.begin(sessionId);
+    try {
+      const snapshot = await api.getRun(sessionId, runId);
+      if (!mountedRef.current || !snapshot) return null;
+      if (runSnapshotGuardRef.current.isStale(sessionId, seq)) return null;
+      // Guard against a late response from an older run overriding a newer run currently shown.
+      const currentTarget = detailsRef.current[sessionId]?.activeRunId
+        ?? detailsRef.current[sessionId]?.suspendedRunId
+        ?? detailsRef.current[sessionId]?.latestRunId
+        ?? null;
+      if (currentTarget && runIdParam && currentTarget !== runId && runSnapshotsRef.current[sessionId]?.runId === currentTarget) {
+        return null;
+      }
+      return applyAuthoritativeSnapshot(sessionId, snapshot, options);
     } catch {
       return null;
     }
@@ -767,8 +945,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       refreshRunSnapshot(sessionId),
     ]);
     const runs = currentRunIdsForSession(sessionId);
-    if (runs.active && !runs.suspended) {
-      const snap = runSnapshotsRef.current[sessionId];
+    const snap = runSnapshotsRef.current[sessionId];
+    const activeState = snap?.runId === runs.active
+      ? snap.state
+      : (detailsRef.current[sessionId]?.runState ?? sessionsRef.current.find((s) => s.sessionId === sessionId)?.runState);
+    if (runs.active && !runs.suspended && isSubscribableRunState(activeState)) {
       getRunManager().resume(
         sessionId,
         runs.active,
@@ -797,6 +978,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         },
         onUnrecoverable: (info, error) => { void handleUnrecoverable(info, error); },
         onSuspended: (sessionId, runId) => { void handleRunSuspended(sessionId, runId); },
+        onOutcomeUnknown: (sessionId, runId) => { void handleRunOutcomeUnknown(sessionId, runId); },
         onEpochChange: (info) => {
           void refreshSessionSnapshot(info.sessionId);
           void refreshRunSnapshot(info.sessionId, info.runId);
@@ -815,6 +997,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     runId: string,
     options?: { streamEpoch?: string | null; allowResume?: boolean },
   ): void {
+    const knownSnapshot = runSnapshotsRef.current[sessionId];
+    if (knownSnapshot?.runId === runId && !isSubscribableRunState(knownSnapshot.state)) return;
+    const knownDetail = detailsRef.current[sessionId];
+    if (
+      knownDetail?.latestRunId === runId
+      && knownDetail.runState
+      && !isSubscribableRunState(knownDetail.runState)
+    ) {
+      return;
+    }
     const existing = streamsRef.current[sessionId];
     if (existing?.runId === runId && existing.terminal) return;
     if (existing && !existing.terminal && existing.runId === runId && !existing.suspended) {
@@ -844,6 +1036,30 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     });
   }
 
+  /**
+   * Clears ephemeral streamed messages once durable history has been refreshed for a parked run,
+   * preserving dual-cursor, epoch, budget, and suspension state so resuming never duplicates cards.
+   */
+  function clearParkedStreamMessages(sessionId: string, runId: string, force = false): void {
+    const persistedCount = detailsRef.current[sessionId]?.messages?.length ?? 0;
+    if (persistedCount === 0) return;
+    commitStreams((current) => {
+      const stream = current[sessionId];
+      if (!stream || stream.runId !== runId || stream.messages.length === 0) return current;
+      const snapState = (runSnapshotsRef.current[sessionId]?.state ?? '').trim().toUpperCase();
+      const parked = stream.suspended || snapState === 'SUSPENDED' || snapState === 'OUTCOME_UNKNOWN';
+      if (!force && !parked) return current;
+      return {
+        ...current,
+        [sessionId]: {
+          ...stream,
+          messages: [],
+          currentMessageId: null,
+        },
+      };
+    });
+  }
+
   async function handleRunSuspended(sessionId: string, runId: string): Promise<void> {
     catalog.setDetails((current) => {
       const detail = current[sessionId];
@@ -861,11 +1077,53 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       if (session.suspendedRunId === runId && session.activeRunId === nextActive && session.runState === 'SUSPENDED') return session;
       return { ...session, activeRunId: nextActive, suspendedRunId: runId, runState: 'SUSPENDED' };
     }));
-    await refreshSessionSnapshot(sessionId);
+    await Promise.all([
+      refreshRunSnapshot(sessionId, runId, { syncStreamState: true }),
+      refreshSessionSnapshot(sessionId),
+    ]);
     if (!mountedRef.current) return;
+    clearParkedStreamMessages(sessionId, runId);
     const detail = detailsRef.current[sessionId];
     if (detail?.pendingApproval || streamsRef.current[sessionId]?.pendingApproval) {
       pushToast({ variant: 'info', title: '等待你的审批', description: '运行已暂停，请在消息流的审批卡片中处理' });
+    }
+  }
+
+  async function handleRunOutcomeUnknown(sessionId: string, runId: string): Promise<void> {
+    catalog.setDetails((current) => {
+      const detail = current[sessionId];
+      if (!detail) return current;
+      const nextActive = detail.activeRunId === runId ? null : detail.activeRunId;
+      return {
+        ...current,
+        [sessionId]: { ...detail, activeRunId: nextActive, suspendedRunId: runId, runState: 'OUTCOME_UNKNOWN' },
+      };
+    });
+    catalog.setSessions((current) => current.map((session) => {
+      if (session.sessionId !== sessionId) return session;
+      const nextActive = session.activeRunId === runId ? null : session.activeRunId;
+      return { ...session, activeRunId: nextActive, suspendedRunId: runId, runState: 'OUTCOME_UNKNOWN' };
+    }));
+    const [firstSnapshot] = await Promise.all([
+      refreshRunSnapshot(sessionId, runId, { syncStreamState: true }),
+      catalog.loadSession(sessionId, false, true),
+    ]);
+    if (mountedRef.current) clearParkedStreamMessages(sessionId, runId);
+    let snapshot = firstSnapshot;
+    // The tool.outcome_unknown frame can arrive before AdvancePhase persists OUTCOME_UNKNOWN.
+    // Bounded retry (max 2 attempts, ~250ms apart) converges the drawer onto the final snapshot & revision.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (!mountedRef.current) return;
+      const stateUpper = (snapshot?.state ?? '').trim().toUpperCase();
+      if (!snapshot || stateUpper !== 'RUNNING') break;
+      await new Promise<void>((resolve) => { window.setTimeout(resolve, 250); });
+      if (!mountedRef.current) return;
+      const [retried] = await Promise.all([
+        refreshRunSnapshot(sessionId, runId, { syncStreamState: true }),
+        catalog.loadSession(sessionId, false, true),
+      ]);
+      if (mountedRef.current) clearParkedStreamMessages(sessionId, runId);
+      snapshot = retried;
     }
   }
 
@@ -882,6 +1140,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       return detail?.activeRunId === runId ? { ...current, [sessionId]: { ...detail, activeRunId: null } } : current;
     });
     const loaded = await catalog.loadSession(sessionId, false, true);
+    const snapshotTargetRunId = detailsRef.current[sessionId]?.activeRunId
+      ?? detailsRef.current[sessionId]?.suspendedRunId
+      ?? detailsRef.current[sessionId]?.latestRunId
+      ?? runId;
     // P1-02: the backend durably populates `message.structuredOutput` on the exact finalEntryId.
     // Live enrichment is only a fallback for backends that have not yet projected it, and it
     // attaches ONLY on an exact finalEntryId match — positional "last assistant" guessing was
@@ -920,6 +1182,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       catalog.loadSessions(false, true),
       catalog.loadContextUsage(sessionId, true),
       refreshSessionApprovals(sessionId),
+      refreshRunSnapshot(sessionId, snapshotTargetRunId),
     ]);
     if (!mountedRef.current) return;
     catalog.setSessions((current) => current.map((session) => session.sessionId === sessionId && session.activeRunId === runId
@@ -1003,6 +1266,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     if (next === sessionOutputSelectionsRef.current) return;
     sessionOutputSelectionsRef.current = next;
     setSessionOutputSelections(next);
+  }
+
+  /** Moves the profile selection when the first submission pre-creates its session. */
+  function transferSessionProfile(fromSessionId: string | null, toSessionId: string): void {
+    const fromKey = draftStorageKey(fromSessionId);
+    const toKey = draftStorageKey(toSessionId);
+    if (fromKey === toKey) return;
+    if (!(fromKey in sessionProfilesRef.current)) return;
+    const next = { ...sessionProfilesRef.current, [toKey]: sessionProfilesRef.current[fromKey] };
+    delete next[fromKey];
+    sessionProfilesRef.current = next;
+    setSessionProfiles(next);
   }
 
   /** Reads the output-contract selection for a specific session bucket (used by submit). */
@@ -1113,6 +1388,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       transferSessionDraftText(sessionIdBefore, newSessionId);
       // P2: move the output-contract selection into the new session bucket too.
       moveSessionOutputSelection(sessionIdBefore, newSessionId);
+      // P2-06: migrate the pre-session profile selection to the newly created session.
+      transferSessionProfile(sessionIdBefore, newSessionId);
     }
     const effectiveTarget = targetSessionId;
 
@@ -1151,9 +1428,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     const strategy = contractId
       ? rawStrategy && rawStrategy.trim() ? rawStrategy.trim().toUpperCase() : 'AUTO'
       : undefined;
-    // 10.6: content-based fingerprint. Returns null when any file is unreadable — in that case
-    // we MUST NOT reuse a retry operationKey (no metadata-only fallback).
-    const fingerprint = await submissionFingerprint(normalized, files, contractId, strategy);
+    const profileKey = draftStorageKey(effectiveTarget);
+    const selectedProfile = sessionProfilesRef.current[profileKey] ?? null;
+    // 10.6 + P2-06: content-based fingerprint including profileId and drillOutcomeUnknown.
+    // Returns null when any file is unreadable — never reuse a retry operationKey.
+    const fingerprint = await submissionFingerprint(
+      normalized,
+      files,
+      contractId,
+      strategy,
+      selectedProfile,
+      drillOutcomeUnknown,
+    );
     if (files.length > 0 && fingerprint === null) {
       // 10.4 + Fix 2: roll back the optimistic title — the submission never reached the backend.
       // Revision-guarded: a manual rename during flight is never clobbered.
@@ -1216,8 +1502,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
     };
     try {
-      const profileKey = draftStorageKey(effectiveTarget);
-      const selectedProfile = sessionProfilesRef.current[profileKey] ?? sessionProfilesRef.current.__new__ ?? null;
       const accepted = await api.startRun(effectiveTarget, {
         ...(normalized ? { text: normalized } : {}),
         operationKey,
@@ -1527,19 +1811,22 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const response = await api.submitSuspensionItem(sessionId, runId, itemId, request);
       if (!mountedRef.current) return { ok: true };
       if (response.snapshot) {
-        setRunSnapshots((current) => {
-          const next = { ...current, [sessionId]: response.snapshot! };
-          runSnapshotsRef.current = next;
-          return next;
-        });
+        runSnapshotGuardRef.current.invalidate(sessionId);
+        applyAuthoritativeSnapshot(sessionId, response.snapshot, { syncStreamState: true });
       }
       if (response.resumed || response.becameReady) {
+        // Pre-suspension turns are already persisted in detail.messages; drop ephemeral copies
+        // before reattaching SSE so post-resume frames never duplicate earlier tool cards.
+        clearParkedStreamMessages(sessionId, runId, true);
         markRunResumed(sessionId, runId, response.state ?? 'RUNNING', response.streamEpoch ?? null);
         pushToast({ variant: 'success', title: '已处理并继续执行', description: `运行 ${runId} 已恢复` });
-      } else {
-        await refreshRunSnapshot(sessionId, runId);
+      } else if (!response.snapshot) {
+        await refreshRunSnapshot(sessionId, runId, { syncStreamState: true });
       }
       await refreshSessionSnapshot(sessionId);
+      if (mountedRef.current && !(response.resumed || response.becameReady)) {
+        clearParkedStreamMessages(sessionId, runId);
+      }
       return { ok: true };
     } catch (error) {
       if (!mountedRef.current) return { ok: false };
@@ -1572,12 +1859,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     try {
       const updated = await api.resolveUnknownOutcome(sessionId, runId, intentId, request);
       if (!mountedRef.current) return { ok: true };
-      setRunSnapshots((current) => {
-        const next = { ...current, [sessionId]: updated };
-        runSnapshotsRef.current = next;
-        return next;
-      });
-      await refreshSessionSnapshot(sessionId);
+      runSnapshotGuardRef.current.invalidate(sessionId);
+      const applied = applyAuthoritativeSnapshot(sessionId, updated, { syncStreamState: true });
+      const stateUpper = (applied.state ?? '').trim().toUpperCase();
+      if (stateUpper === 'COMPLETED' || stateUpper === 'FAILED' || stateUpper === 'CANCELLED') {
+        await Promise.all([
+          catalog.loadSession(sessionId, false, true),
+          catalog.loadTree(sessionId, false, true),
+          catalog.loadSessions(false, true),
+        ]);
+      } else {
+        await refreshSessionSnapshot(sessionId);
+      }
       pushToast({ variant: 'success', title: '已记录人工核对结果', description: `处置方式：${request.disposition}` });
       return { ok: true };
     } catch (error) {
@@ -1719,6 +2012,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             const others = (currentDetail.children ?? []).filter((item) => item.parentRunId !== parentRunId);
             return { ...current, [sessionId]: { ...currentDetail, children: [...others, ...remote] } };
           });
+          // Update authoritative runSnapshot.children directly so stale snapshots never shadow fresh child polls.
+          setRunSnapshots((current) => {
+            const existing = current[sessionId];
+            if (!existing || existing.runId !== parentRunId) return current;
+            const next = { ...current, [sessionId]: { ...existing, children: remote } };
+            runSnapshotsRef.current = next;
+            return next;
+          });
         }
       } catch {
         // SessionDetail.children remains the authoritative fallback projection.
@@ -1733,7 +2034,22 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     const runs = currentRunIdsForSession(sessionId);
     const runId = runs.active ?? runs.suspended;
     if (!runId) return;
-    const wasSuspended = !runs.active && Boolean(runs.suspended);
+    const currentSnapshot = runSnapshotsRef.current[sessionId];
+    const snapshotMatchesTarget = Boolean(currentSnapshot && currentSnapshot.runId === runId);
+    const currentDetail = detailsRef.current[sessionId];
+    const targetRunState = (snapshotMatchesTarget
+      ? currentSnapshot!.state
+      : currentDetail?.runState ?? ''
+    ).trim().toUpperCase();
+    const targetHasUnknownOutcomes = snapshotMatchesTarget && (currentSnapshot!.unknownOutcomes?.length ?? 0) > 0;
+    // Defensive guard matching Composer/runInteractionState: OUTCOME_UNKNOWN cannot be cancelled directly.
+    if (
+      (selectedSessionId === sessionId && interactionState.canCancel === false)
+      || targetRunState === 'OUTCOME_UNKNOWN'
+      || targetHasUnknownOutcomes
+    ) {
+      return;
+    }
     managerRef.current?.markAbortRequested(runId);
     try {
       await api.sendRunCommand(sessionId, runId, {
@@ -1749,12 +2065,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         if (!detail || detail.eligibleParentRunId !== runId) return current;
         return { ...current, [sessionId]: { ...detail, eligibleParentRunId: null } };
       });
-      if (wasSuspended) {
-        // Suspended runs intentionally have no live SSE; refresh so abort settlement converges.
-        await refreshSessionSnapshot(sessionId);
-      } else {
-        void catalog.loadSession(sessionId, false, true);
-      }
+      // Refresh both the run snapshot (syncing stream state) and session snapshot so a stale
+      // SUSPENDED RunSnapshot never overrides a terminal CANCELLED SessionDetail.runState.
+      await Promise.all([
+        refreshRunSnapshot(sessionId, runId, { syncStreamState: true }),
+        refreshSessionSnapshot(sessionId),
+      ]);
       pushToast({ variant: 'info', title: '停止请求已发送', description: '正在等待运行进入终态' });
     } catch (error) {
       notifyError(error);
@@ -1794,15 +2110,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     return () => { cancelled = true; };
   }, []);
 
-  // Load authoritative RunSnapshot whenever the selected session exposes an active/suspended run.
+  // Load authoritative RunSnapshot whenever the selected session exposes an active, suspended, or latest run.
   useEffect(() => {
     if (!selectedSessionId) return;
     const detail = catalog.details[selectedSessionId];
-    const runId = detail?.activeRunId ?? detail?.suspendedRunId ?? null;
+    const runId = detail?.activeRunId ?? detail?.suspendedRunId ?? detail?.latestRunId ?? null;
     if (!runId) return;
     const existing = runSnapshotsRef.current[selectedSessionId];
-    if (existing?.runId === runId) return;
-    void refreshRunSnapshot(selectedSessionId, runId);
+    const detailState = (detail?.runState ?? '').trim().toUpperCase();
+    const existingState = (existing?.state ?? '').trim().toUpperCase();
+    if (existing?.runId === runId && (!detailState || detailState === existingState)) return;
+    const stateDiverged = Boolean(detailState && existing?.runId === runId && detailState !== existingState);
+    void refreshRunSnapshot(selectedSessionId, runId, stateDiverged ? { syncStreamState: true } : undefined);
   }, [selectedSessionId, catalog.details]);
 
   const selectedSession = sessions.find((session) => session.sessionId === selectedSessionId);
@@ -1823,13 +2142,21 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     : (detail ? detail.activeRunId ?? null : selectedSession?.activeRunId ?? null);
   const pendingApproval = liveStream?.pendingApproval ?? detail?.pendingApproval ?? null;
   const runSnapshot = selectedSessionId ? runSnapshots[selectedSessionId] ?? null : null;
-  const suspension = liveStream?.suspension ?? runSnapshot?.suspension ?? null;
-  const runBudget = liveStream?.budget ?? runSnapshot?.budget ?? null;
-  const unknownOutcomes = runSnapshot?.unknownOutcomes?.length
-    ? runSnapshot.unknownOutcomes
+  const displayedRunId = activeRunId ?? suspendedRunId ?? detail?.latestRunId ?? runSnapshot?.runId ?? null;
+  const snapshotMatchesDisplayed = Boolean(runSnapshot && displayedRunId && runSnapshot.runId === displayedRunId);
+  const suspension = snapshotMatchesDisplayed
+    ? (runSnapshot!.suspension ?? null)
+    : (liveStream?.suspension ?? null);
+  const runBudget = snapshotMatchesDisplayed
+    ? (runSnapshot!.budget ?? liveStream?.budget ?? null)
+    : (liveStream?.budget ?? null);
+  // Single authoritative source: when runSnapshot matches the displayed run, NEVER fall back
+  // from an empty `[]` to stale `liveStream.unknownOutcomes`.
+  const unknownOutcomes = snapshotMatchesDisplayed
+    ? (runSnapshot!.unknownOutcomes ?? [])
     : (liveStream?.unknownOutcomes ?? []);
-  const loopGuardNotices = runSnapshot?.loopGuardNotices?.length
-    ? runSnapshot.loopGuardNotices
+  const loopGuardNotices = snapshotMatchesDisplayed
+    ? (runSnapshot!.loopGuardNotices ?? [])
     : (liveStream?.loopGuardNotices ?? []);
   const streamGap = Boolean(liveStream?.streamGap);
   const selectedProfileKey = draftStorageKey(selectedSessionId);
@@ -1841,7 +2168,66 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       return next;
     });
   };
-  const isWaitingApproval = Boolean(pendingApproval) || Boolean(suspension) || Boolean(suspendedRunId);
+  const effectiveRunState = snapshotMatchesDisplayed
+    ? (runSnapshot!.state ?? detail?.runState ?? selectedSession?.runState ?? null)
+    : (detail?.runState ?? selectedSession?.runState ?? null);
+  const interactionState = deriveRunInteractionState({
+    activeRunId,
+    suspendedRunId,
+    runState: effectiveRunState,
+    isRunning: Boolean(activeRunId),
+    suspension,
+    pendingApproval,
+    unknownOutcomes,
+    pendingApprovalCount: selectedSession?.pendingApprovalCount ?? 0,
+    hasSession: Boolean(selectedSessionId),
+  });
+  const isWaitingApproval = interactionState.isBlocked;
+  // System-managed CHILD_WAIT suspensions resume server-side without an operator click;
+  // also poll when a suspended run has not yet loaded its batch snapshot so brief
+  // CHILD_WAIT -> RUNNING -> APPROVAL races never leave the UI stuck syncing.
+  useEffect(() => {
+    const shouldPollSuspended = Boolean(selectedSessionId && suspendedRunId) && (
+      interactionState.kind === 'waiting_children'
+      || (!suspension && interactionState.kind !== 'awaiting_reconciliation')
+    );
+    if (!shouldPollSuspended || !selectedSessionId || !suspendedRunId) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const watchedBatchId = suspension?.batchId ?? null;
+    const watchedRunId = suspendedRunId;
+    const watchedSessionId = selectedSessionId;
+    const tick = async (): Promise<void> => {
+      if (cancelled || !mountedRef.current) return;
+      const seq = runSnapshotGuardRef.current.begin(watchedSessionId);
+      try {
+        const snapshot = await api.getRun(watchedSessionId, watchedRunId);
+        if (cancelled || !mountedRef.current || !snapshot) return;
+        if (runSnapshotGuardRef.current.isStale(watchedSessionId, seq)) return;
+        const nextBatchId = snapshot.suspension?.batchId ?? null;
+        const nextState = (snapshot.state ?? '').trim().toUpperCase();
+        const transitioned = nextState !== 'SUSPENDED' || nextBatchId !== watchedBatchId;
+        if (transitioned) {
+          applyAuthoritativeSnapshot(watchedSessionId, snapshot, { syncStreamState: true });
+          void refreshSessionSnapshot(watchedSessionId).then(() => {
+            if (mountedRef.current) clearParkedStreamMessages(watchedSessionId, watchedRunId);
+          });
+          return;
+        }
+        applyAuthoritativeSnapshot(watchedSessionId, snapshot);
+      } catch {
+        // Transient read errors keep polling alive until the server wakes or the user cancels.
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(() => { void tick(); }, 700);
+      }
+    };
+    timer = window.setTimeout(() => { void tick(); }, 500);
+    return () => {
+      cancelled = true;
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [selectedSessionId, suspendedRunId, interactionState.kind, suspension?.batchId, Boolean(suspension)]);
   const messages = mergeMessages(
     detail?.messages ?? [],
     selectedSessionId ? drafts[selectedSessionId] ?? [] : [],
@@ -1883,6 +2269,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     streamGap,
     isRunning: Boolean(activeRunId),
     isWaitingApproval,
+    interactionState,
     pendingApproval,
     connection: stream?.connection ?? (activeRunId ? 'connecting' : 'idle'),
     streamError: stream?.error ?? null,
@@ -1897,7 +2284,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     selectedOutputStrategy,
     setSelectedOutputContract: selectOutputContract,
     attachments: attachmentsController,
-    children: runSnapshot?.children?.length ? runSnapshot.children : (detail?.children ?? []),
+    children: snapshotMatchesDisplayed && runSnapshot?.children ? runSnapshot.children : (detail?.children ?? []),
     selectSession: catalog.setSelectedSessionId,
     createSession: catalog.createSession,
     renameSession: async (sessionId: string, title: string) => {

@@ -65,6 +65,12 @@ final class DemoReportRenderer {
                         .append(" | ").append(tableCell(toolResultText(result), 240))
                         .append(" |\n");
             }
+            String refundText = toolText(request, "refund_order");
+            if (refundText.contains("STORE_CREDIT")) {
+                report.append("\n- **退款方式**：`STORE_CREDIT`\n");
+            } else if (refundText.contains("ORIGINAL_PAYMENT")) {
+                report.append("\n- **退款方式**：`ORIGINAL_PAYMENT`\n");
+            }
         }
         appendGuidance(report, guidance);
         return report.toString();

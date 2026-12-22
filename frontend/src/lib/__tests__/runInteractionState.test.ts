@@ -1,0 +1,145 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { deriveRunInteractionState, isSubscribableRunState } from '../runInteractionState.ts';
+import type { SuspensionBatch, UnknownOutcome } from '../../types.ts';
+
+function makeBatch(items: SuspensionBatch['items']): SuspensionBatch {
+  return {
+    batchId: 'sb-1',
+    runId: 'run-1',
+    revision: 1,
+    state: 'OPEN',
+    createdAt: '2026-12-22T10:00:00Z',
+    serverTime: '2026-12-22T10:00:00Z',
+    items,
+  };
+}
+
+const SAMPLE_OUTCOME: UnknownOutcome = {
+  intentId: 'intent-1',
+  batchId: 'sb-1',
+  callIndex: 0,
+  toolCallId: 'tc-1',
+  toolName: 'refund_order',
+  executionKey: 'exec-1',
+  state: 'OUTCOME_UNKNOWN',
+  revision: 1,
+  attempt: 1,
+};
+
+test('deriveRunInteractionState maps INPUT, APPROVAL, CHILD_WAIT, and OUTCOME_UNKNOWN with exact copy', () => {
+  const inputState = deriveRunInteractionState({
+    suspendedRunId: 'run-1',
+    suspension: makeBatch([{
+      itemId: 'i1', callIndex: 0, kind: 'INPUT', state: 'PENDING',
+      input: { title: '补充信息', schema: {} },
+    }]),
+  });
+  assert.equal(inputState.kind, 'awaiting_input');
+  assert.equal(inputState.headerLabel, '等待补充信息');
+  assert.equal(inputState.sidebarLabel, '待填写');
+  assert.equal(inputState.composerBanner, '请填写上方表单，提交后将继续执行');
+  assert.equal(inputState.isBlocked, true);
+
+  const approvalState = deriveRunInteractionState({
+    suspendedRunId: 'run-1',
+    suspension: makeBatch([{
+      itemId: 'a1', callIndex: 0, kind: 'APPROVAL', state: 'PENDING',
+      approval: { toolCallId: 'tc-1', toolName: 'refund_order', argumentSummary: {} },
+    }]),
+  });
+  assert.equal(approvalState.kind, 'awaiting_approval');
+  assert.equal(approvalState.headerLabel, '等待审批');
+  assert.equal(approvalState.sidebarLabel, '待审批');
+  assert.equal(approvalState.composerBanner, '请确认上方操作是否允许执行');
+
+  const childWaitState = deriveRunInteractionState({
+    suspendedRunId: 'run-1',
+    suspension: makeBatch([{
+      itemId: 'w1', callIndex: 0, kind: 'CHILD_WAIT', state: 'WAITING',
+      childWait: { childRunIds: ['c1'], requireAll: true, timeoutSeconds: 30 },
+    }]),
+  });
+  assert.equal(childWaitState.kind, 'waiting_children');
+  assert.equal(childWaitState.headerLabel, '等待子任务');
+  assert.equal(childWaitState.sidebarLabel, '审核中');
+  assert.equal(childWaitState.composerBanner, '正在等待子任务返回结果');
+
+  const unknownState = deriveRunInteractionState({
+    suspendedRunId: 'run-1',
+    unknownOutcomes: [SAMPLE_OUTCOME],
+    suspension: makeBatch([{
+      itemId: 'a1', callIndex: 0, kind: 'APPROVAL', state: 'PENDING',
+      approval: { toolCallId: 'tc-1', toolName: 'refund_order', argumentSummary: {} },
+    }]),
+  });
+  assert.equal(unknownState.kind, 'awaiting_reconciliation');
+  assert.equal(unknownState.headerLabel, '需要核对执行结果');
+  assert.equal(unknownState.sidebarLabel, '待核对');
+  assert.equal(unknownState.composerBanner, '请先核对工具执行结果，避免重复操作');
+  assert.equal(unknownState.tone, 'danger');
+});
+
+test('deriveRunInteractionState labels mixed suspension batches cleanly', () => {
+  const mixed = deriveRunInteractionState({
+    suspendedRunId: 'run-1',
+    suspension: makeBatch([
+      {
+        itemId: 'a1', callIndex: 0, kind: 'APPROVAL', state: 'PENDING',
+        approval: { toolCallId: 'tc-1', toolName: 'refund_order', argumentSummary: {} },
+      },
+      {
+        itemId: 'i1', callIndex: 1, kind: 'INPUT', state: 'PENDING',
+        input: { title: '补充信息', schema: {} },
+      },
+    ]),
+  });
+  assert.equal(mixed.headerLabel, '等待处理 · 2 项');
+  assert.equal(mixed.pendingCount, 2);
+  assert.equal(mixed.isBlocked, true);
+  assert.equal(mixed.tone, 'warning');
+});
+
+test('deriveRunInteractionState distinguishes idle, running, and terminal states', () => {
+  assert.equal(deriveRunInteractionState({}).kind, 'idle');
+  assert.equal(deriveRunInteractionState({ activeRunId: 'run-1', isRunning: true }).kind, 'running');
+  assert.equal(deriveRunInteractionState({ runState: 'COMPLETED' }).kind, 'completed');
+  assert.equal(deriveRunInteractionState({ runState: 'FAILED' }).kind, 'failed');
+  assert.equal(deriveRunInteractionState({ runState: 'CANCELLED' }).kind, 'cancelled');
+});
+
+test('P1-J: isSubscribableRunState only allows active stream states', () => {
+  assert.equal(isSubscribableRunState('ACCEPTED'), true);
+  assert.equal(isSubscribableRunState('RUNNING'), true);
+  assert.equal(isSubscribableRunState('RESUME_REQUESTED'), true);
+  assert.equal(isSubscribableRunState('CANCEL_REQUESTED'), true);
+  assert.equal(isSubscribableRunState('running'), true);
+
+  assert.equal(isSubscribableRunState('OUTCOME_UNKNOWN'), false);
+  assert.equal(isSubscribableRunState('SUSPENDED'), false);
+  assert.equal(isSubscribableRunState('COMPLETED'), false);
+  assert.equal(isSubscribableRunState('FAILED'), false);
+  assert.equal(isSubscribableRunState('CANCELLED'), false);
+  assert.equal(isSubscribableRunState('IDLE'), false);
+  assert.equal(isSubscribableRunState(null), false);
+  assert.equal(isSubscribableRunState(undefined), false);
+});
+
+test('P2-F: awaiting_reconciliation (OUTCOME_UNKNOWN) exposes canCancel false', () => {
+  const fromOutcome = deriveRunInteractionState({
+    activeRunId: 'run-1',
+    suspendedRunId: 'run-1',
+    runState: 'OUTCOME_UNKNOWN',
+    unknownOutcomes: [SAMPLE_OUTCOME],
+  });
+  assert.equal(fromOutcome.kind, 'awaiting_reconciliation');
+  assert.equal(fromOutcome.canCancel, false);
+  assert.equal(fromOutcome.blocksComposer, true);
+
+  const fromRunStateOnly = deriveRunInteractionState({
+    suspendedRunId: 'run-1',
+    runState: 'OUTCOME_UNKNOWN',
+  });
+  assert.equal(fromRunStateOnly.kind, 'awaiting_reconciliation');
+  assert.equal(fromRunStateOnly.canCancel, false);
+});

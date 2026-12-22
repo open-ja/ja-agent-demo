@@ -24,6 +24,8 @@ export interface RunStreamCallbacks {
   onUnrecoverable: (info: TerminalRunInfo, error: unknown) => void;
   /** Invoked once when a run pauses awaiting approval; no reconnect loop is scheduled. */
   onSuspended?: (sessionId: string, runId: string) => void;
+  /** Invoked once when a run parks in OUTCOME_UNKNOWN; no reconnect loop is scheduled. */
+  onOutcomeUnknown?: (sessionId: string, runId: string, event?: AgentStreamEvent) => void;
   /** Invoked when the SSE stream epoch changes so the store refreshes authoritative snapshots. */
   onEpochChange?: (info: TerminalRunInfo, newEpoch: string) => void;
   /** Invoked when the server signals a replay gap requiring authoritative snapshot resync. */
@@ -199,6 +201,31 @@ export class RunStreamManager {
   markAbortRequested(runId: string): void {
     const connection = this.connections.get(runId);
     if (connection) connection.abortRequested = true;
+  }
+
+  /** Cleanly closes and marks one specific run terminal without touching sibling runs in the session. */
+  closeRun(runId: string): void {
+    this.suspendedRuns.delete(runId);
+    this.trackTerminalRun(runId);
+    this.clearCursor(runId);
+    const existing = this.connections.get(runId);
+    if (existing) {
+      existing.terminal = true;
+      existing.controller.abort();
+      this.connections.delete(runId);
+    }
+  }
+
+  /** Parks a run without scheduling reconnects (used when authoritative snapshot reports OUTCOME_UNKNOWN or SUSPENDED). */
+  parkRun(sessionId: string, runId: string): void {
+    this.suspendedRuns.set(runId, sessionId);
+    const existing = this.connections.get(runId);
+    if (existing) {
+      existing.suspended = true;
+      existing.suspendedNotified = true;
+      existing.controller.abort();
+      this.connections.delete(runId);
+    }
   }
 
   abortSession(sessionId: string): void {
@@ -394,9 +421,25 @@ export class RunStreamManager {
     this.callbacks.onSuspended?.(sessionId, runId);
   }
 
+  /** Releases the stream cleanly after OUTCOME_UNKNOWN; no reconnect or backoff is scheduled. */
+  private handleOutcomeUnknown(connection: Connection, event?: AgentStreamEvent): void {
+    if (connection.terminal || connection.suspendedNotified) return;
+    connection.suspendedNotified = true;
+    connection.suspended = true;
+    const { sessionId, runId } = connection;
+    this.suspendedRuns.set(runId, sessionId);
+    this.terminalRuns.delete(runId);
+    if (this.connections.get(runId) === connection) this.connections.delete(runId);
+    connection.controller.abort();
+    this.callbacks.onConnection(sessionId, runId, 'closed');
+    this.callbacks.onOutcomeUnknown?.(sessionId, runId, event);
+  }
+
   /** Retry backoff advances only when no event progresses, so flapping handshakes cannot reset it. */
   private async pump(connection: Connection): Promise<void> {
     const { controller, sessionId, runId } = connection;
+    let outcomeUnknownEvent: AgentStreamEvent | undefined;
+    let outcomeUnknownParked = false;
     try {
       const { consumeRunEvents } = await this.getDependencies();
       while (this.connections.get(runId) === connection && !connection.terminal && !connection.suspended) {
@@ -453,6 +496,12 @@ export class RunStreamManager {
                 this.callbacks.onTerminal(this.info(connection), eventName, event);
                 return false;
               }
+              if (eventName === 'tool.outcome_unknown' || eventName === 'run.outcome_unknown') {
+                outcomeUnknownParked = true;
+                outcomeUnknownEvent = event;
+                connection.suspended = true;
+                return true;
+              }
               if (eventName === 'run.suspended') {
                 connection.suspended = true;
                 return true;
@@ -460,6 +509,11 @@ export class RunStreamManager {
               return true;
             },
             onSuspended: () => {
+              connection.suspended = true;
+            },
+            onOutcomeUnknown: (event) => {
+              outcomeUnknownParked = true;
+              outcomeUnknownEvent = event;
               connection.suspended = true;
             },
             onGap: (event) => {
@@ -504,6 +558,10 @@ export class RunStreamManager {
             connection.disconnectNotified = false;
             continue;
           }
+          if (outcomeUnknownParked || result === 'outcome-unknown') {
+            this.handleOutcomeUnknown(connection, outcomeUnknownEvent);
+            break;
+          }
           if (connection.suspended || result === 'suspended') {
             this.handleSuspended(connection);
             break;
@@ -511,6 +569,10 @@ export class RunStreamManager {
           if (connection.terminal || result === 'terminal') break;
           throw new Error('事件流已结束');
         } catch (error) {
+          if (outcomeUnknownParked) {
+            this.handleOutcomeUnknown(connection, outcomeUnknownEvent);
+            break;
+          }
           if (connection.suspended) {
             this.handleSuspended(connection);
             break;

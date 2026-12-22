@@ -213,6 +213,7 @@ public final class DemoApiModels {
             List<ChildRunView> children,
             String streamEpoch,
             String latestRunId,
+            String eligibleParentRunId,
             boolean hasRuns) {
     }
 

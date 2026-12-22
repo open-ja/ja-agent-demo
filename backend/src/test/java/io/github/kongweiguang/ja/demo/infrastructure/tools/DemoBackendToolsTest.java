@@ -158,15 +158,19 @@ class DemoBackendToolsTest {
         SessionKey tenantB = new SessionKey("tenant-b", "user-1", "session-1");
         DemoRefundLedger first = new DemoRefundLedger(dataSource);
         DemoRefundLedger.RefundRecord original = first.record(
-                tenantA, "exec-9", "call-9", "ORD-9", new BigDecimal("12.50"), "damaged");
+                tenantA, "exec-9", "call-9", "ORD-9",
+                new BigDecimal("12.50"), "damaged", "store_credit");
+        assertThat(original.refundMethod()).isEqualTo("STORE_CREDIT");
         assertThat(first.totalCount()).isEqualTo(1);
 
         DemoRefundLedger restarted = new DemoRefundLedger(dataSource);
         assertThat(restarted.totalCount()).isEqualTo(1);
         DemoRefundLedger.RefundRecord repeated = restarted.record(
-                tenantA, "exec-9", "call-9", "ORD-9", new BigDecimal("12.50"), "damaged");
+                tenantA, "exec-9", "call-9", "ORD-9",
+                new BigDecimal("12.50"), "damaged", "STORE_CREDIT");
 
         assertThat(repeated).isEqualTo(original);
+        assertThat(repeated.refundMethod()).isEqualTo("STORE_CREDIT");
         assertThat(restarted.findByExecutionKey(tenantA, "exec-9")).contains(repeated);
         assertThat(restarted.findByToolCall(tenantA, "call-9")).contains(repeated);
         assertThat(restarted.findByExecutionKey(tenantB, "exec-9")).isEmpty();
@@ -183,7 +187,15 @@ class DemoBackendToolsTest {
         assertThat(restarted.totalCount()).isEqualTo(2);
 
         assertThatThrownBy(() -> restarted.record(
-                tenantA, "exec-9", "call-9", "ORD-9", new BigDecimal("99.00"), "damaged"))
+                tenantA, "exec-9", "call-9", "ORD-9",
+                new BigDecimal("99.00"), "damaged", "STORE_CREDIT"))
+                .isInstanceOf(JaException.class)
+                .extracting(error -> ((JaException) error).errorCode())
+                .isEqualTo(JaErrorCode.SUSPENSION_CONFLICT);
+
+        assertThatThrownBy(() -> restarted.record(
+                tenantA, "exec-9", "call-9", "ORD-9",
+                new BigDecimal("12.50"), "damaged", "ORIGINAL_PAYMENT"))
                 .isInstanceOf(JaException.class)
                 .extracting(error -> ((JaException) error).errorCode())
                 .isEqualTo(JaErrorCode.SUSPENSION_CONFLICT);
@@ -455,6 +467,46 @@ class DemoBackendToolsTest {
         Map<String, Object> replayed = tools.refundOrder("ORD-1", new BigDecimal("10.00"), "damaged", contextA);
         assertThat(replayed.get("status")).isEqualTo("REFUNDED");
         assertThat(ledger.totalCount()).isEqualTo(1);
+    }
+
+    /** Verifies optional refundMethod passes through verbatim and post-commit read errors never fail a refund. */
+    @Test
+    void refundOrderPreservesRefundMethodAndIsolatesSecondaryCountFailures() {
+        DemoRefundLedger failingCountsLedger = new DemoRefundLedger() {
+            @Override
+            public synchronized int countForOrder(SessionKey sessionKey, String orderId) {
+                throw new IllegalStateException("secondary read outage");
+            }
+
+            @Override
+            public synchronized int countForSession(SessionKey sessionKey) {
+                throw new IllegalStateException("secondary read outage");
+            }
+        };
+        DemoBackendTools tools = new DemoBackendTools(null, failingCountsLedger);
+        SessionKey key = SessionKey.of("session-stat-fault");
+        ToolCallContext ctx = new ToolCallContext(key, RunKey.of(key, "run-1"), "call-1", "exec-1", 0, null, null);
+
+        Map<String, Object> result = tools.refundOrder(
+                "ORD-20261221-1024",
+                new BigDecimal("128.00"),
+                "外包装严重变形",
+                "store_credit",
+                ctx);
+
+        assertThat(result.get("status")).isEqualTo("REFUNDED");
+        assertThat(result.get("reason")).isEqualTo("外包装严重变形");
+        assertThat(result.get("refundMethod")).isEqualTo("STORE_CREDIT");
+        assertThat(result.get("ledgerCountForOrder")).isEqualTo(-1);
+        assertThat(result.get("sessionLedgerCount")).isEqualTo(-1);
+        assertThat(failingCountsLedger.totalCount()).isEqualTo(1);
+        assertThat(failingCountsLedger.records().getFirst().reason()).isEqualTo("外包装严重变形");
+        assertThat(failingCountsLedger.records().getFirst().refundMethod()).isEqualTo("STORE_CREDIT");
+
+        assertThatThrownBy(() -> tools.refundOrder(
+                "ORD-20261221-1024", new BigDecimal("10.00"), "bad method", "CRYPTO", ctx))
+                .hasMessageContaining("refundMethod");
+        assertThat(failingCountsLedger.totalCount()).isEqualTo(1);
     }
 
     /** Verifies the calculate tool evaluates safe expressions via the recursive-descent parser. */

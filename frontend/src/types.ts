@@ -48,6 +48,8 @@ export interface SessionSummary {
   messageCount: number;
   activeRunId: string | null;
   suspendedRunId?: string | null;
+  /** Most recent run ID in the session (including terminal runs) for authoritative snapshot loading. */
+  latestRunId?: string | null;
   runState?: string | null;
   pendingApprovalCount?: number;
   createdAt: string;
@@ -231,7 +233,7 @@ export interface RunBudgetView {
   maxToolCalls: number | null;
   maxTotalTokens: number | null;
   maxWallTimeSeconds: number | null;
-  maxCostAmount: number | null;
+  maxCostAmount: number | string | null;
   maxCostCurrency: string | null;
   usedModelCalls: number;
   usedToolCalls: number;
@@ -239,8 +241,10 @@ export interface RunBudgetView {
   usedOutputTokens: number;
   usedTotalTokens: number;
   elapsedMillis: number;
-  estimatedCostAmount: number | null;
+  estimatedCostAmount: number | string | null;
   estimatedCostCurrency: string | null;
+  /** Completed or active conversation turn count when provided by AgentEventWireCodec accounting. */
+  turnCount?: number | null;
   unknownUsagePresent: boolean;
   exhausted: boolean;
 }
@@ -593,6 +597,8 @@ export interface SessionDetail {
   tipEntryId: string | null;
   activeRunId: string | null;
   suspendedRunId?: string | null;
+  /** Most recent run ID in the session (including terminal runs) for authoritative snapshot loading. */
+  latestRunId?: string | null;
   runState?: string | null;
   pendingApproval?: ApprovalBatch | null;
   messages: ChatMessage[];
@@ -916,6 +922,23 @@ export interface AgentStreamEvent {
   at?: string;
   childSessionId?: string;
   childRunId?: string;
+  /** True when the decoded frame originated from an ID-only or sparse journal replay requiring RunSnapshot resync. */
+  requiresSnapshotResync?: boolean;
+  /** Normalized single item emitted by `suspension.item_resolved`. */
+  suspensionItem?: SuspensionItem;
+  /** Monotonic batch revision emitted alongside `suspension.item_resolved`. */
+  batchRevision?: number;
+  /** Operator disposition emitted by `tool.outcome_resolved`. */
+  disposition?: string;
+  /** Actor identifier emitted by `tool.outcome_resolved`. */
+  actor?: string;
+  /** Tool idempotency execution key emitted by `tool.execution_*` / `tool.outcome_unknown`. */
+  executionKey?: string;
+  /** Terminal state string emitted by `sub_run.ended` or `run.failed`. */
+  terminalState?: string;
+  journalCursor?: number;
+  liveSequence?: number;
+  milestone?: boolean;
   structuredOutput?: StructuredOutputResult | null;
   [key: string]: unknown;
 }

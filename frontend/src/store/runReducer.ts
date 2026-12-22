@@ -9,6 +9,7 @@ import type {
 } from '../types.ts';
 import { compareDualCursor, isStreamGapEvent, normalizeDualCursor } from '../lib/dualCursor.ts';
 import { mergeContextUsagePayload } from '../lib/contextBudget.ts';
+import { normalizeWireBudget } from '../lib/wireDecoder.ts';
 
 /**
  * Pure Ja 1.0.0 run-snapshot reducer.
@@ -74,24 +75,35 @@ function upsertUnknownOutcome(list: UnknownOutcome[], incoming: UnknownOutcome):
 
 function mergeBudget(current: RunBudgetView | null, incoming: unknown): RunBudgetView | null {
   if (!incoming || typeof incoming !== 'object') return current;
-  const candidate = incoming as Partial<RunBudgetView>;
+  const normalized = normalizeWireBudget(incoming);
+  const candidate = (normalized ?? incoming) as Partial<RunBudgetView>;
   const num = (value: unknown, fallback: number): number =>
     typeof value === 'number' && Number.isFinite(value) ? value : fallback;
   const nullableNum = (value: unknown, fallback: number | null): number | null => {
     if (value === null) return null;
     return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
   };
+  const nullableAmount = (
+    value: unknown,
+    fallback: number | string | null,
+  ): number | string | null => {
+    if (value === null) return null;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim() && /^[+-]?\d+(?:\.\d+)?$/.test(value.trim())) return value.trim();
+    return fallback;
+  };
   const nullableStr = (value: unknown, fallback: string | null): string | null => {
     if (value === null) return null;
     return typeof value === 'string' && value.trim() ? value.trim() : fallback;
   };
 
+  const turnCount = nullableNum(candidate.turnCount, current?.turnCount ?? null);
   return {
     maxModelCalls: nullableNum(candidate.maxModelCalls, current?.maxModelCalls ?? null),
     maxToolCalls: nullableNum(candidate.maxToolCalls, current?.maxToolCalls ?? null),
     maxTotalTokens: nullableNum(candidate.maxTotalTokens, current?.maxTotalTokens ?? null),
     maxWallTimeSeconds: nullableNum(candidate.maxWallTimeSeconds, current?.maxWallTimeSeconds ?? null),
-    maxCostAmount: nullableNum(candidate.maxCostAmount, current?.maxCostAmount ?? null),
+    maxCostAmount: nullableAmount(candidate.maxCostAmount, current?.maxCostAmount ?? null),
     maxCostCurrency: nullableStr(candidate.maxCostCurrency, current?.maxCostCurrency ?? null),
     usedModelCalls: num(candidate.usedModelCalls, current?.usedModelCalls ?? 0),
     usedToolCalls: num(candidate.usedToolCalls, current?.usedToolCalls ?? 0),
@@ -99,8 +111,9 @@ function mergeBudget(current: RunBudgetView | null, incoming: unknown): RunBudge
     usedOutputTokens: num(candidate.usedOutputTokens, current?.usedOutputTokens ?? 0),
     usedTotalTokens: num(candidate.usedTotalTokens, current?.usedTotalTokens ?? 0),
     elapsedMillis: num(candidate.elapsedMillis, current?.elapsedMillis ?? 0),
-    estimatedCostAmount: nullableNum(candidate.estimatedCostAmount, current?.estimatedCostAmount ?? null),
+    estimatedCostAmount: nullableAmount(candidate.estimatedCostAmount, current?.estimatedCostAmount ?? null),
     estimatedCostCurrency: nullableStr(candidate.estimatedCostCurrency, current?.estimatedCostCurrency ?? null),
+    ...(turnCount !== null ? { turnCount } : {}),
     unknownUsagePresent: typeof candidate.unknownUsagePresent === 'boolean'
       ? candidate.unknownUsagePresent
       : (current?.unknownUsagePresent ?? false),
@@ -358,13 +371,13 @@ export function reduceRunEvent(
   }
 
   // tool.* events
-  if (type === 'tool.started' || type === 'tool.execution_start') {
+  if (type === 'tool.start' || type === 'tool.started' || type === 'tool.execution_start') {
     return { ...next, phase: 'TOOL_EXECUTING' };
   }
-  if (type === 'tool.progress' || type === 'tool.execution_update') {
+  if (type === 'tool.update' || type === 'tool.progress' || type === 'tool.execution_update') {
     return { ...next, phase: 'TOOL_EXECUTING' };
   }
-  if (type === 'tool.completed' || type === 'tool.execution_end') {
+  if (type === 'tool.end' || type === 'tool.completed' || type === 'tool.execution_end') {
     return { ...next, phase: event.isError ? 'TOOL_FAILED' : 'TOOL_COMPLETED' };
   }
   if (type === 'tool.failed') {
@@ -381,8 +394,50 @@ export function reduceRunEvent(
       unknownOutcomes,
     };
   }
+  if (type === 'tool.outcome_resolved') {
+    const remaining = next.unknownOutcomes.filter((item) => {
+      if (event.intentId && item.intentId === event.intentId) return false;
+      if (event.batchId && event.callIndex !== undefined && item.batchId === event.batchId && item.callIndex === event.callIndex) return false;
+      if (event.toolCallId && item.toolCallId === event.toolCallId) return false;
+      return true;
+    });
+    return {
+      ...next,
+      unknownOutcomes: remaining,
+      phase: remaining.length === 0 ? 'OUTCOME_RESOLVED' : 'OUTCOME_UNKNOWN',
+    };
+  }
 
   // suspension.* events
+  if (type === 'suspension.item_resolved') {
+    const incomingSuspension = event.suspension ?? null;
+    if (incomingSuspension) {
+      if (!shouldApplySuspension(next.suspension, incomingSuspension)) return next;
+      return { ...next, suspension: incomingSuspension, phase: 'SUSPENSION_ITEM_RESOLVED' };
+    }
+    if (event.suspensionItem && next.suspension) {
+      const current = next.suspension;
+      const nextRev = typeof event.batchRevision === 'number' && Number.isFinite(event.batchRevision)
+        ? event.batchRevision
+        : current.revision;
+      if (event.batchId && event.batchId !== current.batchId) return next;
+      if (nextRev < current.revision) return next;
+      const patched = event.suspensionItem;
+      const found = current.items.some((item) => item.itemId === patched.itemId);
+      return {
+        ...next,
+        phase: 'SUSPENSION_ITEM_RESOLVED',
+        suspension: {
+          ...current,
+          revision: nextRev,
+          items: found
+            ? current.items.map((item) => item.itemId === patched.itemId ? patched : item)
+            : [...current.items, patched],
+        },
+      };
+    }
+    return next;
+  }
   if (type === 'suspension.opened' || type === 'suspension.updated' || type === 'suspension.resolved') {
     const incomingSuspension = event.suspension ?? null;
     if (!shouldApplySuspension(next.suspension, incomingSuspension)) return next;
@@ -423,10 +478,22 @@ export function reduceRunEvent(
     return { ...next, contextUsage };
   }
   if (type === 'context.compacted' || type === 'context.compaction_ended') {
+    const outcomeStatus = typeof event.outcome === 'string' && event.outcome.trim()
+      ? event.outcome.trim().toUpperCase()
+      : 'APPLIED';
+    if (outcomeStatus === 'SKIPPED') return { ...next, phase: 'CONTEXT_COMPACTION_SKIPPED' };
+    if (outcomeStatus === 'FAILED') return { ...next, phase: 'CONTEXT_COMPACTION_FAILED' };
+    if (outcomeStatus === 'CANCELLED') return { ...next, phase: 'CONTEXT_COMPACTION_CANCELLED' };
     return { ...next, phase: 'CONTEXT_COMPACTED' };
   }
   if (type === 'context.compaction_skipped') {
     return { ...next, phase: 'CONTEXT_COMPACTION_SKIPPED' };
+  }
+  if (type === 'context.compaction_failed') {
+    return { ...next, phase: 'CONTEXT_COMPACTION_FAILED' };
+  }
+  if (type === 'context.compaction_cancelled') {
+    return { ...next, phase: 'CONTEXT_COMPACTION_CANCELLED' };
   }
 
   return next;

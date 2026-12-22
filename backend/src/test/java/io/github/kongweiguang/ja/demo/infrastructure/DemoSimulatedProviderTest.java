@@ -103,7 +103,9 @@ class DemoSimulatedProviderTest {
         AssistantMessage t2 = complete(provider, request("run-flagship", 1, messages, tools, format));
         assertThat(t2.toolCalls()).extracting(ToolCall::name).containsExactly("ask_user");
         messages.add(ToolResultMessage.text(
-                t2.toolCalls().getFirst().id(), "ask_user", "{\"refundReason\":\"商品破损\"}"));
+                t2.toolCalls().getFirst().id(),
+                "ask_user",
+                "{\"refundReason\":\"外包装严重变形，买家拒收\",\"refundMethod\":\"STORE_CREDIT\"}"));
 
         AssistantMessage t3 = complete(provider, request("run-flagship", 2, messages, tools, format));
         assertThat(t3.toolCalls()).extracting(ToolCall::name).containsExactly("delegate_subtask");
@@ -119,20 +121,108 @@ class DemoSimulatedProviderTest {
         messages.add(ToolResultMessage.text(
                 t4.toolCalls().getFirst().id(),
                 "wait_subtasks",
-                "{\"timedOut\":false,\"outcomes\":[]}"));
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\","
+                        + "\"summaryText\":\"订单金额 128.00，库存充足，低风险可通过\"}]}"));
 
         AssistantMessage t5 = complete(provider, request("run-flagship", 4, messages, tools, format));
         assertThat(t5.toolCalls()).extracting(ToolCall::name).containsExactly("refund_order");
-        assertThat(t5.toolCalls().getFirst().arguments().getString("reason")).isEqualTo("商品破损");
+        assertThat(t5.toolCalls().getFirst().arguments().getString("reason"))
+                .isEqualTo("外包装严重变形，买家拒收");
+        assertThat(t5.toolCalls().getFirst().arguments().getString("refundMethod"))
+                .isEqualTo("STORE_CREDIT");
         messages.add(ToolResultMessage.text(
                 t5.toolCalls().getFirst().id(),
                 "refund_order",
-                "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-20261221-1024\",\"amount\":\"128.00\"}"));
+                "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-20261221-1024\",\"amount\":\"128.00\","
+                        + "\"refundMethod\":\"STORE_CREDIT\"}"));
 
         AssistantMessage t6 = complete(provider, request("run-flagship", 5, messages, tools, format));
         assertThat(t6.stopReason()).isEqualTo(StopReason.STOP);
         JsonObject output = CODEC.parseObject(t6.text());
         assertThat(output.getString("orderId")).isEqualTo("ORD-20261221-1024");
+        assertThat(output.get("risks").toString()).contains("STORE_CREDIT");
+    }
+
+    /** Verifies invalid, empty, timed-out, failed, or cancelled risk reviews block refund_order. */
+    @Test
+    void flagshipBlocksRefundWhenRiskReviewFailsOrEmptyOrTimedOut() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        List<ToolDefinition> tools = List.of(
+                definition("query_order"),
+                definition("check_inventory"),
+                definition("ask_user"),
+                definition("delegate_subtask"),
+                definition("wait_subtasks"),
+                definition("refund_order"));
+        ResponseFormat format = new ResponseFormat(
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                DemoOutputContracts.ORDER_ANALYSIS.contract().schema(),
+                true);
+        List<String> invalidWaitResults = List.of(
+                "{\"timedOut\":false,\"outcomes\":[]}",
+                "{\"timedOut\":true,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\",\"summaryText\":\"ok\"}]}",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"CANCELLED\",\"summaryText\":\"cancelled\"}]}",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"FAILED\",\"errorMessage\":\"boom\"}]}",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"OUTCOME_UNKNOWN\",\"summaryText\":\"unknown\"}]}",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\",\"summaryText\":\"   \"}]}");
+
+        for (int index = 0; index < invalidWaitResults.size(); index++) {
+            List<Message> messages = List.of(
+                    UserMessage.text("订单退款分析 ORD-20261221-1024"),
+                    ToolResultMessage.text("q-1", "query_order", "{\"orderId\":\"ORD-20261221-1024\"}"),
+                    ToolResultMessage.text("i-1", "check_inventory", "{\"status\":\"IN_STOCK\"}"),
+                    ToolResultMessage.text("a-1", "ask_user", "{\"refundReason\":\"自定义破损原因\"}"),
+                    ToolResultMessage.text("d-1", "delegate_subtask", "{\"childSessionId\":\"c-1\",\"childRunId\":\"cr-1\"}"),
+                    ToolResultMessage.text("w-1", "wait_subtasks", invalidWaitResults.get(index)));
+
+            AssistantMessage blocked = complete(
+                    provider, request("run-blocked-" + index, 4, messages, tools, format));
+            assertThat(blocked.stopReason()).isEqualTo(StopReason.STOP);
+            assertThat(blocked.toolCalls()).isEmpty();
+            JsonObject output = CODEC.parseObject(blocked.text());
+            assertThat(output.getString("status")).isEqualTo("RISK_REVIEW_BLOCKED");
+        }
+    }
+
+    /** Verifies missing or blank refundReason never falls back to a fabricated default reason. */
+    @Test
+    void flagshipNeverFabricatesDefaultReasonWhenAskUserMissingOrBlank() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        List<ToolDefinition> tools = List.of(
+                definition("query_order"),
+                definition("check_inventory"),
+                definition("ask_user"),
+                definition("delegate_subtask"),
+                definition("wait_subtasks"),
+                definition("refund_order"));
+        ResponseFormat format = new ResponseFormat(
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                DemoOutputContracts.ORDER_ANALYSIS.contract().schema(),
+                true);
+        List<String> invalidAskResults = List.of(
+                "{}",
+                "{\"refundReason\":\"   \"}",
+                "JsonObject[fields={refundReason=JsonString[value=破损]}]",
+                "{\"refundReason\":\"自定义\",\"refundMethod\":\"CRYPTO\"}");
+
+        for (int index = 0; index < invalidAskResults.size(); index++) {
+            List<Message> messages = List.of(
+                    UserMessage.text("订单退款分析 ORD-20261221-1024"),
+                    ToolResultMessage.text("q-1", "query_order", "{\"orderId\":\"ORD-20261221-1024\"}"),
+                    ToolResultMessage.text("i-1", "check_inventory", "{\"status\":\"IN_STOCK\"}"),
+                    ToolResultMessage.text("a-1", "ask_user", invalidAskResults.get(index)),
+                    ToolResultMessage.text("d-1", "delegate_subtask", "{\"childSessionId\":\"c-1\",\"childRunId\":\"cr-1\"}"),
+                    ToolResultMessage.text("w-1", "wait_subtasks",
+                            "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\",\"summaryText\":\"low risk\"}]}"));
+
+            AssistantMessage blocked = complete(
+                    provider, request("run-ask-invalid-" + index, 4, messages, tools, format));
+            assertThat(blocked.stopReason()).isEqualTo(StopReason.STOP);
+            assertThat(blocked.toolCalls()).isEmpty();
+            assertThat(blocked.text()).doesNotContain("商品运输破损");
+            JsonObject output = CODEC.parseObject(blocked.text());
+            assertThat(output.getString("status")).isEqualTo("PENDING_USER_INPUT");
+        }
     }
 
     /** Verifies full capabilities and monotonic narrowing when the model route is restricted. */

@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import {
   AlertTriangle,
   Ban,
+  CheckCircle2,
   Clock3,
   GitBranch,
   HelpCircle,
@@ -10,6 +11,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Square,
+  XCircle,
 } from 'lucide-react';
 import type {
   ApprovalDecision,
@@ -55,6 +57,61 @@ function isItemOpen(item: SuspensionItem): boolean {
   return s === 'PENDING' || s === 'WAITING' || s === 'OPEN';
 }
 
+interface ResolvedItemMeta {
+  label: string;
+  badgeClass: string;
+  icon: 'shield-check' | 'check' | 'ban' | 'clock' | 'x';
+}
+
+/**
+ * Resolves closed suspension item badges accurately across Ja 1.0.0 terminal item states.
+ * Prevents EXPIRED/CANCELLED items from rendering as `已提交` and distinguishes ANSWERED
+ * approvals (approved vs denied) from answered input forms.
+ */
+function resolveClosedItemMeta(item: SuspensionItem, kind: 'APPROVAL' | 'INPUT' | 'CHILD_WAIT'): ResolvedItemMeta {
+  const state = (item.state ?? '').trim().toUpperCase();
+  if (state === 'APPROVED') {
+    return { label: '已批准', badgeClass: 'bg-success/10 text-success', icon: 'shield-check' };
+  }
+  if (state === 'ANSWERED') {
+    if (kind === 'APPROVAL') {
+      const approved = item.answer?.approved;
+      if (approved === false) {
+        return { label: '已拒绝', badgeClass: 'bg-danger/10 text-danger', icon: 'ban' };
+      }
+      return { label: '已批准', badgeClass: 'bg-success/10 text-success', icon: 'shield-check' };
+    }
+    if (kind === 'CHILD_WAIT') {
+      return { label: '已完成', badgeClass: 'bg-success/10 text-success', icon: 'check' };
+    }
+    return { label: '已提交', badgeClass: 'bg-success/10 text-success', icon: 'check' };
+  }
+  if (state === 'DENIED') {
+    return { label: '已拒绝', badgeClass: 'bg-danger/10 text-danger', icon: 'ban' };
+  }
+  if (state === 'EXPIRED') {
+    return { label: '已过期', badgeClass: 'bg-warning/10 text-warning', icon: 'clock' };
+  }
+  if (state === 'CANCELLED') {
+    return { label: '已取消', badgeClass: 'bg-subtle text-muted', icon: 'x' };
+  }
+  if (state === 'COMPLETED') {
+    return { label: '已完成', badgeClass: 'bg-success/10 text-success', icon: 'check' };
+  }
+  if (state === 'FAILED') {
+    return { label: '已失败', badgeClass: 'bg-danger/10 text-danger', icon: 'ban' };
+  }
+  return { label: state || '已结束', badgeClass: 'bg-subtle text-muted', icon: 'clock' };
+}
+
+function ResolvedItemIcon({ icon, className }: { icon: ResolvedItemMeta['icon']; className?: string }) {
+  if (icon === 'shield-check') return <ShieldCheck className={className} aria-hidden="true" />;
+  if (icon === 'check') return <CheckCircle2 className={className} aria-hidden="true" />;
+  if (icon === 'ban') return <Ban className={className} aria-hidden="true" />;
+  if (icon === 'x') return <XCircle className={className} aria-hidden="true" />;
+  return <Clock3 className={className} aria-hidden="true" />;
+}
+
 function ApprovalSuspensionItem({
   item,
   batch,
@@ -78,14 +135,15 @@ function ApprovalSuspensionItem({
 
   const open = isItemOpen(item);
   if (!open) {
+    const meta = resolveClosedItemMeta(item, 'APPROVAL');
     return (
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line/80 bg-subtle/45 px-3 py-2 text-xs">
         <span className={cn(
           'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold',
-          item.state === 'APPROVED' ? 'bg-success/10 text-success' : 'bg-subtle text-muted',
+          meta.badgeClass,
         )}>
-          {item.state === 'APPROVED' ? <ShieldCheck className="h-3 w-3" /> : <Ban className="h-3 w-3" />}
-          {item.state}
+          <ResolvedItemIcon icon={meta.icon} className="h-3 w-3" />
+          {meta.label}
         </span>
         <span className="font-mono text-[11px] font-semibold text-ink">{approval.toolName}</span>
         {item.answeredBy && <span className="text-[11px] text-faint">处理人：{item.answeredBy}</span>}
@@ -253,13 +311,14 @@ function InputSuspensionItem({
 
   const open = isItemOpen(item);
   if (!open) {
+    const meta = resolveClosedItemMeta(item, 'INPUT');
     return (
       <div className="rounded-xl border border-line/80 bg-subtle/45 px-3 py-2.5 text-xs">
         <div className="flex items-center gap-2">
-          <HelpCircle className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+          <ResolvedItemIcon icon={meta.icon} className={cn('h-3.5 w-3.5 shrink-0', meta.icon === 'check' ? 'text-success' : meta.icon === 'clock' ? 'text-warning' : 'text-muted')} />
           <span className="font-semibold text-ink">{input.title}</span>
-          <span className="ml-auto rounded-md bg-success/10 px-1.5 py-0.5 text-[10px] font-medium text-success">
-            已提交
+          <span className={cn('ml-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium', meta.badgeClass)}>
+            {meta.label}
           </span>
         </div>
       </div>
@@ -511,6 +570,8 @@ function InputSuspensionItem({
 function ChildWaitSuspensionItem({ item }: { item: SuspensionItem }) {
   const wait = item.childWait;
   if (!wait) return null;
+  const open = isItemOpen(item);
+  const closedMeta = open ? null : resolveClosedItemMeta(item, 'CHILD_WAIT');
   return (
     <div className="rounded-xl border border-line/80 bg-subtle/45 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -518,15 +579,22 @@ function ChildWaitSuspensionItem({ item }: { item: SuspensionItem }) {
           <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
         </span>
         <div className="min-w-0 flex-1">
-          <p className="text-xs font-semibold text-ink">正在等待子任务完成</p>
+          <p className="text-xs font-semibold text-ink">{open ? '正在等待子任务完成' : '子任务等待已结束'}</p>
           <p className="mt-0.5 text-[11px] text-muted">
             {wait.requireAll ? '需全部完成' : '任一完成即可继续'} · 超时 {wait.timeoutSeconds}s
           </p>
         </div>
-        <span className="inline-flex items-center gap-1 rounded-md bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent" role="status">
-          <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
-          只读等待
-        </span>
+        {open ? (
+          <span className="inline-flex items-center gap-1 rounded-md bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent" role="status">
+            <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
+            只读等待
+          </span>
+        ) : closedMeta && (
+          <span className={cn('inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium', closedMeta.badgeClass)}>
+            <ResolvedItemIcon icon={closedMeta.icon} className="h-3 w-3" />
+            {closedMeta.label}
+          </span>
+        )}
       </div>
       {wait.childRunIds.length > 0 && (
         <div className="mt-2.5 flex flex-wrap gap-1.5">

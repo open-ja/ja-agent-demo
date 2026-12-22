@@ -3,6 +3,7 @@ import type { AgentStreamEvent } from '../types';
 import { ApiError, responseToApiError } from './api.ts';
 import { isRetryableError } from './errorCodes.ts';
 import { compareDualCursor, isStreamGapEvent, normalizeDualCursor, parseDualCursor, resolveLastEventId } from './dualCursor.ts';
+import { decodeWireEvent } from './wireDecoder.ts';
 import {
   forgetRunStreamEpoch,
   getRunStreamEpoch,
@@ -11,7 +12,7 @@ import {
 
 export { forgetRunStreamEpoch } from './streamEpochCache.ts';
 
-export type RunStreamOutcome = 'terminal' | 'eof' | 'suspended' | 'epoch-reset' | 'gap';
+export type RunStreamOutcome = 'terminal' | 'eof' | 'suspended' | 'outcome-unknown' | 'epoch-reset' | 'gap';
 
 export interface ConsumeOptions {
   /** Session ID enabling the canonical Ja 1.0.0 `/sessions/{sid}/runs/{rid}/events` stream URL. */
@@ -30,6 +31,8 @@ export interface ConsumeOptions {
   onEvent: (eventName: string, event: AgentStreamEvent) => boolean | void;
   /** Delivered after a `run.suspended` / `suspension.opened` frame. */
   onSuspended?: (event: AgentStreamEvent) => void;
+  /** Delivered after a `tool.outcome_unknown` / `run.outcome_unknown` frame so the manager parks without reconnecting. */
+  onOutcomeUnknown?: (event: AgentStreamEvent) => void;
   /** Delivered when the server signals a dropped replay window requiring full snapshot resync. */
   onGap?: (event: AgentStreamEvent) => void;
   /** Invoked when a reconnect observes a server epoch different from the previously seen one. */
@@ -59,6 +62,7 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     onOpen,
     onEvent,
     onSuspended,
+    onOutcomeUnknown,
     onGap,
     onEpochChange,
     onEpochDiscovered,
@@ -72,6 +76,7 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
   signal.addEventListener('abort', abortRequest, { once: true });
   let terminal = false;
   let suspended = false;
+  let outcomeUnknown = false;
   let gapDetected = false;
   /** Set when a stale-epoch request must be aborted so the manager reconnects from zero (P1-03). */
   let epochReset = false;
@@ -146,15 +151,16 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
         onOpen();
       },
       onmessage(ev) {
-        if (terminal || suspended || gapDetected) return;
-        let payload: AgentStreamEvent;
+        if (terminal || suspended || outcomeUnknown || gapDetected) return;
+        let rawParsed: unknown;
         try {
-          const parsed = JSON.parse(ev.data) as unknown;
-          payload = parsed && typeof parsed === 'object' ? parsed as AgentStreamEvent : { text: ev.data };
+          rawParsed = JSON.parse(ev.data) as unknown;
         } catch {
-          payload = { text: ev.data };
+          rawParsed = ev.data;
         }
-        const eventName = payload.type ?? (ev.event || 'message');
+        const decoded = decodeWireEvent(rawParsed, ev.event || undefined, ev.id || undefined);
+        const payload = decoded.event;
+        const eventName = decoded.eventName;
         const payloadEpoch = typeof payload.streamEpoch === 'string' && payload.streamEpoch.trim()
           ? payload.streamEpoch.trim()
           : null;
@@ -201,7 +207,15 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
           requestController.abort();
           return;
         }
-        if (eventName === 'run.suspended') {
+        const normalizedLower = eventName.trim().toLowerCase();
+        if (normalizedLower === 'tool.outcome_unknown' || normalizedLower === 'run.outcome_unknown') {
+          // Parked for manual ledger reconciliation; never reconnect-loop on an unknown side effect.
+          outcomeUnknown = true;
+          onOutcomeUnknown?.(payload);
+          requestController.abort();
+          return;
+        }
+        if (normalizedLower === 'run.suspended') {
           // The run is durably paused; reconnecting now would only hammer an idle stream.
           suspended = true;
           onSuspended?.(payload);
@@ -219,14 +233,17 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     // P1-03: stale-epoch request was aborted mid-flight; the manager reconnects from zero.
     if (epochReset) return 'epoch-reset';
     if (gapDetected) return 'gap';
-    if (signal.aborted && !terminal && !suspended) throw new DOMException('Aborted', 'AbortError');
+    if (signal.aborted && !terminal && !suspended && !outcomeUnknown) throw new DOMException('Aborted', 'AbortError');
+    if (outcomeUnknown) return 'outcome-unknown';
     if (suspended) return 'suspended';
     if (terminal) forgetRunStreamEpoch(runId);
     return terminal ? 'terminal' : 'eof';
   } catch (error) {
     if (epochReset) return 'epoch-reset';
     if (gapDetected) return 'gap';
-    if (signal.aborted && !terminal && !suspended) throw new DOMException('Aborted', 'AbortError');
+    if (signal.aborted && !terminal && !suspended && !outcomeUnknown) throw new DOMException('Aborted', 'AbortError');
+    if (outcomeUnknown) return 'outcome-unknown';
+    if (suspended) return 'suspended';
     // Non-retryable client errors end the run subscription; drop epoch state with it.
     // B0400 (RUN_OUTCOME_UNKNOWN) is never retryable even though it arrives as HTTP 409.
     if (error instanceof ApiError && !isRetryableError(error)) forgetRunStreamEpoch(runId);

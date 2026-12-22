@@ -123,7 +123,16 @@ test('10.6: submissionFingerprint succeeds when all files are readable', async (
   const b = mockFile('b.txt', 'bbb');
   const fp = await submissionFingerprint('hello', [a, b], 'contract-1', 'AUTO');
   assert.ok(fp);
-  assert.match(fp ?? '', /^hello\|contract-1\|AUTO\|/);
+  assert.match(fp ?? '', /^hello\|contract-1\|AUTO\|\|\|/);
+});
+
+test('P2-06: submissionFingerprint distinguishes profileId and drillOutcomeUnknown', async () => {
+  const base = await submissionFingerprint('refund 100', [], null, undefined, null, false);
+  const withProfile = await submissionFingerprint('refund 100', [], null, undefined, 'support_agent', false);
+  const withDrill = await submissionFingerprint('refund 100', [], null, undefined, null, true);
+  assert.notEqual(base, withProfile);
+  assert.notEqual(base, withDrill);
+  assert.notEqual(withProfile, withDrill);
 });
 
 test('10.6: fingerprint includes name, size, and content hash', async () => {

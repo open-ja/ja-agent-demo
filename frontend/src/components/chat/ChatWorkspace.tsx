@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowDown,
   Blocks,
   ChevronDown,
   CircleAlert,
   GitBranch,
+  HelpCircle,
   ListTree,
   LoaderCircle,
   Menu,
@@ -18,7 +20,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
-import type { AttachmentMeta, ChatMessage, ChildRun, ComposerMode, InspectorTab, ToolCall, UnknownOutcome } from '../../types';
+import type { AttachmentMeta, ChatMessage, ChildRun, ComposerMode, InspectorTab, ToolCall } from '../../types';
 import { resolveAttachmentPolicy } from '../../lib/attachmentValidation';
 import { splitAtLatestCompactionBoundary } from '../../lib/contextBudget';
 import { cn } from '../../lib/utils';
@@ -75,6 +77,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     profiles,
     isRunning,
     isWaitingApproval,
+    interactionState,
     isCompacting,
     compacting,
     activeRunId,
@@ -108,7 +111,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   const [submitting, setSubmitting] = useState(false);
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [resyncing, setResyncing] = useState(false);
-  const [activeOutcome, setActiveOutcome] = useState<UnknownOutcome | null>(null);
+  const [activeOutcomeIntentId, setActiveOutcomeIntentId] = useState<string | null>(null);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentMeta | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [showCompactedHistory, setShowCompactedHistory] = useState(false);
@@ -118,19 +121,18 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   const highlightTimerRef = useRef<number | null>(null);
 
   const title = detail?.title ?? selectedSession?.title ?? '新的会话';
-  const tipEntryId = detail?.tipEntryId ?? tree?.tipEntryId ?? null;
+  const branchTipId = tree?.tipEntryId ?? detail?.tipEntryId ?? null;
   const nodes = tree?.nodes ?? [];
   const latestNode = nodes.reduce<typeof nodes[number] | undefined>((latest, node) =>
     !latest || new Date(node.createdAt).getTime() > new Date(latest.createdAt).getTime() ? node : latest,
   undefined);
-  const branchView = Boolean(tipEntryId && (
-    nodes.some((node) => node.parentId === tipEntryId)
-    || (latestNode && latestNode.id !== tipEntryId && !latestNode.onActivePath)
+  const branchView = Boolean(branchTipId && (
+    nodes.some((node) => node.parentId === branchTipId)
+    || (latestNode && latestNode.id !== branchTipId && !latestNode.onActivePath)
   ));
-  const pendingCount = suspension
-    ? suspension.items.filter((item) => item.state === 'PENDING' || item.state === 'WAITING' || item.state === 'OPEN').length
-    : (pendingApproval?.approvals.filter((item) => item.status === 'PENDING').length ?? 0);
-  const runStatus = isWaitingApproval ? 'waiting' : isRunning ? 'working' : 'idle';
+  const activeOutcome = activeOutcomeIntentId
+    ? unknownOutcomes.find((item) => item.intentId === activeOutcomeIntentId) ?? null
+    : null;
   const showReconnectBanner = connection === 'reconnecting' || streamGap;
   const contentVersion = `${messages.map((message) =>
     `${message.entryId}:${message.text?.length ?? 0}:${message.thinking?.length ?? 0}:${message.toolCalls?.map((call) => `${call.id}-${call.status}-${call.progress?.length ?? 0}`).join(',')}:${message.structuredOutput?.runId ?? ''}:${message.attachments?.map((item) => item.attachmentId).join(',') ?? ''}`,
@@ -209,15 +211,13 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       (call.intentId && item.intentId === call.intentId)
       || item.toolCallId === call.id);
     if (matched) {
-      setActiveOutcome(matched);
-    } else if (unknownOutcomes[0]) {
-      setActiveOutcome(unknownOutcomes[0]);
+      setActiveOutcomeIntentId(matched.intentId);
     }
   }
 
   useEffect(() => {
     setSpawnOpen(false);
-    setActiveOutcome(null);
+    setActiveOutcomeIntentId(null);
     setPreviewAttachment(null);
     setShowCompactedHistory(false);
     setHighlightedEntryId(null);
@@ -315,26 +315,34 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
             <span
               className={cn(
                 'inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-4',
-                runStatus === 'waiting' && 'border-warning/30 bg-warning/10 text-warning',
-                runStatus === 'working' && 'border-accent/25 bg-accent/10 text-accent',
-                runStatus === 'idle' && 'border-line/80 bg-subtle/70 text-muted',
+                interactionState.tone === 'danger' && 'border-danger/30 bg-danger/10 text-danger',
+                interactionState.tone === 'warning' && 'border-warning/30 bg-warning/10 text-warning',
+                interactionState.tone === 'accent' && 'border-accent/25 bg-accent/10 text-accent',
+                interactionState.tone === 'success' && 'border-success/25 bg-success/10 text-success',
+                interactionState.tone === 'neutral' && 'border-line/80 bg-subtle/70 text-muted',
               )}
               role="status"
               aria-live="polite"
-              title={runStatus === 'waiting'
-                ? pendingCount > 0 ? `${pendingCount} 项审批等待决策` : '运行已挂起，等待审批决策'
-                : runStatus === 'working' ? 'Agent 正在执行当前运行' : '当前没有执行中的运行'}
+              title={interactionState.headerTitle}
             >
-              {runStatus === 'waiting' ? (
+              {interactionState.kind === 'awaiting_reconciliation' ? (
+                <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+              ) : interactionState.kind === 'awaiting_approval' ? (
                 <ShieldAlert className="h-3 w-3" aria-hidden="true" />
-              ) : runStatus === 'working' ? (
+              ) : interactionState.kind === 'awaiting_input' ? (
+                <HelpCircle className="h-3 w-3" aria-hidden="true" />
+              ) : interactionState.kind === 'waiting_children' ? (
+                <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
+              ) : interactionState.kind === 'running' ? (
                 <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
+              ) : interactionState.kind === 'completed' ? (
+                <span className="h-1.5 w-1.5 rounded-full bg-success" aria-hidden="true" />
+              ) : interactionState.kind === 'failed' ? (
+                <span className="h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
               ) : (
                 <span className="h-1.5 w-1.5 rounded-full bg-faint/70" aria-hidden="true" />
               )}
-              {runStatus === 'waiting'
-                ? pendingCount > 0 ? `等待审批 · ${pendingCount}` : '等待审批'
-                : runStatus === 'working' ? '正在工作' : '空闲'}
+              {interactionState.headerLabel}
             </span>
             {isCompacting && (
               <span
@@ -360,7 +368,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
           </div>
           <p className="mt-0.5 truncate text-[10px] text-faint">
             {selectedSessionId
-              ? `${messages.length} 条消息${children.length > 0 ? ` · ${children.length} 个子任务` : ''} · ${isWaitingApproval ? '等待人工处理' : isRunning ? 'Agent 运行中' : '就绪'}`
+              ? `${messages.length} 条消息${children.length > 0 ? ` · ${children.length} 个子任务` : ''} · ${interactionState.isBlocked ? interactionState.headerLabel : interactionState.kind === 'running' ? 'Agent 运行中' : '就绪'}`
               : '发送第一条消息以创建会话'}
           </p>
         </div>
@@ -576,7 +584,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                           type="button"
                           variant="danger"
                           size="sm"
-                          onClick={() => setActiveOutcome(item)}
+                          onClick={() => setActiveOutcomeIntentId(item.intentId)}
                         >
                           需要核对执行结果
                         </Button>
@@ -636,10 +644,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
         onSubmit={handleSpawnChild}
       />
       <OutcomeRecoveryDrawer
-        outcome={activeOutcome
-          ? (unknownOutcomes.find((item) => item.intentId === activeOutcome.intentId) ?? activeOutcome)
-          : null}
-        onClose={() => setActiveOutcome(null)}
+        outcome={activeOutcome}
+        onClose={() => setActiveOutcomeIntentId(null)}
         onResolve={resolveUnknownOutcome}
       />
       <AttachmentPreview
