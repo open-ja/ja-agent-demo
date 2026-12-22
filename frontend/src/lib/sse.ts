@@ -31,7 +31,7 @@ export interface ConsumeOptions {
   onEvent: (eventName: string, event: AgentStreamEvent) => boolean | void;
   /** Delivered after a `run.suspended` / `suspension.opened` frame. */
   onSuspended?: (event: AgentStreamEvent) => void;
-  /** Delivered after a `tool.outcome_unknown` / `run.outcome_unknown` frame so the manager parks without reconnecting. */
+  /** Delivered after an authoritative `run.outcome_unknown` frame (or unresolved replayed wait at EOF) so the manager parks without reconnecting. */
   onOutcomeUnknown?: (event: AgentStreamEvent) => void;
   /** Delivered when the server signals a dropped replay window requiring full snapshot resync. */
   onGap?: (event: AgentStreamEvent) => void;
@@ -55,11 +55,12 @@ function unknownWaitKey(event: AgentStreamEvent): string | null {
 
 /**
  * Consume a finite or long-lived SSE response via @microsoft/fetch-event-source.
- * Returning false from onEvent marks a terminal event. Live `run.suspended` / `tool.outcome_unknown`
- * frames end the current connection cleanly (non-terminal pause). Replayed wait milestones
- * (`deliveryMode === 'REPLAY'`) keep reading so historical waits that have since progressed
- * continue through `run.resumed` / `tool.outcome_resolved` to completion; they park only if
- * the server closes the stream at EOF with that wait still unresolved.
+ * Returning false from onEvent marks a terminal event. Live `run.suspended` and authoritative
+ * `run.outcome_unknown` frames end the current connection cleanly (non-terminal pause);
+ * live `tool.outcome_unknown` stays open as per-intent audit evidence so sibling tools can finish.
+ * Replayed wait milestones (`deliveryMode === 'REPLAY'`) keep reading so historical waits that
+ * have since progressed continue through `run.resumed` / `tool.outcome_resolved` to completion;
+ * they park only if the server closes the stream at EOF with that wait still unresolved.
  */
 export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStreamOutcome> {
   const {
@@ -235,15 +236,24 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
           return;
         }
         const isReplay = payload.deliveryMode === 'REPLAY';
-        if (normalizedLower === 'tool.outcome_unknown' || normalizedLower === 'run.outcome_unknown') {
+        if (normalizedLower === 'tool.outcome_unknown') {
           if (isReplay) {
-            // Historical REPLAY wait milestone: keep reading in case resolution/completion follows.
+            // Historical REPLAY per-intent evidence: keep reading in case resolution/completion follows.
             const key = unknownWaitKey(payload);
             if (key) replayedUnknownKeys.add(key);
             lastReplayedWait = { kind: 'outcome-unknown', payload };
+          }
+          // On LIVE streams, tool.outcome_unknown is per-intent audit evidence only; wait for
+          // authoritative run.outcome_unknown so slow sibling tools can finish executing.
+          return;
+        }
+        if (normalizedLower === 'run.outcome_unknown') {
+          if (isReplay) {
+            // Historical REPLAY wait milestone: keep reading until resolved/resumed/terminal or EOF.
+            lastReplayedWait = { kind: 'outcome-unknown', payload };
             return;
           }
-          // Live parked wait for manual ledger reconciliation; never reconnect-loop on an unknown side effect.
+          // Live authoritative parked wait for manual ledger reconciliation; never reconnect-loop on an unknown side effect.
           outcomeUnknown = true;
           onOutcomeUnknown?.(payload);
           requestController.abort();
@@ -271,9 +281,9 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
           return;
         }
         if (normalizedLower === 'run.resumed' || normalizedLower === 'suspension.resolved') {
-          if (lastReplayedWait?.kind === 'suspended') {
-            lastReplayedWait = null;
-          }
+          // Authoritative resume/resolution clears both suspended and outcome-unknown replay waits.
+          lastReplayedWait = null;
+          replayedUnknownKeys.clear();
           return;
         }
         if (
@@ -289,6 +299,8 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
           || normalizedLower === 'tool.execution_end'
           || normalizedLower === 'tool.failed'
         ) {
+          // Sibling tool activity or mid-batch progress must never clear an unresolved outcome-unknown wait.
+          if (lastReplayedWait?.kind === 'outcome-unknown') return;
           lastReplayedWait = null;
           replayedUnknownKeys.clear();
         }

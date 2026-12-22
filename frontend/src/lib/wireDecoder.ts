@@ -421,6 +421,9 @@ export function decodeWireEvent(
     if (raw.streamEpoch !== undefined && raw.streamEpoch !== null) {
       event.streamEpoch = String(raw.streamEpoch);
     }
+    if (eventName.toLowerCase() === 'run.outcome_unknown' && !asNonEmptyString(event.state)) {
+      event.state = 'OUTCOME_UNKNOWN';
+    }
     if ('deliveryMode' in raw && raw.deliveryMode !== undefined && raw.deliveryMode !== null) {
       event.deliveryMode = normalizeDeliveryMode(raw.deliveryMode);
     }
@@ -709,6 +712,38 @@ export function decodeWireEvent(
           ...(actor ? { actor } : {}),
           ...(reason !== undefined ? { reason } : {}),
           requiresSnapshotResync: true,
+        },
+      };
+    }
+
+    case 'run.outcome_unknown': {
+      const batchId = asNonEmptyString(payload.batchId);
+      const toolCallIds = Array.isArray(payload.toolCallIds)
+        ? payload.toolCallIds
+          .map((id) => asNonEmptyString(id))
+          .filter((id): id is string => Boolean(id))
+        : undefined;
+      const reason = asString(payload.reason);
+      const errorCode = asNonEmptyString(payload.errorCode);
+      const errorMessage = asNonEmptyString(payload.errorMessage) ?? reason;
+      // Wire milestone omits full ledger/intent detail — resync authoritative RunSnapshot when absent.
+      const unknownOutcome: UnknownOutcome | undefined = isRecord(payload.unknownOutcome)
+        ? payload.unknownOutcome as unknown as UnknownOutcome
+        : undefined;
+      if (!unknownOutcome) requiresSnapshotResync = true;
+      return {
+        eventName: 'run.outcome_unknown',
+        event: {
+          ...base,
+          state: 'OUTCOME_UNKNOWN',
+          ...(batchId ? { batchId } : {}),
+          ...(toolCallIds && toolCallIds.length > 0 ? { toolCallIds } : {}),
+          ...(asFiniteNumber(payload.turnIndex) !== undefined ? { turnIndex: asFiniteNumber(payload.turnIndex) } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+          ...(errorCode ? { errorCode } : {}),
+          ...(errorMessage ? { errorMessage } : {}),
+          ...(unknownOutcome ? { unknownOutcome } : {}),
+          ...(requiresSnapshotResync ? { requiresSnapshotResync: true } : {}),
         },
       };
     }

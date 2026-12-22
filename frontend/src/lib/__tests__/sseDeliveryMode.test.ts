@@ -231,3 +231,71 @@ test('LIVE run.cancelled closes stream as terminal and forgets epoch', async () 
     assert.equal(getRunStreamEpoch(runId), null);
   });
 });
+
+test('LIVE tool.outcome_unknown stays open past sibling tool.execution_end and parks only on run.outcome_unknown', async () => {
+  const runId = 'run-live-authoritative-unknown';
+  const body = [
+    sseFrame('tool.outcome_unknown', { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-a', toolName: 'refund_order', executionKey: 'ek-a', reason: 'timeout' }, { journalCursor: 1, liveSequence: 1, deliveryMode: 'LIVE' }),
+    sseFrame('tool.execution_end', { toolCallId: 'tc-b', toolName: 'notify_ops', executionKey: 'ek-b', result: { content: [{ type: 'text', text: 'sent' }], isError: false, durationMs: 25 } }, { journalCursor: 2, liveSequence: 2, deliveryMode: 'LIVE' }),
+    sseFrame('run.outcome_unknown', { batchId: 'sb-1', toolCallIds: ['tc-a'], reason: 'awaiting reconciliation' }, { journalCursor: 3, liveSequence: 3, deliveryMode: 'LIVE' }),
+    sseFrame('run.completed', { result: { state: 'COMPLETED' } }, { journalCursor: 4, liveSequence: 4, deliveryMode: 'LIVE' }),
+  ].join('');
+  const seen: string[] = [];
+  const unknownPayloads: Array<Record<string, unknown>> = [];
+
+  await withMockSse(body, async () => {
+    const outcome = await consumeRunEvents({
+      sessionId: 'sess-1',
+      runId,
+      afterSequence: 0,
+      streamEpoch: '1',
+      signal: new AbortController().signal,
+      onOpen: () => undefined,
+      onSequence: () => undefined,
+      onOutcomeUnknown: (event) => { unknownPayloads.push(event); },
+      onEvent: (eventName) => {
+        seen.push(eventName);
+        return true;
+      },
+    });
+    assert.equal(outcome, 'outcome-unknown');
+    assert.deepEqual(seen, ['tool.outcome_unknown', 'tool.execution_end', 'run.outcome_unknown']);
+    assert.equal(unknownPayloads.length, 1);
+    assert.equal(unknownPayloads[0].type, 'run.outcome_unknown');
+    assert.equal(unknownPayloads[0].state, 'OUTCOME_UNKNOWN');
+    assert.equal(unknownPayloads[0].batchId, 'sb-1');
+    assert.deepEqual(unknownPayloads[0].toolCallIds, ['tc-a']);
+    forgetRunStreamEpoch(runId);
+  });
+});
+
+test('REPLAY tool.outcome_unknown followed by sibling tool.execution_end preserves outcome-unknown wait at EOF', async () => {
+  const runId = 'run-replay-unknown-sibling-end';
+  const body = [
+    sseFrame('tool.outcome_unknown', { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-a', toolName: 'refund_order', executionKey: 'ek-a', reason: 'timeout' }, { journalCursor: 1, deliveryMode: 'REPLAY' }),
+    sseFrame('tool.execution_end', { toolCallId: 'tc-b', toolName: 'notify_ops', executionKey: 'ek-b', result: { content: [{ type: 'text', text: 'sent' }], isError: false, durationMs: 25 } }, { journalCursor: 2, deliveryMode: 'REPLAY' }),
+  ].join('');
+  const seen: string[] = [];
+  let unknownCalls = 0;
+
+  await withMockSse(body, async () => {
+    const outcome = await consumeRunEvents({
+      sessionId: 'sess-1',
+      runId,
+      afterSequence: 0,
+      streamEpoch: '1',
+      signal: new AbortController().signal,
+      onOpen: () => undefined,
+      onSequence: () => undefined,
+      onOutcomeUnknown: () => { unknownCalls += 1; },
+      onEvent: (eventName) => {
+        seen.push(eventName);
+        return true;
+      },
+    });
+    assert.equal(outcome, 'outcome-unknown');
+    assert.equal(unknownCalls, 1);
+    assert.deepEqual(seen, ['tool.outcome_unknown', 'tool.execution_end']);
+    forgetRunStreamEpoch(runId);
+  });
+});
