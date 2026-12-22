@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.infrastructure.tools;
 
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Connection;

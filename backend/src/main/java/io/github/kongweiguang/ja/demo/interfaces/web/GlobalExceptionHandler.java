@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
-import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionNotFoundException;
-import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.agent.session.SessionBusyException;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
+import io.github.kongweiguang.ja.agent.session.SessionNotFoundException;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
 import jakarta.validation.ConstraintViolationException;
 import java.util.Locale;

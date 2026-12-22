@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
-import io.github.kongweiguang.ja.agent.application.AgentSession;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionRequest;
-import io.github.kongweiguang.ja.agent.domain.context.CompactionTrigger;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionReadView;
-import io.github.kongweiguang.ja.agent.domain.session.SessionSnapshot;
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
-import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.AgentSession;
+import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.context.CompactionTrigger;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.session.SessionReadView;
+import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
 import io.github.kongweiguang.ja.demo.application.DemoObservabilityService;
 import io.github.kongweiguang.ja.demo.application.DemoOperatorContext;

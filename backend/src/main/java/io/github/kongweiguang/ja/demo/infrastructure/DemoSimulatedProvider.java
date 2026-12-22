@@ -1,33 +1,33 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.infrastructure;
 
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.json.JsonCodec;
-import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
-import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
-import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
-import io.github.kongweiguang.ja.ai.domain.model.Message;
-import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.StopReason;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.model.ToolCall;
-import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
-import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
-import io.github.kongweiguang.ja.ai.domain.model.Usage;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
-import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
-import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
-import io.github.kongweiguang.ja.ai.domain.stream.DefaultEventStream;
-import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
-import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
-import io.github.kongweiguang.ja.ai.infrastructure.provider.AssistantMessageAccumulator;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonCodec;
+import io.github.kongweiguang.ja.ai.json.JsonNumber;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.model.MediaModality;
+import io.github.kongweiguang.ja.ai.model.Message;
+import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.StopReason;
+import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.ToolCall;
+import io.github.kongweiguang.ja.ai.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.model.Usage;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
+import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
+import io.github.kongweiguang.ja.ai.stream.DefaultEventStream;
+import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.ai.provider.AssistantMessageAccumulator;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -229,13 +229,13 @@ public final class DemoSimulatedProvider implements ModelProvider {
                             .put("refundMethod", JsonObject.builder()
                                     .put("type", "string")
                                     .put("title", "退款方式")
-                                    .put("enum", io.github.kongweiguang.ja.ai.domain.json.JsonArray.of(
-                                            new io.github.kongweiguang.ja.ai.domain.json.JsonString("ORIGINAL_PAYMENT"),
-                                            new io.github.kongweiguang.ja.ai.domain.json.JsonString("STORE_CREDIT")))
+                                    .put("enum", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                            new io.github.kongweiguang.ja.ai.json.JsonString("ORIGINAL_PAYMENT"),
+                                            new io.github.kongweiguang.ja.ai.json.JsonString("STORE_CREDIT")))
                                     .build())
                             .build())
-                    .put("required", io.github.kongweiguang.ja.ai.domain.json.JsonArray.of(
-                            new io.github.kongweiguang.ja.ai.domain.json.JsonString("refundReason")))
+                    .put("required", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                            new io.github.kongweiguang.ja.ai.json.JsonString("refundReason")))
                     .build();
             JsonObject askArgs = JsonObject.builder()
                     .put("title", "待补充退款信息")
@@ -271,8 +271,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
                         "等待只读风险审核子任务完成并汇总结果。",
                         cancellation);
                 JsonObject waitArgs = JsonObject.builder()
-                        .put("childRunIds", io.github.kongweiguang.ja.ai.domain.json.JsonArray.of(
-                                new io.github.kongweiguang.ja.ai.domain.json.JsonString(childRunId)))
+                        .put("childRunIds", io.github.kongweiguang.ja.ai.json.JsonArray.of(
+                                new io.github.kongweiguang.ja.ai.json.JsonString(childRunId)))
                         .put("requireAll", true)
                         .put("timeoutSeconds", 15)
                         .build();

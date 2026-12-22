@@ -4,14 +4,14 @@ package io.github.kongweiguang.ja.demo.application;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionKind;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
-import io.github.kongweiguang.ja.agent.infrastructure.tool.ReflectiveToolRegistrar;
-import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionKind;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.agent.tool.internal.ReflectiveToolRegistrar;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
@@ -33,7 +33,7 @@ class DemoRefundApprovalMatrixTest {
     @Test
     void approveRecordsExactlyOneLedgerEntryIncludingDuplicates() throws Exception {
         DemoRefundLedger ledger = new DemoRefundLedger();
-        try (DemoRuntimeManagerTest.Harness harness = harness(new InMemorySessionStore(), ledger)) {
+        try (DemoRuntimeManagerTest.Harness harness = harness(new InMemoryAgentStore(), ledger)) {
             DemoRuntimeManager manager = harness.manager();
             String sessionId = manager.createSession(null, OPERATOR).sessionId();
             StoredRun run = manager.startOrEnqueueRun(
@@ -71,7 +71,7 @@ class DemoRefundApprovalMatrixTest {
     @Test
     void denyRecordsNoLedgerEntry() throws Exception {
         DemoRefundLedger ledger = new DemoRefundLedger();
-        try (DemoRuntimeManagerTest.Harness harness = harness(new InMemorySessionStore(), ledger)) {
+        try (DemoRuntimeManagerTest.Harness harness = harness(new InMemoryAgentStore(), ledger)) {
             DemoRuntimeManager manager = harness.manager();
             String sessionId = manager.createSession(null, OPERATOR).sessionId();
             StoredRun run = manager.startOrEnqueueRun(
@@ -93,7 +93,7 @@ class DemoRefundApprovalMatrixTest {
     @Test
     void mixedBatchRecordsOnlyApprovedRefund() throws Exception {
         DemoRefundLedger ledger = new DemoRefundLedger();
-        try (DemoRuntimeManagerTest.Harness harness = harness(new InMemorySessionStore(), ledger)) {
+        try (DemoRuntimeManagerTest.Harness harness = harness(new InMemoryAgentStore(), ledger)) {
             DemoRuntimeManager manager = harness.manager();
             String sessionId = manager.createSession(null, OPERATOR).sessionId();
             StoredRun run = manager.startOrEnqueueRun(
@@ -137,7 +137,7 @@ class DemoRefundApprovalMatrixTest {
     @Test
     void waitingBatchRecoversAfterRestartWithoutDuplicateRefund() throws Exception {
         DemoRefundLedger ledger = new DemoRefundLedger();
-        InMemorySessionStore store = new InMemorySessionStore();
+        InMemoryAgentStore store = new InMemoryAgentStore();
         String sessionId;
         String runId;
         SuspensionBatch batch;
@@ -165,7 +165,7 @@ class DemoRefundApprovalMatrixTest {
     }
 
     private static DemoRuntimeManagerTest.Harness harness(
-            InMemorySessionStore store, DemoRefundLedger ledger) {
+            InMemoryAgentStore store, DemoRefundLedger ledger) {
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
         List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
         return DemoRuntimeManagerTest.Harness.create(

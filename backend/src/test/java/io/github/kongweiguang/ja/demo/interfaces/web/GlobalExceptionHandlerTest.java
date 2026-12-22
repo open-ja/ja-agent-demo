@@ -3,7 +3,7 @@ package io.github.kongweiguang.ja.demo.interfaces.web;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
+import io.github.kongweiguang.ja.ai.error.JaException;
 import java.time.Duration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;

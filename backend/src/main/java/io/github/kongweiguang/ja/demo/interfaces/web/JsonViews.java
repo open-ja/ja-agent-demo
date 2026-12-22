@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
-import io.github.kongweiguang.ja.ai.domain.json.JsonArray;
-import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
-import io.github.kongweiguang.ja.ai.domain.json.JsonNull;
-import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.json.JsonString;
-import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.json.JsonArray;
+import io.github.kongweiguang.ja.ai.json.JsonBoolean;
+import io.github.kongweiguang.ja.ai.json.JsonNull;
+import io.github.kongweiguang.ja.ai.json.JsonNumber;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonString;
+import io.github.kongweiguang.ja.ai.json.JsonValue;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;

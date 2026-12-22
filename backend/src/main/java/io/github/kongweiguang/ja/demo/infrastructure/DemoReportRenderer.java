@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.infrastructure;
 
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
-import io.github.kongweiguang.ja.ai.domain.model.Message;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.ai.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.model.ContentBlock;
+import io.github.kongweiguang.ja.ai.model.Message;
+import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
 import java.util.ArrayList;
 import java.util.List;
 

@@ -5,8 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.store.jdbc.JdbcSessionStore;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentStore;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.io.IOException;
@@ -47,7 +47,7 @@ class MagpieOpenAiCompatibleIntegrationTest extends AbstractRestJsonClient {
     private ObjectMapper objectMapper;
 
     @Autowired
-    private JdbcSessionStore sessionStore;
+    private JdbcAgentStore sessionStore;
 
     @Autowired
     private MeterRegistry meterRegistry;

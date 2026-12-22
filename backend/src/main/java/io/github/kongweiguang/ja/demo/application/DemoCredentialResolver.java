@@ -3,7 +3,7 @@ package io.github.kongweiguang.ja.demo.application;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.github.kongweiguang.ja.ai.domain.spi.CredentialResolver;
+import io.github.kongweiguang.ja.ai.spi.CredentialResolver;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;

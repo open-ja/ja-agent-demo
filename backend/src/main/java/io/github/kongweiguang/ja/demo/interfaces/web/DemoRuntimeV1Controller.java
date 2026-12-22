@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
-import io.github.kongweiguang.ja.agent.domain.session.AttachmentRef;
-import io.github.kongweiguang.ja.agent.domain.session.StoredAttachment;
+import io.github.kongweiguang.ja.agent.session.attachment.AttachmentRef;
+import io.github.kongweiguang.ja.agent.session.attachment.StoredAttachment;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
 import io.github.kongweiguang.ja.demo.application.DemoObservabilityService;
 import io.github.kongweiguang.ja.demo.application.DemoOperatorContext;

@@ -1,18 +1,18 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.StopReason;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
-import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
-import io.github.kongweiguang.ja.ai.domain.spi.ProviderRegistry;
-import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationTokenSource;
-import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.StopReason;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
+import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.spi.ProviderRegistry;
+import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.ai.stream.CancellationTokenSource;
+import io.github.kongweiguang.ja.ai.stream.EventStream;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;

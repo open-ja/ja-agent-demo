@@ -3,8 +3,8 @@ package io.github.kongweiguang.ja.demo.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;

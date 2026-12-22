@@ -3,46 +3,46 @@ package io.github.kongweiguang.ja.demo.interfaces.web;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
-import io.github.kongweiguang.ja.agent.domain.execution.ExecutionPhase;
-import io.github.kongweiguang.ja.agent.domain.governance.LoopGuardPolicy;
-import io.github.kongweiguang.ja.agent.domain.governance.MoneyAmount;
-import io.github.kongweiguang.ja.agent.domain.governance.RunAccounting;
-import io.github.kongweiguang.ja.agent.domain.governance.RunBudget;
-import io.github.kongweiguang.ja.agent.domain.intent.ToolIntent;
-import io.github.kongweiguang.ja.agent.domain.intent.ToolIntentState;
-import io.github.kongweiguang.ja.agent.domain.profile.RunProfile;
-import io.github.kongweiguang.ja.agent.domain.profile.RunProfileSnapshot;
-import io.github.kongweiguang.ja.agent.domain.run.RunKey;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
-import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
-import io.github.kongweiguang.ja.agent.domain.session.EntryType;
-import io.github.kongweiguang.ja.agent.domain.session.MessageCodec;
-import io.github.kongweiguang.ja.agent.domain.session.SessionEntry;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
-import io.github.kongweiguang.ja.agent.domain.subrun.SubRunPolicy;
-import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalAnswer;
-import io.github.kongweiguang.ja.agent.domain.suspension.ApprovalRequest;
-import io.github.kongweiguang.ja.agent.domain.suspension.InputRequest;
-import io.github.kongweiguang.ja.agent.domain.suspension.ItemState;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionItem;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionState;
-import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionPolicy;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.AssistantMessage;
-import io.github.kongweiguang.ja.ai.domain.model.ImageContent;
-import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.PromptCachePolicy;
-import io.github.kongweiguang.ja.ai.domain.model.StopReason;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.ai.domain.model.Usage;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
+import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
+import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
+import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
+import io.github.kongweiguang.ja.agent.governance.RunAccounting;
+import io.github.kongweiguang.ja.agent.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
+import io.github.kongweiguang.ja.agent.execution.intent.ToolIntentState;
+import io.github.kongweiguang.ja.agent.profile.RunProfile;
+import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.context.CompactionDetails;
+import io.github.kongweiguang.ja.agent.context.CompactionPayload;
+import io.github.kongweiguang.ja.agent.session.EntryType;
+import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
+import io.github.kongweiguang.ja.agent.session.SessionEntry;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
+import io.github.kongweiguang.ja.agent.suspension.ApprovalRequest;
+import io.github.kongweiguang.ja.agent.suspension.InputRequest;
+import io.github.kongweiguang.ja.agent.suspension.ItemState;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.model.AssistantMessage;
+import io.github.kongweiguang.ja.ai.model.ImageContent;
+import io.github.kongweiguang.ja.ai.model.MediaModality;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
+import io.github.kongweiguang.ja.ai.model.StopReason;
+import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.model.Usage;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.domain.output.DemoOutputContracts;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
@@ -263,7 +263,7 @@ class DemoViewMapperTest {
     /** Verifies persisted attachment metadata and exact finalEntryId structured output attachment. */
     @Test
     void messageViewExtractsAttachmentsAndStructuredOutput() {
-        var reference = new io.github.kongweiguang.ja.agent.domain.session.AttachmentRef(
+        var reference = new io.github.kongweiguang.ja.agent.session.attachment.AttachmentRef(
                 "att-1", MediaModality.IMAGE, "image/png", null, 4L, "a".repeat(64));
         UserMessage user = new UserMessage(
                 List.of(TextContent.of("查看这张图"), new ImageContent("AAAA", "image/png")),

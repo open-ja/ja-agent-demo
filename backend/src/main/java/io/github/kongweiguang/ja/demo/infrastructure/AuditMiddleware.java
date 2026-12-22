@@ -1,18 +1,18 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.infrastructure;
 
-import io.github.kongweiguang.ja.agent.domain.event.AgentEvent;
-import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
-import io.github.kongweiguang.ja.agent.domain.middleware.TurnDecision;
-import io.github.kongweiguang.ja.agent.domain.run.RunKey;
-import io.github.kongweiguang.ja.agent.domain.run.TurnContext;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.Usage;
-import io.github.kongweiguang.ja.ai.domain.stream.EventSubscriber;
-import io.github.kongweiguang.ja.ai.domain.stream.SequencedEvent;
+import io.github.kongweiguang.ja.agent.event.AgentEvent;
+import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.middleware.TurnDecision;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.TurnContext;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.model.Usage;
+import io.github.kongweiguang.ja.ai.stream.EventSubscriber;
+import io.github.kongweiguang.ja.ai.stream.SequencedEvent;
 import io.github.kongweiguang.ja.demo.application.DemoLatencyRecorder;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;

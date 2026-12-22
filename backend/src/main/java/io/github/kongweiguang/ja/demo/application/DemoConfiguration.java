@@ -1,34 +1,34 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
-import io.github.kongweiguang.ja.agent.application.AgentRuntime;
-import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
-import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
-import io.github.kongweiguang.ja.agent.domain.context.PromptSection;
-import io.github.kongweiguang.ja.agent.domain.extension.AgentExtension;
-import io.github.kongweiguang.ja.agent.domain.middleware.AgentMiddleware;
-import io.github.kongweiguang.ja.agent.domain.middleware.ToolGuardrail;
-import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
-import io.github.kongweiguang.ja.agent.domain.session.LiveEventChannel;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
-import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
-import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
-import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
-import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
+import io.github.kongweiguang.ja.agent.context.PromptSection;
+import io.github.kongweiguang.ja.agent.extension.AgentExtension;
+import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
+import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.store.AgentStore;
+import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
+import io.github.kongweiguang.ja.ai.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.spi.RetryPolicy;
+import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
-import io.github.kongweiguang.ja.mcp.application.McpExtension;
-import io.github.kongweiguang.ja.mcp.domain.McpServerConfig;
-import io.github.kongweiguang.ja.skills.application.SkillCatalog;
-import io.github.kongweiguang.ja.skills.application.SkillsExtension;
-import io.github.kongweiguang.ja.skills.infrastructure.ClasspathSkillSource;
-import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
-import io.github.kongweiguang.ja.store.jdbc.JdbcSessionSchema;
-import io.github.kongweiguang.ja.store.jdbc.JdbcSessionStore;
+import io.github.kongweiguang.ja.agent.mcp.McpExtension;
+import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
+import io.github.kongweiguang.ja.agent.skills.SkillCatalog;
+import io.github.kongweiguang.ja.agent.skills.SkillsExtension;
+import io.github.kongweiguang.ja.agent.skills.source.ClasspathSkillSource;
+import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaToolBeanScanner;
+import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentSchema;
+import io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentStore;
 import java.util.ArrayList;
 import java.util.List;
 import javax.sql.DataSource;
@@ -55,9 +55,9 @@ public class DemoConfiguration {
 
     /** Installs the idempotent Ja 1.0 10-table schema and provides the unified {@link AgentStore}. */
     @Bean
-    public JdbcSessionStore jdbcSessionStore(DataSource dataSource) {
-        JdbcSessionSchema.install(dataSource);
-        return new JdbcSessionStore(dataSource);
+    public JdbcAgentStore jdbcSessionStore(DataSource dataSource) {
+        JdbcAgentSchema.install(dataSource);
+        return new JdbcAgentStore(dataSource);
     }
 
     /** Shared transient live channel preserved across configuration hot swaps. */

@@ -1,21 +1,21 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.infrastructure.tools;
 
-import io.github.kongweiguang.ja.agent.domain.run.RunKey;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.tool.JaParam;
-import io.github.kongweiguang.ja.agent.domain.tool.JaTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ReplayPolicy;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.json.JsonString;
-import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
-import io.github.kongweiguang.ja.ai.domain.model.TextContent;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.tool.JaParam;
+import io.github.kongweiguang.ja.agent.tool.JaTool;
+import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonNumber;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonString;
+import io.github.kongweiguang.ja.ai.json.JsonValue;
+import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.demo.domain.tool.ArithmeticExpression;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
@@ -73,7 +73,7 @@ public class DemoBackendTools {
             new KnowledgeEntry(
                     "ja-jdbc",
                     "JDBC 10 表会话持久化",
-                    "JdbcSessionSchema.install 幂等安装全新 10 表 Schema，JdbcSessionStore 通过单事务 RunCommit 原子提交 Session/Run/Checkpoint/ToolIntent/Suspension/Journal。",
+                    "JdbcAgentSchema.install 幂等安装全新 10 表 Schema，JdbcAgentStore 通过单事务 RunCommit 原子提交 Session/Run/Checkpoint/ToolIntent/Suspension/Journal。",
                     "jdbc h2 postgresql persistence transaction branch checkpoint intent"),
             new KnowledgeEntry(
                     "ja-suspension",

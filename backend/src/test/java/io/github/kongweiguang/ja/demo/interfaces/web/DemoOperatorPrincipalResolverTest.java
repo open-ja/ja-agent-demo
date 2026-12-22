@@ -4,7 +4,7 @@ package io.github.kongweiguang.ja.demo.interfaces.web;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.demo.application.DemoOperatorContext;
 import io.github.kongweiguang.ja.demo.application.DemoProperties;
 import org.junit.jupiter.api.Test;

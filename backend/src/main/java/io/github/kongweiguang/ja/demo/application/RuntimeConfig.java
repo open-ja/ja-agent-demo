@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
-import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
-import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;

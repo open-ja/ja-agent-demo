@@ -2,8 +2,8 @@
 package io.github.kongweiguang.ja.demo.application;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 
 /**
  * Partial configuration change accepted by the application service.

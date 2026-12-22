@@ -3,13 +3,13 @@ package io.github.kongweiguang.ja.demo.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
-import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
-import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
-import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.model.MediaModality;
+import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.Test;

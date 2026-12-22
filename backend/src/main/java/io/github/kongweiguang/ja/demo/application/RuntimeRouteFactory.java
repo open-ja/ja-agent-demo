@@ -1,17 +1,17 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
-import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
-import io.github.kongweiguang.ja.ai.domain.model.CompatibilityProfile;
-import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
-import io.github.kongweiguang.ja.ai.domain.model.ModelApi;
-import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.agent.domain.context.ContextBudget;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
+import io.github.kongweiguang.ja.ai.model.MediaModality;
+import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.context.ContextBudget;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
-import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import java.net.URI;
 import java.util.LinkedHashSet;
 import java.util.Locale;

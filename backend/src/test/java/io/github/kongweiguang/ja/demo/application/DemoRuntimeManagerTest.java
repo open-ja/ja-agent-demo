@@ -6,56 +6,56 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import io.github.kongweiguang.ja.agent.application.delivery.EventDelivery;
-import io.github.kongweiguang.ja.agent.application.delivery.InMemoryLiveEventChannel;
-import io.github.kongweiguang.ja.agent.domain.intent.OutcomeDisposition;
-import io.github.kongweiguang.ja.agent.domain.run.RunKey;
-import io.github.kongweiguang.ja.agent.domain.run.RunState;
-import io.github.kongweiguang.ja.agent.domain.session.AgentStore;
-import io.github.kongweiguang.ja.agent.domain.session.SessionBusyException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionConflictException;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.agent.domain.session.StoredRun;
-import io.github.kongweiguang.ja.agent.domain.session.SuspensionSubmitResult;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionBatch;
-import io.github.kongweiguang.ja.agent.domain.suspension.SuspensionKind;
-import io.github.kongweiguang.ja.agent.domain.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolCallContext;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolFlags;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolResult;
-import io.github.kongweiguang.ja.agent.domain.tool.ToolUpdateSink;
-import io.github.kongweiguang.ja.agent.infrastructure.store.InMemorySessionStore;
-import io.github.kongweiguang.ja.agent.infrastructure.tool.ReflectiveToolRegistrar;
-import io.github.kongweiguang.ja.agent.infrastructure.wire.AgentEventWireCodec;
-import io.github.kongweiguang.ja.ai.domain.error.JaErrorCode;
-import io.github.kongweiguang.ja.ai.domain.error.JaException;
-import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
-import io.github.kongweiguang.ja.ai.domain.model.CompletionRequest;
-import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
-import io.github.kongweiguang.ja.ai.domain.model.ModelRef;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
-import io.github.kongweiguang.ja.ai.domain.model.ToolDefinition;
-import io.github.kongweiguang.ja.ai.domain.model.ToolResultMessage;
-import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
-import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
-import io.github.kongweiguang.ja.ai.domain.spi.ModelProvider;
-import io.github.kongweiguang.ja.ai.domain.spi.RetryPolicy;
-import io.github.kongweiguang.ja.ai.domain.stream.AssistantMessageEvent;
-import io.github.kongweiguang.ja.ai.domain.stream.CancellationToken;
-import io.github.kongweiguang.ja.ai.domain.stream.EventStream;
-import io.github.kongweiguang.ja.ai.infrastructure.http.OkHttpTransport;
-import io.github.kongweiguang.ja.ai.infrastructure.json.JacksonJsonCodec;
-import io.github.kongweiguang.ja.ai.infrastructure.provider.MockModelProvider;
+import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
+import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
+import io.github.kongweiguang.ja.agent.run.RunKey;
+import io.github.kongweiguang.ja.agent.run.RunState;
+import io.github.kongweiguang.ja.agent.store.AgentStore;
+import io.github.kongweiguang.ja.agent.session.SessionBusyException;
+import io.github.kongweiguang.ja.agent.session.SessionConflictException;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.StoredRun;
+import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.suspension.SuspensionKind;
+import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.agent.tool.internal.ReflectiveToolRegistrar;
+import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
+import io.github.kongweiguang.ja.ai.error.JaErrorCode;
+import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.model.CompletionRequest;
+import io.github.kongweiguang.ja.ai.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.model.ToolDefinition;
+import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
+import io.github.kongweiguang.ja.ai.model.UserMessage;
+import io.github.kongweiguang.ja.ai.spi.HttpTransport;
+import io.github.kongweiguang.ja.ai.spi.ModelProvider;
+import io.github.kongweiguang.ja.ai.spi.RetryPolicy;
+import io.github.kongweiguang.ja.ai.stream.AssistantMessageEvent;
+import io.github.kongweiguang.ja.ai.stream.CancellationToken;
+import io.github.kongweiguang.ja.ai.stream.EventStream;
+import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
+import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
+import io.github.kongweiguang.ja.ai.provider.MockModelProvider;
 import io.github.kongweiguang.ja.demo.domain.output.DemoOutputContracts;
 import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
-import io.github.kongweiguang.ja.mcp.application.McpExtension;
-import io.github.kongweiguang.ja.skills.application.SkillCatalog;
-import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.agent.mcp.McpExtension;
+import io.github.kongweiguang.ja.agent.skills.SkillCatalog;
+import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaToolBeanScanner;
+import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -93,7 +93,7 @@ class DemoRuntimeManagerTest {
     void registersOrderAssistantRiskReviewerAndGeneralAssistantProfiles() throws Exception {
         TestProvider provider = new TestProvider(
                 request -> new MockModelProvider().enqueueText("ok"));
-        try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             var profiles = harness.manager().profiles();
             assertThat(profiles).extracting(profile -> profile.id())
                     .containsExactly("order-assistant", "risk-reviewer", "general-assistant");
@@ -122,7 +122,7 @@ class DemoRuntimeManagerTest {
             }
             return mock;
         });
-        try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of(refundTool))) {
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of(refundTool))) {
             DemoRuntimeManager manager = harness.manager();
             String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
             String prompt = "演示一笔退款审批";
@@ -166,7 +166,7 @@ class DemoRuntimeManagerTest {
     void operatorPartitionIsolatesSessionsAndRuns() throws Exception {
         TestProvider provider = new TestProvider(
                 request -> new MockModelProvider().enqueueText("done"));
-        try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             DemoRuntimeManager manager = harness.manager();
             DemoOperatorContext alice = DemoOperatorContext.authenticated("alice");
             DemoOperatorContext bob = DemoOperatorContext.authenticated("bob");
@@ -198,7 +198,7 @@ class DemoRuntimeManagerTest {
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
         List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
         try (Harness harness = Harness.create(
-                new InMemorySessionStore(), new DemoSimulatedProvider(), tools, backendTools, ledger)) {
+                new InMemoryAgentStore(), new DemoSimulatedProvider(), tools, backendTools, ledger)) {
             DemoRuntimeManager manager = harness.manager();
             String sessionId = manager.createSession("flagship drill", DEFAULT_OP).sessionId();
             StoredRun started = manager.startOrEnqueueRun(
@@ -275,7 +275,7 @@ class DemoRuntimeManagerTest {
                 + "\"findings\":[\"timeouts\"],\"suggestions\":[\"rollback\"]}";
         TestProvider provider = new TestProvider(
                 request -> new MockModelProvider().enqueueText(json));
-        try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             DemoRuntimeManager manager = harness.manager();
             String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
             StoredRun started = manager.startOrEnqueueRun(
@@ -307,7 +307,7 @@ class DemoRuntimeManagerTest {
             captured.set(request);
             return new MockModelProvider().enqueueText("attachment received");
         });
-        try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             DemoRuntimeManager manager = harness.manager();
             String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
             String base64 = Base64.getEncoder().encodeToString("hello".getBytes(StandardCharsets.UTF_8));
@@ -338,7 +338,7 @@ class DemoRuntimeManagerTest {
             }
             return new MockModelProvider().enqueueText("risk review ok");
         });
-        try (Harness harness = Harness.create(new InMemorySessionStore(), provider, List.of())) {
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             DemoRuntimeManager manager = harness.manager();
             String sessionId = manager.createSession(null, DEFAULT_OP).sessionId();
             StoredRun parent = manager.startOrEnqueueRun(
@@ -499,7 +499,7 @@ class DemoRuntimeManagerTest {
         }
 
         @Override
-        public EventStream<AssistantMessageEvent, io.github.kongweiguang.ja.ai.domain.model.AssistantMessage>
+        public EventStream<AssistantMessageEvent, io.github.kongweiguang.ja.ai.model.AssistantMessage>
                 stream(CompletionRequest request, CancellationToken cancellation) {
             MockModelProvider mock = factory.apply(request);
             CompletionRequest rewritten = CompletionRequest.Builder.from(request)

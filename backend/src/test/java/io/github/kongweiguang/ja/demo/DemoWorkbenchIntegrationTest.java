@@ -4,8 +4,8 @@ package io.github.kongweiguang.ja.demo;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import io.github.kongweiguang.ja.agent.domain.session.SessionKey;
-import io.github.kongweiguang.ja.store.jdbc.JdbcSessionStore;
+import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentStore;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -40,7 +40,7 @@ class DemoWorkbenchIntegrationTest extends AbstractRestJsonClient {
     private static final String TEST_KEY = "sk-test-only-not-a-real-credential-1234";
 
     @Autowired
-    private JdbcSessionStore sessionStore;
+    private JdbcAgentStore sessionStore;
 
     @Autowired
     private MeterRegistry meterRegistry;

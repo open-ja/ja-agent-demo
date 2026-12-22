@@ -1,17 +1,17 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
-import io.github.kongweiguang.ja.agent.domain.context.CompactionOutcome;
-import io.github.kongweiguang.ja.agent.domain.session.CompactionDetails;
-import io.github.kongweiguang.ja.agent.domain.session.CompactionPayload;
-import io.github.kongweiguang.ja.ai.domain.model.Usage;
+import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.context.CompactionDetails;
+import io.github.kongweiguang.ja.agent.context.CompactionPayload;
+import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ApprovalMetricsView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ObservabilitySummary;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SubRunMetricsView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.TokenMetricsView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolMetricsView;
-import io.github.kongweiguang.ja.observability.application.ObservabilityMiddleware;
-import io.github.kongweiguang.ja.observability.infrastructure.MicrometerAgentMetrics;
+import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
+import io.github.kongweiguang.ja.agent.observability.micrometer.MicrometerAgentMetrics;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;

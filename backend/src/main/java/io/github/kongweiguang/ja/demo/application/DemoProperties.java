@@ -296,7 +296,7 @@ public class DemoProperties {
          * everything else off. This prevents an incomplete override from accidentally advertising
          * capabilities the gateway does not actually support.
          */
-        io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities toCapabilities() {
+        io.github.kongweiguang.ja.ai.model.ModelCapabilities toCapabilities() {
             boolean toolsValue = tools == null || tools;
             boolean structuredValue = structuredOutput != null && structuredOutput;
             boolean imageValue = image != null && image;
@@ -304,29 +304,29 @@ public class DemoProperties {
             boolean textDocValue = textDocument == null || textDocument;
             boolean toolChoiceValue = toolChoice != null && toolChoice;
 
-            java.util.Set<io.github.kongweiguang.ja.ai.domain.model.MediaModality> modalities =
+            java.util.Set<io.github.kongweiguang.ja.ai.model.MediaModality> modalities =
                     new java.util.LinkedHashSet<>();
-            modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.TEXT);
+            modalities.add(io.github.kongweiguang.ja.ai.model.MediaModality.TEXT);
             if (imageValue) {
-                modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.IMAGE);
+                modalities.add(io.github.kongweiguang.ja.ai.model.MediaModality.IMAGE);
             }
             if (pdfValue) {
-                modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.PDF);
+                modalities.add(io.github.kongweiguang.ja.ai.model.MediaModality.PDF);
             }
             if (textDocValue) {
-                modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.TEXT_DOCUMENT);
+                modalities.add(io.github.kongweiguang.ja.ai.model.MediaModality.TEXT_DOCUMENT);
             }
 
             java.util.Set<String> mimeTypes = RuntimeRouteFactory.mimeTypesFor(modalities);
 
-            return new io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities(
+            return new io.github.kongweiguang.ja.ai.model.ModelCapabilities(
                     toolsValue,
                     structuredValue,
                     structuredValue,
                     toolChoiceValue,
                     modalities,
                     mimeTypes,
-                    io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits.defaults());
+                    io.github.kongweiguang.ja.ai.model.AttachmentLimits.defaults());
         }
     }
 

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.domain.output;
 
-import io.github.kongweiguang.ja.agent.application.OutputContracts;
-import io.github.kongweiguang.ja.agent.domain.output.OutputContract;
+import io.github.kongweiguang.ja.agent.output.OutputContracts;
+import io.github.kongweiguang.ja.agent.output.OutputContract;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;

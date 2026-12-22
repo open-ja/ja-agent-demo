@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.interfaces.web;
 
-import io.github.kongweiguang.ja.agent.domain.tool.ToolExecutionMode;
-import io.github.kongweiguang.ja.ai.domain.model.ThinkingLevel;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.application.LlmConnectionTester;
@@ -12,7 +12,7 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigRespons
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigTestResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigUpdateRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillDetailResponse;
-import io.github.kongweiguang.ja.skills.domain.SkillDocument;
+import io.github.kongweiguang.ja.agent.skills.SkillDocument;
 import jakarta.validation.Valid;
 import java.util.Locale;
 import org.springframework.web.bind.annotation.GetMapping;
