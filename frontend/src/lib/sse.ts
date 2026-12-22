@@ -57,7 +57,8 @@ function unknownWaitKey(event: AgentStreamEvent): string | null {
  * Consume a finite or long-lived SSE response via @microsoft/fetch-event-source.
  * Returning false from onEvent marks a terminal event. Live `run.suspended` and authoritative
  * `run.outcome_unknown` frames end the current connection cleanly (non-terminal pause);
- * live `tool.outcome_unknown` stays open as per-intent audit evidence so sibling tools can finish.
+ * `tool.outcome_unknown` stays open as per-intent audit evidence on both LIVE and REPLAY streams
+ * so sibling tools can finish (and clean EOF without `run.outcome_unknown` reconnects as `'eof'`).
  * Replayed wait milestones (`deliveryMode === 'REPLAY'`) keep reading so historical waits that
  * have since progressed continue through `run.resumed` / `tool.outcome_resolved` to completion;
  * they park only if the server closes the stream at EOF with that wait still unresolved.
@@ -238,13 +239,14 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
         const isReplay = payload.deliveryMode === 'REPLAY';
         if (normalizedLower === 'tool.outcome_unknown') {
           if (isReplay) {
-            // Historical REPLAY per-intent evidence: keep reading in case resolution/completion follows.
+            // Historical REPLAY per-intent evidence: record the key supplementally only;
+            // do not set lastReplayedWait so clean EOF without authoritative run.outcome_unknown
+            // reconnects ('eof') while sibling tools continue running (P1-04).
             const key = unknownWaitKey(payload);
             if (key) replayedUnknownKeys.add(key);
-            lastReplayedWait = { kind: 'outcome-unknown', payload };
           }
-          // On LIVE streams, tool.outcome_unknown is per-intent audit evidence only; wait for
-          // authoritative run.outcome_unknown so slow sibling tools can finish executing.
+          // On both REPLAY and LIVE streams, tool.outcome_unknown is per-intent audit evidence only;
+          // wait for authoritative run.outcome_unknown so slow sibling tools can finish executing.
           return;
         }
         if (normalizedLower === 'run.outcome_unknown') {

@@ -112,12 +112,13 @@ test('REPLAY run.suspended followed immediately by server EOF parks cleanly', as
   });
 });
 
-test('REPLAY parallel batch with partial outcome resolution still parks on EOF', async () => {
+test('REPLAY parallel batch with authoritative run.outcome_unknown and partial resolution still parks on EOF', async () => {
   const runId = 'run-replay-partial-unknown';
   const body = [
     sseFrame('tool.outcome_unknown', { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-1', toolName: 'refund_order', executionKey: 'ek-1', reason: 'timeout' }, { journalCursor: 1, deliveryMode: 'REPLAY' }),
     sseFrame('tool.outcome_unknown', { batchId: 'sb-1', callIndex: 1, toolCallId: 'tc-2', toolName: 'charge_card', executionKey: 'ek-2', reason: 'timeout' }, { journalCursor: 2, deliveryMode: 'REPLAY' }),
-    sseFrame('tool.outcome_resolved', { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-1', disposition: 'CONFIRM_SUCCEEDED', actor: 'ops', reason: 'verified' }, { journalCursor: 3, deliveryMode: 'REPLAY' }),
+    sseFrame('run.outcome_unknown', { batchId: 'sb-1', toolCallIds: ['tc-1', 'tc-2'], reason: 'awaiting reconciliation' }, { journalCursor: 3, deliveryMode: 'REPLAY' }),
+    sseFrame('tool.outcome_resolved', { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-1', disposition: 'CONFIRM_SUCCEEDED', actor: 'ops', reason: 'verified' }, { journalCursor: 4, deliveryMode: 'REPLAY' }),
   ].join('');
   let unknownCalls = 0;
 
@@ -269,7 +270,7 @@ test('LIVE tool.outcome_unknown stays open past sibling tool.execution_end and p
   });
 });
 
-test('REPLAY tool.outcome_unknown followed by sibling tool.execution_end preserves outcome-unknown wait at EOF', async () => {
+test('REPLAY tool.outcome_unknown followed by sibling tool.execution_end and EOF returns eof without parking', async () => {
   const runId = 'run-replay-unknown-sibling-end';
   const body = [
     sseFrame('tool.outcome_unknown', { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-a', toolName: 'refund_order', executionKey: 'ek-a', reason: 'timeout' }, { journalCursor: 1, deliveryMode: 'REPLAY' }),
@@ -293,9 +294,36 @@ test('REPLAY tool.outcome_unknown followed by sibling tool.execution_end preserv
         return true;
       },
     });
-    assert.equal(outcome, 'outcome-unknown');
-    assert.equal(unknownCalls, 1);
+    assert.equal(outcome, 'eof');
+    assert.equal(unknownCalls, 0);
     assert.deepEqual(seen, ['tool.outcome_unknown', 'tool.execution_end']);
+    forgetRunStreamEpoch(runId);
+  });
+});
+
+test('REPLAY tool.outcome_unknown followed immediately by EOF without run.outcome_unknown returns eof', async () => {
+  const runId = 'run-replay-unknown-only-eof';
+  const body = sseFrame(
+    'tool.outcome_unknown',
+    { batchId: 'sb-1', callIndex: 0, toolCallId: 'tc-only', toolName: 'refund_order', executionKey: 'ek-only', reason: 'timeout' },
+    { journalCursor: 1, deliveryMode: 'REPLAY' },
+  );
+  let unknownCalls = 0;
+
+  await withMockSse(body, async () => {
+    const outcome = await consumeRunEvents({
+      sessionId: 'sess-1',
+      runId,
+      afterSequence: 0,
+      streamEpoch: '1',
+      signal: new AbortController().signal,
+      onOpen: () => undefined,
+      onSequence: () => undefined,
+      onOutcomeUnknown: () => { unknownCalls += 1; },
+      onEvent: () => true,
+    });
+    assert.equal(outcome, 'eof');
+    assert.equal(unknownCalls, 0);
     forgetRunStreamEpoch(runId);
   });
 });
