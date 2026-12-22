@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
 import type { ComposerMode, DraftAttachment } from '../../types';
+import { findUnsupportedAttachments, resolveAttachmentPolicy } from '../../lib/attachmentValidation';
 import { cn, storageGet, storageSet } from '../../lib/utils';
 import { Button, IconButton } from '../ui/Button';
 import { AttachmentTray } from './AttachmentTray';
@@ -30,8 +31,6 @@ interface ComposerProps {
   onSubmit: (text: string, mode?: ComposerMode, options?: ComposerSubmitOptions) => Promise<boolean>;
 }
 
-const ACCEPTED_ATTACHMENTS = 'image/png,image/jpeg,image/webp,image/gif,application/pdf,text/plain,text/markdown,text/csv,application/json';
-
 const connectionLabels = {
   idle: '等待输入',
   connecting: '正在建立实时连接',
@@ -44,6 +43,7 @@ const connectionLabels = {
 /** The textarea stays editable during runs; only the submit intent changes between run and steer modes. */
 export function Composer({ submitting, onSubmit }: ComposerProps) {
   const {
+    config,
     isRunning,
     activeRunId,
     suspendedRunId,
@@ -61,6 +61,8 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     selectedOutputStrategy,
     setSelectedOutputContract,
   } = useStudio();
+  const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
+  const unsupportedStaged = findUnsupportedAttachments(attachments.attachments, config?.modelCapabilities);
   // P1-05: text drafts are session-scoped via the provider, not component-level state.
   // Switching sessions preserves each session's own draft text.
   const text = draftText;
@@ -89,7 +91,8 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   async function handleSubmit(): Promise<void> {
     const trimmed = text.trim();
     const staged = attachments.attachments;
-    const canSubmit = isRunning ? trimmed.length > 0 : trimmed.length > 0 || staged.length > 0;
+    const hasUnsupported = !isRunning && unsupportedStaged.length > 0;
+    const canSubmit = isRunning ? trimmed.length > 0 : (trimmed.length > 0 || staged.length > 0) && !hasUnsupported;
     if (!canSubmit || submitting || stopping || isWaitingApproval) return;
 
     // Steer/follow-up endpoints are text-only, so files and output contracts only apply to new runs.
@@ -138,7 +141,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   /** Accepts picker files and clears the native value so selecting the same file twice still fires change. */
   function handleFileChange(event: ChangeEvent<HTMLInputElement>): void {
     // P1-05: apply identical submission-disabled eligibility to picker, paste AND drag/drop.
-    if (attachDisabled) {
+    if (attachDisabled || !attachmentPolicy.supportsAttachments) {
       event.target.value = '';
       return;
     }
@@ -184,9 +187,12 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   }
 
   const attachDisabled = isRunning || isWaitingApproval || submitting || stopping;
+  const pickerDisabled = attachDisabled || !attachmentPolicy.supportsAttachments;
+  const hasUnsupportedStaged = !isRunning && unsupportedStaged.length > 0;
   const submitDisabled = stopping
     || isWaitingApproval
     || submitting
+    || hasUnsupportedStaged
     || !(isRunning ? text.trim().length > 0 : text.trim().length > 0 || attachments.attachments.length > 0);
 
   return (
@@ -223,6 +229,14 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
               <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               {correctionStatus.trim() ? correctionStatus : '正在校验并重新生成结构化结果…'}
             </span>
+          </div>
+        )}
+        {hasUnsupportedStaged && (
+          <div role="alert" className="mb-2 flex items-start gap-2 rounded-xl border border-warning/25 bg-warning/[0.07] px-3 py-2 text-xs leading-5 text-warning">
+            <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <p className="min-w-0 flex-1 break-words">
+              当前模型不支持已添加的附件（{unsupportedStaged.map((item) => `「${item.name}」`).join('、')}），请移除后再发送，或在设置中切换支持多模态的模型 / Demo 模式。
+            </p>
           </div>
         )}
         {attachments.errors.length > 0 && (
@@ -317,18 +331,18 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept={ACCEPTED_ATTACHMENTS}
+                accept={attachmentPolicy.acceptAttribute}
                 onChange={handleFileChange}
-                disabled={attachDisabled}
+                disabled={pickerDisabled}
                 tabIndex={-1}
                 aria-hidden="true"
                 className="hidden"
               />
               <IconButton
                 type="button"
-                label="添加附件（图片、PDF 或文本）"
+                label={attachmentPolicy.pickerLabel}
                 onClick={() => fileInputRef.current?.click()}
-                disabled={attachDisabled}
+                disabled={pickerDisabled}
               >
                 <Paperclip className="h-4 w-4" />
               </IconButton>

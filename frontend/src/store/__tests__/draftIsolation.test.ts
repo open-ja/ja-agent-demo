@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   ATTACHMENT_LIMITS,
   attachmentStorageKey,
+  findUnsupportedAttachments,
   modalityForMime,
   removeAttachmentsByIds,
+  resolveAttachmentPolicy,
   resolveMimeType,
   validateAttachmentFile,
 } from '../../lib/attachmentValidation.ts';
+import type { ModelCapabilities } from '../../types.ts';
 import { isSafeAttachmentUrl } from '../../lib/utils.ts';
 import { draftStorageKey } from '../draftRevisions.ts';
 
@@ -172,4 +175,108 @@ test('P2-05: malformed paths are rejected', () => {
   assert.equal(isSafeAttachmentUrl('/other/path'), false);
   assert.equal(isSafeAttachmentUrl(undefined), false);
   assert.equal(isSafeAttachmentUrl(''), false);
+});
+
+// --- Model-capability-aware attachment validation ---
+
+const CONSERVATIVE_CAPS: ModelCapabilities = {
+  tools: true,
+  nativeJsonSchema: false,
+  nativeJsonSchemaWithTools: false,
+  namedToolChoice: false,
+  inputModalities: ['TEXT', 'TEXT_DOCUMENT'],
+  allowedMimeTypes: ['application/json', 'text/csv', 'text/markdown', 'text/plain'],
+  maxFileBytes: ATTACHMENT_LIMITS.maxFileBytes,
+  maxRequestBytes: ATTACHMENT_LIMITS.maxRequestBytes,
+  maxAttachmentsPerMessage: ATTACHMENT_LIMITS.maxAttachmentsPerMessage,
+  maxAttachmentsPerRequest: 16,
+};
+
+const DEMO_CAPS: ModelCapabilities = {
+  tools: true,
+  nativeJsonSchema: true,
+  nativeJsonSchemaWithTools: true,
+  namedToolChoice: true,
+  inputModalities: ['TEXT', 'IMAGE', 'PDF', 'TEXT_DOCUMENT'],
+  allowedMimeTypes: [...ATTACHMENT_LIMITS.allowedMimeTypes],
+  maxFileBytes: ATTACHMENT_LIMITS.maxFileBytes,
+  maxRequestBytes: ATTACHMENT_LIMITS.maxRequestBytes,
+  maxAttachmentsPerMessage: ATTACHMENT_LIMITS.maxAttachmentsPerMessage,
+  maxAttachmentsPerRequest: 16,
+};
+
+const TEXT_ONLY_CAPS: ModelCapabilities = {
+  tools: true,
+  nativeJsonSchema: false,
+  nativeJsonSchemaWithTools: false,
+  namedToolChoice: false,
+  inputModalities: ['TEXT'],
+  allowedMimeTypes: [],
+  maxFileBytes: ATTACHMENT_LIMITS.maxFileBytes,
+  maxRequestBytes: ATTACHMENT_LIMITS.maxRequestBytes,
+  maxAttachmentsPerMessage: 0,
+  maxAttachmentsPerRequest: 0,
+};
+
+test('resolveAttachmentPolicy restricts accept list and copy for conservative capabilities', () => {
+  const policy = resolveAttachmentPolicy(CONSERVATIVE_CAPS);
+  assert.equal(policy.supportsAttachments, true);
+  assert.deepEqual(policy.allowedMimeTypes, ['application/json', 'text/csv', 'text/markdown', 'text/plain']);
+  assert.equal(policy.acceptAttribute.includes('image/'), false);
+  assert.equal(policy.acceptAttribute.includes('application/pdf'), false);
+  assert.match(policy.pickerLabel, /不支持图片\/PDF/);
+  assert.match(policy.dropTitle, /文本附件/);
+});
+
+test('resolveAttachmentPolicy defensively drops MIME types whose modality is not declared', () => {
+  const mismatched: ModelCapabilities = {
+    ...CONSERVATIVE_CAPS,
+    allowedMimeTypes: ['text/plain', 'application/pdf', 'image/png'],
+  };
+  const policy = resolveAttachmentPolicy(mismatched);
+  assert.deepEqual(policy.allowedMimeTypes, ['text/plain']);
+});
+
+test('validateAttachmentFile enforces active model modalities and accepts full demo capabilities', () => {
+  const ctx = { currentCount: 0, currentTotalBytes: 0 };
+  const imageErr = validateAttachmentFile({ name: 'seal.png', size: 1024, mimeType: 'image/png' }, ctx, CONSERVATIVE_CAPS);
+  assert.match(imageErr ?? '', /不支持图片附件/);
+  assert.match(imageErr ?? '', /Demo 模式/);
+
+  const pdfErr = validateAttachmentFile({ name: 'spec.pdf', size: 1024, mimeType: 'application/pdf' }, ctx, CONSERVATIVE_CAPS);
+  assert.match(pdfErr ?? '', /不支持PDF附件/);
+
+  assert.equal(validateAttachmentFile({ name: 'notes.md', size: 512, mimeType: 'text/markdown' }, ctx, CONSERVATIVE_CAPS), null);
+  assert.equal(validateAttachmentFile({ name: 'data.json', size: 512, mimeType: 'application/json' }, ctx, CONSERVATIVE_CAPS), null);
+  assert.equal(validateAttachmentFile({ name: 'seal.png', size: 1024, mimeType: 'image/png' }, ctx, DEMO_CAPS), null);
+  assert.equal(validateAttachmentFile({ name: 'spec.pdf', size: 1024, mimeType: 'application/pdf' }, ctx, DEMO_CAPS), null);
+});
+
+test('text-only capabilities disable attachments and reject any file cleanly', () => {
+  const policy = resolveAttachmentPolicy(TEXT_ONLY_CAPS);
+  assert.equal(policy.supportsAttachments, false);
+  assert.equal(policy.acceptAttribute, '');
+  const err = validateAttachmentFile(
+    { name: 'notes.txt', size: 128, mimeType: 'text/plain' },
+    { currentCount: 0, currentTotalBytes: 0 },
+    TEXT_ONLY_CAPS,
+  );
+  assert.match(err ?? '', /当前模型不支持上传附件/);
+});
+
+test('findUnsupportedAttachments flags staged files incompatible after model switch', () => {
+  const staged = [
+    { id: '1', name: 'seal.png', mimeType: 'image/png', modality: 'IMAGE' as const },
+    { id: '2', name: 'notes.txt', mimeType: 'text/plain', modality: 'TEXT_DOCUMENT' as const },
+    { id: '3', name: 'spec.pdf', mimeType: 'application/pdf', modality: 'PDF' as const },
+  ];
+  assert.deepEqual(
+    findUnsupportedAttachments(staged, CONSERVATIVE_CAPS).map((item) => item.id),
+    ['1', '3'],
+  );
+  assert.deepEqual(findUnsupportedAttachments(staged, DEMO_CAPS), []);
+  assert.deepEqual(
+    findUnsupportedAttachments(staged, TEXT_ONLY_CAPS).map((item) => item.id),
+    ['1', '2', '3'],
+  );
 });

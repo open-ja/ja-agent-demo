@@ -317,16 +317,7 @@ public class DemoProperties {
                 modalities.add(io.github.kongweiguang.ja.ai.domain.model.MediaModality.TEXT_DOCUMENT);
             }
 
-            java.util.Set<String> mimeTypes = new java.util.LinkedHashSet<>();
-            if (imageValue) {
-                mimeTypes.addAll(io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits.DEFAULT_IMAGE_MIME_TYPES);
-            }
-            if (pdfValue) {
-                mimeTypes.add("application/pdf");
-            }
-            if (textDocValue) {
-                mimeTypes.addAll(io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits.DEFAULT_DOCUMENT_MIME_TYPES);
-            }
+            java.util.Set<String> mimeTypes = RuntimeRouteFactory.mimeTypesFor(modalities);
 
             return new io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities(
                     toolsValue,
@@ -334,7 +325,7 @@ public class DemoProperties {
                     structuredValue,
                     toolChoiceValue,
                     modalities,
-                    mimeTypes.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(mimeTypes),
+                    mimeTypes,
                     io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits.defaults());
         }
     }

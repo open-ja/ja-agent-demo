@@ -8,6 +8,8 @@ export interface AttachmentDropZoneProps {
   onFiles: (files: File[]) => void;
   children: ReactNode;
   className?: string;
+  title?: string;
+  description?: string;
 }
 
 function hasFilePayload(event: DragEvent<HTMLElement>): boolean {
@@ -21,7 +23,14 @@ function hasFilePayload(event: DragEvent<HTMLElement>): boolean {
  * Wraps the chat workspace with a nested drag counter: enter/leave events fire for every child
  * element, so only a zero-depth transition toggles the overlay or hides it mid-drag.
  */
-export function AttachmentDropZone({ disabled = false, onFiles, children, className }: AttachmentDropZoneProps) {
+export function AttachmentDropZone({
+  disabled = false,
+  onFiles,
+  children,
+  className,
+  title = '释放以添加图片或 PDF 附件',
+  description = '支持 PNG、JPG、WebP、GIF、PDF 以及文本 / JSON 文件',
+}: AttachmentDropZoneProps) {
   const [dragging, setDragging] = useState(false);
   const dragDepthRef = useRef(0);
 
@@ -101,8 +110,8 @@ export function AttachmentDropZone({ disabled = false, onFiles, children, classN
             <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent/10 text-accent">
               <Upload className="h-5 w-5" />
             </span>
-            <p className="text-sm font-semibold text-ink">释放以添加图片或 PDF 附件</p>
-            <p className="text-[11px] leading-5 text-muted">支持 PNG、JPG、WebP、GIF、PDF 以及文本 / JSON 文件</p>
+            <p className="text-sm font-semibold text-ink">{title}</p>
+            <p className="text-[11px] leading-5 text-muted">{description}</p>
           </div>
         </div>
       )}

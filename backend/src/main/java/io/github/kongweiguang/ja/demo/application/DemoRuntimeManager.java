@@ -53,6 +53,7 @@ import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.domain.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.domain.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.domain.model.Message;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.domain.model.TextContent;
 import io.github.kongweiguang.ja.ai.domain.model.UserMessage;
 import io.github.kongweiguang.ja.ai.domain.spi.HttpTransport;
@@ -223,6 +224,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
     /** Returns the current non-secret configuration snapshot. */
     public RuntimeConfig currentConfig() {
         return currentSnapshot().config();
+    }
+
+    /** Returns the active runtime model's truthful capabilities for transport projection. */
+    public ModelCapabilities currentModelCapabilities() {
+        return currentRuntime().model().capabilities();
     }
 
     /**

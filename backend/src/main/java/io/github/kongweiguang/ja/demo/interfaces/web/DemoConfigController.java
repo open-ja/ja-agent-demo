@@ -44,7 +44,8 @@ public class DemoConfigController {
     @GetMapping("/config")
     public ConfigResponse config() {
         DemoRuntimeManager.RuntimeSnapshot snapshot = manager.currentSnapshot();
-        return DemoViewMapper.config(snapshot.config(), snapshot.credentials().status());
+        return DemoViewMapper.config(
+                snapshot.config(), snapshot.credentials().status(), manager.currentModelCapabilities());
     }
 
     /** Applies a validated partial configuration change and rebuilds the runtime generation. */
@@ -81,7 +82,10 @@ public class DemoConfigController {
     @GetMapping("/capabilities")
     public CapabilitiesResponse capabilities() {
         return DemoViewMapper.capabilities(
-                manager.tools(), manager.skillCatalog().descriptors(), manager.mcpStatuses());
+                manager.tools(),
+                manager.skillCatalog().descriptors(),
+                manager.mcpStatuses(),
+                manager.currentModelCapabilities());
     }
 
     /** Loads one complete Skill body on demand, returning 404 for an unknown name. */

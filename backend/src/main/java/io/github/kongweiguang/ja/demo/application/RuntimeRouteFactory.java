@@ -37,6 +37,12 @@ final class RuntimeRouteFactory {
     private static final String ANTHROPIC_ORIGIN = "https://api.anthropic.com:443";
     /** Exact normalized origin of the official DeepSeek API (including effective port). */
     private static final String DEEPSEEK_ORIGIN = "https://api.deepseek.com:443";
+    /** Non-PDF text document MIME types permitted under {@link MediaModality#TEXT_DOCUMENT}. */
+    private static final Set<String> TEXT_DOCUMENT_MIME_TYPES = Set.of(
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/json");
 
     /** Prevents instantiation of this static factory. */
     private RuntimeRouteFactory() {
@@ -267,20 +273,22 @@ final class RuntimeRouteFactory {
                 AttachmentLimits.defaults().allowedMimeTypes());
     }
 
-    /** Builds the MIME allow-list matching the declared modality set. */
-    private static Set<String> mimeTypesFor(Set<MediaModality> modalities) {
-        AttachmentLimits limits = AttachmentLimits.defaults();
+    /**
+     * Builds the MIME allow-list strictly matching the declared modality set.
+     *
+     * <p>{@code TEXT_DOCUMENT} intentionally excludes {@code application/pdf} because PDF has its
+     * own modality gate. An empty non-text modality set stays empty rather than widening to all
+     * defaults so text-only routes truthfully advertise no attachment support.
+     */
+    static Set<String> mimeTypesFor(Set<MediaModality> modalities) {
         Set<String> mimeTypes = new LinkedHashSet<>();
         for (MediaModality modality : modalities) {
             switch (modality) {
                 case IMAGE -> mimeTypes.addAll(AttachmentLimits.DEFAULT_IMAGE_MIME_TYPES);
                 case PDF -> mimeTypes.add("application/pdf");
-                case TEXT_DOCUMENT -> mimeTypes.addAll(AttachmentLimits.DEFAULT_DOCUMENT_MIME_TYPES);
+                case TEXT_DOCUMENT -> mimeTypes.addAll(TEXT_DOCUMENT_MIME_TYPES);
                 case TEXT -> { /* text is always implicitly supported */ }
             }
-        }
-        if (mimeTypes.isEmpty()) {
-            mimeTypes.addAll(limits.allowedMimeTypes());
         }
         return Set.copyOf(mimeTypes);
     }

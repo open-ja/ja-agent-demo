@@ -84,6 +84,11 @@ class DemoWorkbenchIntegrationTest extends AbstractRestJsonClient {
         assertThat(config.path("toolExecutionMode").asText()).isEqualTo("PARALLEL");
         assertThat(config.path("maxTurns").asInt()).isEqualTo(12);
         assertThat(config.has("systemPrompt")).isTrue();
+        JsonNode configModelCaps = config.path("modelCapabilities");
+        assertThat(configModelCaps.path("inputModalities").toString())
+                .contains("TEXT", "IMAGE", "PDF", "TEXT_DOCUMENT");
+        assertThat(configModelCaps.path("allowedMimeTypes").toString())
+                .contains("image/png", "application/pdf", "text/plain");
 
         JsonNode capabilities = getJson("/api/v1/capabilities");
         List<String> toolNames = new ArrayList<>();
@@ -103,6 +108,10 @@ class DemoWorkbenchIntegrationTest extends AbstractRestJsonClient {
         assertThat(capabilities.path("skills").toString())
                 .contains("incident-triage", "java-backend-review");
         assertThat(capabilities.has("mcpServers")).isTrue();
+        assertThat(capabilities.path("modelCapabilities").path("inputModalities").toString())
+                .contains("TEXT", "IMAGE", "PDF", "TEXT_DOCUMENT");
+        assertThat(capabilities.path("modelCapabilities").path("allowedMimeTypes").toString())
+                .contains("image/png", "application/pdf", "text/plain");
 
         assertThat(getJson("/api/v1/skills/incident-triage").path("body").asText())
                 .contains("指标采集", "根因定位");
@@ -145,6 +154,16 @@ class DemoWorkbenchIntegrationTest extends AbstractRestJsonClient {
         assertThat(updated.path("apiKeyMask").asText()).isEqualTo("sk-****");
         assertThat(updated.has("apiKey")).isFalse();
         assertThat(updated.toString()).doesNotContain(TEST_KEY);
+        JsonNode liveModalities = updated.path("modelCapabilities").path("inputModalities");
+        assertThat(liveModalities.toString()).contains("TEXT", "TEXT_DOCUMENT");
+        assertThat(liveModalities.toString()).doesNotContain("IMAGE", "PDF");
+        JsonNode liveMimes = updated.path("modelCapabilities").path("allowedMimeTypes");
+        assertThat(liveMimes.toString()).contains("text/plain", "text/markdown", "text/csv", "application/json");
+        assertThat(liveMimes.toString()).doesNotContain("application/pdf", "image/png");
+        JsonNode liveCaps = getJson("/api/v1/capabilities").path("modelCapabilities");
+        assertThat(liveCaps.path("allowedMimeTypes").toString())
+                .contains("text/plain", "application/json")
+                .doesNotContain("application/pdf", "image/png");
         assertThat(getJson("/api/v1/config").toString()).doesNotContain(TEST_KEY);
         assertThat(getJson("/api/v1/sessions/{sessionId}", sessionId).path("messages").size())
                 .isEqualTo(messageCount);

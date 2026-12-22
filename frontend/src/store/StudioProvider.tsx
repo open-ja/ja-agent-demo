@@ -226,7 +226,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   });
   const configController = useConfigController();
   const { sessions, sessionsRef, selectedSessionId, selectedSessionIdRef, detailsRef, setDetails } = catalog;
-  const attachmentsController = useAttachments(selectedSessionId);
+  const attachmentsController = useAttachments(selectedSessionId, configController.config?.modelCapabilities);
   // P2: derived active output-contract selection for the currently selected session.
   const activeOutputSelection = getSessionOutputSelection(sessionOutputSelections, selectedSessionId);
   const selectedOutputContractId = activeOutputSelection.contractId;

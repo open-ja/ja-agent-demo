@@ -25,6 +25,20 @@ public final class DemoApiModels {
     private DemoApiModels() {
     }
 
+    /** Active model's truthful multimodal, schema, and attachment-budget capabilities. */
+    public record ModelCapabilitiesView(
+            boolean tools,
+            boolean nativeJsonSchema,
+            boolean nativeJsonSchemaWithTools,
+            boolean namedToolChoice,
+            List<String> inputModalities,
+            List<String> allowedMimeTypes,
+            long maxFileBytes,
+            long maxRequestBytes,
+            int maxAttachmentsPerMessage,
+            int maxAttachmentsPerRequest) {
+    }
+
     /** Public, redacted configuration response. */
     public record ConfigResponse(
             String mode,
@@ -38,7 +52,26 @@ public final class DemoApiModels {
             String thinkingLevel,
             String systemPrompt,
             String toolExecutionMode,
-            int maxTurns) {
+            int maxTurns,
+            ModelCapabilitiesView modelCapabilities) {
+        /** Backward-compatible configuration response without model capability metadata. */
+        public ConfigResponse(
+                String mode,
+                String provider,
+                String api,
+                String model,
+                String endpoint,
+                boolean hasApiKey,
+                String apiKeySource,
+                String apiKeyMask,
+                String thinkingLevel,
+                String systemPrompt,
+                String toolExecutionMode,
+                int maxTurns) {
+            this(
+                    mode, provider, api, model, endpoint, hasApiKey, apiKeySource, apiKeyMask,
+                    thinkingLevel, systemPrompt, toolExecutionMode, maxTurns, null);
+        }
     }
 
     /** Partial configuration update; apiKey is write-only at the Jackson boundary. */
@@ -89,18 +122,28 @@ public final class DemoApiModels {
         }
     }
 
-    /** Tool, Skill, MCP, and output-contract capability directory. */
+    /** Tool, Skill, MCP, output-contract, and active model capability directory. */
     public record CapabilitiesResponse(
             List<ToolCapability> tools,
             List<SkillCapability> skills,
             List<McpCapability> mcpServers,
-            List<OutputContractView> outputContracts) {
-        /** Backward-compatible directory without the output-contract section. */
+            List<OutputContractView> outputContracts,
+            ModelCapabilitiesView modelCapabilities) {
+        /** Backward-compatible directory without the output-contract or model-capability sections. */
         public CapabilitiesResponse(
                 List<ToolCapability> tools,
                 List<SkillCapability> skills,
                 List<McpCapability> mcpServers) {
-            this(tools, skills, mcpServers, List.of());
+            this(tools, skills, mcpServers, List.of(), null);
+        }
+
+        /** Backward-compatible directory without the active model-capability section. */
+        public CapabilitiesResponse(
+                List<ToolCapability> tools,
+                List<SkillCapability> skills,
+                List<McpCapability> mcpServers,
+                List<OutputContractView> outputContracts) {
+            this(tools, skills, mcpServers, outputContracts, null);
         }
     }
 

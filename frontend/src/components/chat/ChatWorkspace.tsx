@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
 import type { AttachmentMeta, ChildRun, ComposerMode, InspectorTab } from '../../types';
+import { resolveAttachmentPolicy } from '../../lib/attachmentValidation';
 import { cn } from '../../lib/utils';
 import { hasNonTerminalChildRuns, selectActiveParentRunId } from '../../lib/childRuns.ts';
 import { delegationDisabledReason, resolveDelegationParentRunId } from '../../lib/eligibleParentRun.ts';
@@ -65,6 +66,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     messages,
     detailLoading,
     detailError,
+    config,
     isRunning,
     isWaitingApproval,
     activeRunId,
@@ -86,6 +88,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     selectSession,
   } = useStudio();
   const { theme, toggleTheme } = useTheme();
+  const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
   const [submitting, setSubmitting] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [spawnOpen, setSpawnOpen] = useState(false);
@@ -335,6 +338,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       <AttachmentDropZone
         disabled={isWaitingApproval || isRunning || submitting}
         onFiles={attachments.addFiles}
+        title={attachmentPolicy.dropTitle}
+        description={attachmentPolicy.formatSummary ? `支持 ${attachmentPolicy.formatSummary}` : '当前模型仅支持纯文本输入'}
         className="flex min-h-0 flex-1 flex-col"
       >
         <div className="relative min-h-0 flex-1">

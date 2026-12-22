@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AttachmentDraftController, DraftAttachment } from '../types';
+import type { AttachmentDraftController, DraftAttachment, ModelCapabilities } from '../types';
 import { createOperationKey } from '../lib/utils.ts';
 import {
   ATTACHMENT_LIMITS,
@@ -63,12 +63,17 @@ export interface UseAttachmentsResult extends AttachmentDraftController {
  * Object URLs are created for previewable images/PDFs only and revoked on removal, clear,
  * session deletion and unmount; validation errors never discard already valid drafts.
  */
-export function useAttachments(activeSessionId: string | null | undefined): UseAttachmentsResult {
+export function useAttachments(
+  activeSessionId: string | null | undefined,
+  modelCapabilities?: ModelCapabilities | null,
+): UseAttachmentsResult {
   const [buckets, setBuckets] = useState<AttachmentBuckets>({});
   const bucketsRef = useRef<AttachmentBuckets>({});
   const activeKey = attachmentStorageKey(activeSessionId);
   const activeKeyRef = useRef(activeKey);
   activeKeyRef.current = activeKey;
+  const capabilitiesRef = useRef<ModelCapabilities | null | undefined>(modelCapabilities);
+  capabilitiesRef.current = modelCapabilities;
 
   const commit = useCallback((updater: (current: AttachmentBuckets) => AttachmentBuckets): void => {
     const current = bucketsRef.current;
@@ -95,6 +100,7 @@ export function useAttachments(activeSessionId: string | null | undefined): UseA
       const validationError = validateAttachmentFile(
         { name, size: file.size, mimeType },
         { currentCount: count, currentTotalBytes: totalBytes },
+        capabilitiesRef.current,
       );
       if (validationError) {
         errors.push(validationError);

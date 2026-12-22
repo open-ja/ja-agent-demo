@@ -332,6 +332,21 @@ export function normalizeToolExecutionMode(value: unknown): ToolExecutionMode {
   return typeof value === 'string' && value.trim().toUpperCase() === 'SEQUENTIAL' ? 'SEQUENTIAL' : 'PARALLEL';
 }
 
+export type ModelModality = 'TEXT' | 'IMAGE' | 'PDF' | 'TEXT_DOCUMENT';
+
+export interface ModelCapabilities {
+  tools: boolean;
+  nativeJsonSchema: boolean;
+  nativeJsonSchemaWithTools: boolean;
+  namedToolChoice: boolean;
+  inputModalities: ModelModality[];
+  allowedMimeTypes: string[];
+  maxFileBytes: number;
+  maxRequestBytes: number;
+  maxAttachmentsPerMessage: number;
+  maxAttachmentsPerRequest: number;
+}
+
 export interface AgentConfig {
   mode: ConfigMode;
   provider: string;
@@ -345,6 +360,7 @@ export interface AgentConfig {
   systemPrompt: string;
   toolExecutionMode: ToolExecutionMode;
   maxTurns: number;
+  modelCapabilities?: ModelCapabilities;
 }
 
 export interface ConfigUpdate {
@@ -398,6 +414,7 @@ export interface Capabilities {
   skills: SkillCapability[];
   mcpServers: McpServerCapability[];
   outputContracts?: OutputContract[];
+  modelCapabilities?: ModelCapabilities;
 }
 
 export interface SkillDetail {

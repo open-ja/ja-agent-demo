@@ -20,6 +20,9 @@ import io.github.kongweiguang.ja.ai.domain.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.domain.json.JsonObject;
 import io.github.kongweiguang.ja.ai.domain.json.JsonString;
 import io.github.kongweiguang.ja.ai.domain.json.JsonValue;
+import io.github.kongweiguang.ja.ai.domain.model.AttachmentLimits;
+import io.github.kongweiguang.ja.ai.domain.model.MediaModality;
+import io.github.kongweiguang.ja.ai.domain.model.ModelCapabilities;
 import io.github.kongweiguang.ja.demo.application.DemoCredentialResolver;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.application.RuntimeConfig;
@@ -35,6 +38,7 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactRespon
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.McpCapability;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.MessageView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ModelCapabilitiesView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.OutputContractView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionDetail;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionSummary;
@@ -55,6 +59,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -78,6 +83,14 @@ final class DemoViewMapper {
     /** Maps non-secret runtime settings and the separately computed credential status. */
     static ConfigResponse config(
             RuntimeConfig config, DemoCredentialResolver.CredentialStatus credentialStatus) {
+        return config(config, credentialStatus, null);
+    }
+
+    /** Maps non-secret runtime settings, credential status, and active model capabilities. */
+    static ConfigResponse config(
+            RuntimeConfig config,
+            DemoCredentialResolver.CredentialStatus credentialStatus,
+            ModelCapabilities capabilities) {
         return new ConfigResponse(
                 config.mode(),
                 config.provider(),
@@ -90,17 +103,59 @@ final class DemoViewMapper {
                 config.thinkingLevel().name(),
                 config.systemPrompt(),
                 config.toolExecutionMode().name(),
-                config.maxTurns());
+                config.maxTurns(),
+                modelCapabilities(capabilities));
     }
 
     /** Maps tool schemas, skill descriptors, optional MCP health, and built-in output contracts. */
     static CapabilitiesResponse capabilities(
             List<AgentTool> tools, List<SkillDescriptor> skills, List<McpServerStatus> mcpServers) {
+        return capabilities(tools, skills, mcpServers, null);
+    }
+
+    /** Maps tool schemas, skills, MCP health, output contracts, and active model capabilities. */
+    static CapabilitiesResponse capabilities(
+            List<AgentTool> tools,
+            List<SkillDescriptor> skills,
+            List<McpServerStatus> mcpServers,
+            ModelCapabilities modelCapabilities) {
         return new CapabilitiesResponse(
                 tools.stream().map(DemoViewMapper::tool).toList(),
                 skills.stream().map(DemoViewMapper::skill).toList(),
                 mcpServers.stream().map(DemoViewMapper::mcp).toList(),
-                outputContracts(DemoOutputContracts.all()));
+                outputContracts(DemoOutputContracts.all()),
+                modelCapabilities(modelCapabilities));
+    }
+
+    /**
+     * Projects immutable model capabilities into a deterministically ordered transport view.
+     *
+     * <p>Sorting modalities by enum ordinal and MIME types lexicographically prevents flaky
+     * snapshot diffs or needless UI updates across JVM runs.
+     */
+    static ModelCapabilitiesView modelCapabilities(ModelCapabilities capabilities) {
+        if (capabilities == null) {
+            return null;
+        }
+        List<String> modalities = capabilities.inputModalities().stream()
+                .sorted(Comparator.comparingInt(MediaModality::ordinal))
+                .map(MediaModality::name)
+                .toList();
+        List<String> mimeTypes = capabilities.allowedMimeTypes().stream()
+                .sorted()
+                .toList();
+        AttachmentLimits limits = capabilities.attachmentLimits();
+        return new ModelCapabilitiesView(
+                capabilities.tools(),
+                capabilities.nativeJsonSchema(),
+                capabilities.nativeJsonSchemaWithTools(),
+                capabilities.namedToolChoice(),
+                modalities,
+                mimeTypes,
+                limits.maxFileBytes(),
+                limits.maxRequestBytes(),
+                limits.maxAttachmentsPerMessage(),
+                limits.maxAttachmentsPerRequest());
     }
 
     /** Maps one tool definition and its explicit execution flags. */

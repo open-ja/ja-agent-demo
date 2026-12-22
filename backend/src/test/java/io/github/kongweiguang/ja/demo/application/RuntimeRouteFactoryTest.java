@@ -65,6 +65,10 @@ class RuntimeRouteFactoryTest {
                 MediaModality.TEXT_DOCUMENT);
         assertThat(deepseekCaps.supportsModality(MediaModality.IMAGE)).isFalse();
         assertThat(deepseekCaps.supportsModality(MediaModality.PDF)).isFalse();
+        assertThat(deepseekCaps.allowedMimeTypes()).containsExactlyInAnyOrder(
+                "text/plain", "text/markdown", "text/csv", "application/json");
+        assertThat(deepseekCaps.allowedMimeTypes()).doesNotContain(
+                "application/pdf", "image/png", "image/jpeg", "image/webp", "image/gif");
 
         ModelRef magpie = RuntimeRouteFactory.modelRef(live(
                 "magpie",
@@ -83,6 +87,10 @@ class RuntimeRouteFactoryTest {
                 MediaModality.TEXT_DOCUMENT);
         assertThat(magpieCaps.supportsModality(MediaModality.IMAGE)).isFalse();
         assertThat(magpieCaps.supportsModality(MediaModality.PDF)).isFalse();
+        assertThat(magpieCaps.allowedMimeTypes()).containsExactlyInAnyOrder(
+                "text/plain", "text/markdown", "text/csv", "application/json");
+        assertThat(magpieCaps.allowedMimeTypes()).doesNotContain(
+                "application/pdf", "image/png", "image/jpeg", "image/webp", "image/gif");
     }
 
     /** Verified OpenAI multimodal models on the official origin advertise full capabilities. */
@@ -238,6 +246,52 @@ class RuntimeRouteFactoryTest {
         assertThat(custom.supportsModality(MediaModality.IMAGE)).isTrue();
         assertThat(custom.supportsModality(MediaModality.PDF)).isTrue();
         assertThat(custom.namedToolChoice()).isTrue();
+    }
+
+    /** TEXT_DOCUMENT excludes application/pdf and text-only overrides stay strictly empty. */
+    @Test
+    void mimeTypesStrictlyMatchDeclaredModalities() {
+        assertThat(RuntimeRouteFactory.mimeTypesFor(Set.of(MediaModality.TEXT))).isEmpty();
+        assertThat(RuntimeRouteFactory.mimeTypesFor(Set.of(MediaModality.TEXT, MediaModality.TEXT_DOCUMENT)))
+                .containsExactlyInAnyOrder("text/plain", "text/markdown", "text/csv", "application/json")
+                .doesNotContain("application/pdf");
+
+        DemoProperties textDocProps = new DemoProperties();
+        DemoProperties.CapabilityOverride textDocOnly = new DemoProperties.CapabilityOverride();
+        textDocOnly.setProvider("custom-provider");
+        textDocOnly.setModelPrefix("doc-only");
+        textDocOnly.setTextDocument(true);
+        textDocOnly.setPdf(false);
+        textDocOnly.setImage(false);
+        textDocProps.setCapabilityOverrides(List.of(textDocOnly));
+
+        ModelCapabilities docOnlyCaps = RuntimeRouteFactory.modelRef(live(
+                "custom-provider",
+                ModelApi.OPENAI_COMPLETIONS,
+                "doc-only-model",
+                "https://gateway.example.com/v1/chat/completions"), textDocProps).capabilities();
+        assertThat(docOnlyCaps.inputModalities()).containsExactlyInAnyOrder(
+                MediaModality.TEXT, MediaModality.TEXT_DOCUMENT);
+        assertThat(docOnlyCaps.allowedMimeTypes())
+                .containsExactlyInAnyOrder("text/plain", "text/markdown", "text/csv", "application/json")
+                .doesNotContain("application/pdf", "image/png");
+
+        DemoProperties textOnlyProps = new DemoProperties();
+        DemoProperties.CapabilityOverride textOnly = new DemoProperties.CapabilityOverride();
+        textOnly.setProvider("custom-provider");
+        textOnly.setModelPrefix("text-only");
+        textOnly.setTextDocument(false);
+        textOnly.setPdf(false);
+        textOnly.setImage(false);
+        textOnlyProps.setCapabilityOverrides(List.of(textOnly));
+
+        ModelCapabilities textOnlyCaps = RuntimeRouteFactory.modelRef(live(
+                "custom-provider",
+                ModelApi.OPENAI_COMPLETIONS,
+                "text-only-model",
+                "https://gateway.example.com/v1/chat/completions"), textOnlyProps).capabilities();
+        assertThat(textOnlyCaps.inputModalities()).containsExactly(MediaModality.TEXT);
+        assertThat(textOnlyCaps.allowedMimeTypes()).isEmpty();
     }
 
     /**
