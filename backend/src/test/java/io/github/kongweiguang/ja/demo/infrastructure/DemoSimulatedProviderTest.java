@@ -645,6 +645,38 @@ class DemoSimulatedProviderTest {
         assertThat(resultDoneWhenErrorDelivered).isFalse();
     }
 
+    /** Verifies approval summaries emit schema-valid JSON when an OutputContract is active. */
+    @Test
+    void approvalSingleUnderStructuredContractEmitsValidJson() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        String prompt = "演示一笔退款审批";
+        ResponseFormat format = new ResponseFormat(
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                DemoOutputContracts.ORDER_ANALYSIS.contract().schema(),
+                true);
+        List<Message> secondMessages = List.of(
+                UserMessage.text(prompt),
+                ToolResultMessage.text(
+                        "demo-1-refund_order",
+                        "refund_order",
+                        "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-20261221-1024\","
+                                + "\"ledgerCountForOrder\":1}"));
+        CompletionRequest second = CompletionRequest.builder()
+                .model(model(FULL_CAPABILITIES))
+                .messages(secondMessages)
+                .tools(List.of())
+                .responseFormat(format)
+                .metadata("runId", "run-approval-structured")
+                .metadata("turnIndex", 1)
+                .metadata("outputContractId", DemoOutputContracts.ORDER_ANALYSIS_ID)
+                .build();
+
+        AssistantMessage reply = complete(provider, second);
+        assertThat(reply.stopReason()).isEqualTo(StopReason.STOP);
+        JsonObject parsed = new JacksonJsonCodec().parseObject(reply.text());
+        assertThat(parsed.getString("orderId")).isEqualTo("ORD-20261221-1024");
+    }
+
     /** Drains one provider stream to its terminal assistant message. */
     private static AssistantMessage complete(
             DemoSimulatedProvider provider, CompletionRequest request) throws Exception {

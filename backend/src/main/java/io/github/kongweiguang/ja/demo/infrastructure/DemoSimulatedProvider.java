@@ -579,7 +579,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
         }
     }
 
-    /** Emits final reasoning and the Markdown report rendered from actual request state. */
+    /** Emits final reasoning and either structured JSON (when contracted) or a Markdown report. */
     private void emitFinalReport(
             AssistantMessageAccumulator accumulator,
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
@@ -588,6 +588,18 @@ public final class DemoSimulatedProvider implements ModelProvider {
             DemoScenario scenario,
             CancellationToken cancellation) {
         String thinking = finalThinking(scenario, script.guidance());
+        if (DemoStructuredPayloads.isStructured(request)) {
+            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            emitStructuredPayload(
+                    accumulator,
+                    stream,
+                    request,
+                    script,
+                    payload,
+                    thinking,
+                    cancellation);
+            return;
+        }
         emitThinking(accumulator, thinking, cancellation);
         String report = DemoReportRenderer.render(
                 request, scenario, script.latestUserText(),
