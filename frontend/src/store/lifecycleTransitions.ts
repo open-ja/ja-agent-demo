@@ -195,6 +195,38 @@ export function isGapRecoveryRunOwned(
 }
 
 /**
+ * Retires a session's React `StreamState` only when it still belongs to `runId`, preventing
+ * a superseded run's recovery teardown from deleting a newer replacement run's stream.
+ */
+export function retireStreamForRun(
+  streams: Record<string, StreamState>,
+  sessionId: string,
+  runId: string,
+): Record<string, StreamState> {
+  const existing = streams[sessionId];
+  if (!existing || existing.runId !== runId) return streams;
+  const next = { ...streams };
+  delete next[sessionId];
+  return next;
+}
+
+/**
+ * Retires a session's cached `RunSnapshot` only when it still belongs to `runId`, keeping
+ * any newer replacement run's snapshot untouched.
+ */
+export function retireRunSnapshotForRun(
+  snapshots: Record<string, RunSnapshot>,
+  sessionId: string,
+  runId: string,
+): Record<string, RunSnapshot> {
+  const existing = snapshots[sessionId];
+  if (!existing || existing.runId !== runId) return snapshots;
+  const next = { ...snapshots };
+  delete next[sessionId];
+  return next;
+}
+
+/**
  * Gap recovery may clear ephemeral streamed messages and advance the replay cursor ONLY
  * when BOTH the authoritative run snapshot fetch AND session history refresh succeeded.
  */

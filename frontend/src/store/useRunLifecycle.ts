@@ -36,6 +36,8 @@ import {
   isGapRecoveryRunOwned,
   mergeSubscribableStream,
   resolveAdoptRunAllowResume,
+  retireRunSnapshotForRun,
+  retireStreamForRun,
   runSequentialGapRecovery,
   shouldAdoptIncomingSnapshot,
 } from './lifecycleTransitions.ts';
@@ -916,6 +918,17 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         fetchHistory: () => p.loadSession(info.sessionId, false, true),
       });
       if (!isRunOwned()) {
+        // Retire only Run A's stale React state so StudioProvider immediately exposes Run B
+        // (and hydrate Run B's detail state when it is now parked/active) without touching B's stream.
+        commitStreams((current) => retireStreamForRun(current, info.sessionId, info.runId));
+        commitRunSnapshots((current) => retireRunSnapshotForRun(current, info.sessionId, info.runId));
+        const currentDetail = p.detailsRef.current[info.sessionId];
+        if (currentDetail && (
+          (currentDetail.activeRunId && currentDetail.activeRunId !== info.runId)
+          || (currentDetail.suspendedRunId && currentDetail.suspendedRunId !== info.runId)
+        )) {
+          reconcileStreamWithDetail(info.sessionId, currentDetail);
+        }
         return { action: 'close' };
       }
       const applied = applyAuthoritativeSnapshot(info.sessionId, snapshot, {
@@ -932,7 +945,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           p.loadContextUsage(info.sessionId, true),
         ]);
         if (isRunOwned()) {
-          clearSessionStream(info.sessionId);
+          commitStreams((current) => retireStreamForRun(current, info.sessionId, info.runId));
         }
         return { action: 'close' };
       }

@@ -15,6 +15,8 @@ import {
   mergeSubscribableStream,
   pickLatestSuspensionBatch,
   resolveAdoptRunAllowResume,
+  retireRunSnapshotForRun,
+  retireStreamForRun,
   runSequentialGapRecovery,
   shouldAdoptIncomingSnapshot,
   shouldAdvanceGapRecovery,
@@ -754,4 +756,32 @@ test('P2-D3: shouldClearPendingOnDismiss only clears pending slot owned by the d
   assert.equal(shouldClearPendingOnDismiss(recoveryA, null), false);
   assert.equal(shouldClearPendingOnDismiss(null, pendingA), false);
   assert.equal(shouldClearPendingOnDismiss(undefined, pendingA), false);
+});
+
+// --- Wave 19: Conditional retirement of superseded run stream and snapshot ---
+
+test('Wave 19: retireStreamForRun and retireRunSnapshotForRun remove stale run A while preserving run B', () => {
+  const streamA: StreamState = {
+    ...emptyStream('sess-1', 'run-A', 'error'),
+    error: 'gap recovery aborted',
+  };
+  const streamB: StreamState = {
+    ...emptyStream('sess-1', 'run-B', 'connected'),
+  };
+  const snapshotA = makeSnapshot({ runId: 'run-A', state: 'RUNNING', revision: 4 });
+  const snapshotB = makeSnapshot({ runId: 'run-B', state: 'OUTCOME_UNKNOWN', phase: 'OUTCOME_UNKNOWN', revision: 9 });
+
+  const streamsWithA: Record<string, StreamState> = { 'sess-1': streamA };
+  const retiredStreams = retireStreamForRun(streamsWithA, 'sess-1', 'run-A');
+  assert.equal('sess-1' in retiredStreams, false);
+
+  const streamsWithB: Record<string, StreamState> = { 'sess-1': streamB };
+  assert.equal(retireStreamForRun(streamsWithB, 'sess-1', 'run-A'), streamsWithB);
+
+  const snapshotsWithA: Record<string, RunSnapshot> = { 'sess-1': snapshotA };
+  const retiredSnapshots = retireRunSnapshotForRun(snapshotsWithA, 'sess-1', 'run-A');
+  assert.equal('sess-1' in retiredSnapshots, false);
+
+  const snapshotsWithB: Record<string, RunSnapshot> = { 'sess-1': snapshotB };
+  assert.equal(retireRunSnapshotForRun(snapshotsWithB, 'sess-1', 'run-A'), snapshotsWithB);
 });
