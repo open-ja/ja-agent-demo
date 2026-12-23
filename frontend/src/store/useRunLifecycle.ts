@@ -32,6 +32,12 @@ import {
   pickNewerCursor,
   shouldApplyAuthoritativeSnapshot,
 } from './snapshotReconciliation.ts';
+import {
+  mergeSubscribableStream,
+  resolveAdoptRunAllowResume,
+  shouldAdoptIncomingSnapshot,
+  shouldAdvanceGapRecovery,
+} from './lifecycleTransitions.ts';
 
 export interface AdoptRunTarget {
   runId: string;
@@ -46,6 +52,11 @@ export interface AdoptRunTarget {
   hydrateSnapshot?: boolean;
   /** Suppresses redundant completion toasts when silently restoring historical state. */
   silent?: boolean;
+  /**
+   * Controls whether adopting a subscribable run may reopen a transport-exhausted or parked stream.
+   * Background detail refreshes pass `false`; explicit user resync passes `true`.
+   */
+  allowResume?: boolean;
 }
 
 export interface RunSessionIds {
@@ -253,6 +264,11 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     return managerRef.current;
   }
 
+  function isTransportExhausted(runId: string): boolean {
+    if (managerRef.current?.isTransportExhausted(runId)) return true;
+    return Object.values(streamsRef.current).some((stream) => stream.runId === runId && Boolean(stream.transportExhausted));
+  }
+
   function ensureStream(
     sessionId: string,
     runId: string,
@@ -270,11 +286,18 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     }
     const existing = streamsRef.current[sessionId];
     if (existing?.runId === runId && existing.terminal) return;
+    const exhausted = Boolean(
+      managerRef.current?.isTransportExhausted(runId)
+      || (existing?.runId === runId && existing.transportExhausted),
+    );
+    const allowResume = resolveAdoptRunAllowResume(options?.allowResume, exhausted);
+    // Never clear transport exhaustion or reopen an exhausted SSE loop unless explicitly requested.
+    if (exhausted && !allowResume) return;
     if (existing && !existing.terminal && existing.runId === runId && !existing.suspended) {
       getRunManager().ensure(sessionId, runId, {
         streamEpoch: options?.streamEpoch ?? existing.streamEpoch ?? null,
         afterCursor: options?.afterCursor ?? existing.transportCursor ?? null,
-        allowResume: options?.allowResume ?? true,
+        allowResume,
       });
       return;
     }
@@ -294,7 +317,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     getRunManager().ensure(sessionId, runId, {
       streamEpoch: options?.streamEpoch ?? null,
       afterCursor: options?.afterCursor ?? next.transportCursor ?? null,
-      allowResume: options?.allowResume ?? true,
+      allowResume,
     });
   }
 
@@ -592,18 +615,27 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     const effectiveCursor = normalizeDualCursor(snapshot?.lastCursor ?? target.cursor, effectiveEpoch);
     const action = classifyRunAdoption(effectiveState);
 
+    const existingSnapshot = runSnapshotsRef.current[sessionId];
+    const snapshotDecision = shouldAdoptIncomingSnapshot(existingSnapshot, snapshot, target.runId, action);
     const authoritativeSnapshot = snapshot
-      ? applyAuthoritativeSnapshot(sessionId, snapshot, { syncStreamState: false, force: true })
-      : createAcceptedRunSnapshot({
-        sessionId,
-        runId: target.runId,
-        state: effectiveState,
-        streamEpoch: effectiveEpoch,
-        cursor: effectiveCursor,
-        profileId: target.profileId ?? null,
-      });
+      ? (snapshotDecision.acceptIncoming
+        ? applyAuthoritativeSnapshot(sessionId, snapshot, {
+          syncStreamState: false,
+          force: snapshotDecision.force,
+        })
+        : existingSnapshot!)
+      : snapshotDecision.preserveExisting
+        ? existingSnapshot!
+        : createAcceptedRunSnapshot({
+          sessionId,
+          runId: target.runId,
+          state: effectiveState,
+          streamEpoch: effectiveEpoch,
+          cursor: effectiveCursor,
+          profileId: target.profileId ?? null,
+        });
 
-    if (!snapshot) {
+    if (!snapshot && !snapshotDecision.preserveExisting) {
       commitRunSnapshots((current) => ({ ...current, [sessionId]: authoritativeSnapshot }));
     }
 
@@ -798,21 +830,32 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         },
       };
     });
-    commitStreams((current) => ({
-      ...current,
-      [sessionId]: {
-        ...emptyStream(sessionId, target.runId),
-        messages: target.initialMessages ?? [],
+    const existingStream = streamsRef.current[sessionId];
+    const exhausted = Boolean(
+      managerRef.current?.isTransportExhausted(target.runId)
+      || (existingStream?.runId === target.runId && existingStream.transportExhausted),
+    );
+    const allowResume = resolveAdoptRunAllowResume(target.allowResume, exhausted);
+    commitStreams((current) => {
+      const currentStream = current[sessionId];
+      const merged = mergeSubscribableStream(currentStream, {
+        sessionId,
+        runId: target.runId,
         streamEpoch: effectiveEpoch,
         transportCursor: effectiveCursor,
-      },
-    }));
-    bumpContentRevision();
-    ensureStream(sessionId, target.runId, {
-      streamEpoch: effectiveEpoch,
-      afterCursor: effectiveCursor,
-      allowResume: true,
+        initialMessages: target.initialMessages,
+      });
+      if (merged === currentStream) return current;
+      return { ...current, [sessionId]: merged };
     });
+    bumpContentRevision();
+    if (!exhausted || allowResume) {
+      ensureStream(sessionId, target.runId, {
+        streamEpoch: effectiveEpoch,
+        afterCursor: effectiveCursor,
+        allowResume,
+      });
+    }
     return authoritativeSnapshot;
   }
 
@@ -828,11 +871,13 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
 
     const promise = (async (): Promise<GapRecoveryResult> => {
       const p = paramsRef.current;
-      const [snapshotResult] = await Promise.allSettled([
+      const [snapshotResult, historyResult] = await Promise.allSettled([
         api.getRun(info.sessionId, info.runId),
         p.loadSession(info.sessionId, false, true),
       ]);
-      if (snapshotResult.status !== 'fulfilled' || !snapshotResult.value) {
+      const snapshotOk = snapshotResult.status === 'fulfilled' && Boolean(snapshotResult.value);
+      const historyOk = historyResult.status === 'fulfilled' && historyResult.value === true;
+      if (!shouldAdvanceGapRecovery(snapshotOk, historyOk) || snapshotResult.status !== 'fulfilled' || !snapshotResult.value) {
         throw new Error('回放缺口同步失败');
       }
       const applied = applyAuthoritativeSnapshot(info.sessionId, snapshotResult.value, {
@@ -1396,6 +1441,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     currentRunIdsForSession,
     blockingRunForSession,
     getRunManager,
+    isTransportExhausted,
     ensureStream,
     markRunResumed,
     adoptRun,

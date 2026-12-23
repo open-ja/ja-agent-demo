@@ -1,4 +1,5 @@
-import { sessionStorageGet } from '../lib/utils.ts';
+import { sessionStorageGet, sessionStorageRemove, sessionStorageSet } from '../lib/utils.ts';
+import type { PendingAdmissionRecovery } from '../types.ts';
 
 /**
  * P1-04 + 10.4: Submission ownership & pending-recovery logic.
@@ -17,6 +18,10 @@ export interface PendingSubmission {
   fingerprint?: string;
   /** IDs of the staged attachments captured at submission time (P1-05). */
   submittedAttachmentIds?: string[];
+  /** Captured draft revision so post-reload reconciliation clears only unchanged drafts. */
+  submittedRevision?: number;
+  /** Optional output contract ID captured when this submission was dispatched. */
+  contractId?: string | null;
   /** P1-04: shortcut submissions never settle the composer's draft/attachments. */
   source?: SubmissionSource;
 }
@@ -29,6 +34,8 @@ export interface PendingSubmission {
 export type PendingSubmissions = Record<string, PendingSubmission>;
 
 export const PENDING_SUBMISSIONS_KEY = 'ja-studio-pending-submits';
+export const PENDING_ADMISSION_RECOVERIES_KEY = 'ja-studio-pending-admission-recoveries';
+export const DEFAULT_ADMISSION_RECOVERY_MESSAGE = '提交结果待确认，请核对原操作状态';
 
 /** Builds the storage key for one (sessionId, channel) pending slot. */
 export function pendingSlotKey(sessionId: string, channel: SubmissionSource): string {
@@ -60,6 +67,8 @@ export function readPendingSubmissions(): PendingSubmissions {
         text?: unknown;
         fingerprint?: unknown;
         submittedAttachmentIds?: unknown;
+        submittedRevision?: unknown;
+        contractId?: unknown;
         source?: unknown;
       };
       if (typeof candidate.operationKey === 'string' && candidate.operationKey && typeof candidate.text === 'string') {
@@ -70,6 +79,12 @@ export function readPendingSubmissions(): PendingSubmissions {
           ...(Array.isArray(candidate.submittedAttachmentIds)
             ? { submittedAttachmentIds: candidate.submittedAttachmentIds.filter((id): id is string => typeof id === 'string') }
             : {}),
+          ...(typeof candidate.submittedRevision === 'number' && Number.isFinite(candidate.submittedRevision)
+            ? { submittedRevision: candidate.submittedRevision }
+            : {}),
+          ...(typeof candidate.contractId === 'string' || candidate.contractId === null
+            ? { contractId: candidate.contractId }
+            : {}),
           ...(candidate.source === 'shortcut' ? { source: 'shortcut' as const } : { source: 'composer' as const }),
         };
       }
@@ -78,6 +93,142 @@ export function readPendingSubmissions(): PendingSubmissions {
   } catch {
     return {};
   }
+}
+
+/** Reads and validates persisted admission-recovery banners from sessionStorage. */
+export function readPendingAdmissionRecoveries(): Record<string, PendingAdmissionRecovery> {
+  const raw = sessionStorageGet(PENDING_ADMISSION_RECOVERIES_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const next: Record<string, PendingAdmissionRecovery> = {};
+    for (const [sessionId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue;
+      const candidate = value as Partial<PendingAdmissionRecovery>;
+      if (
+        typeof candidate.operationKey !== 'string'
+        || !candidate.operationKey
+        || typeof candidate.text !== 'string'
+      ) {
+        continue;
+      }
+      const source: SubmissionSource = candidate.source === 'shortcut' ? 'shortcut' : 'composer';
+      const status = candidate.status === 'NOT_FOUND_UNCERTAIN' ? 'NOT_FOUND_UNCERTAIN' : 'PENDING_CHECK';
+      next[sessionId] = {
+        sessionId: typeof candidate.sessionId === 'string' && candidate.sessionId ? candidate.sessionId : sessionId,
+        operationKey: candidate.operationKey,
+        text: candidate.text,
+        source,
+        errorMessage: typeof candidate.errorMessage === 'string' && candidate.errorMessage
+          ? candidate.errorMessage
+          : DEFAULT_ADMISSION_RECOVERY_MESSAGE,
+        lastCheckedAt: typeof candidate.lastCheckedAt === 'string' ? candidate.lastCheckedAt : null,
+        status,
+        ...(typeof candidate.submittedRevision === 'number' && Number.isFinite(candidate.submittedRevision)
+          ? { submittedRevision: candidate.submittedRevision }
+          : {}),
+        ...(Array.isArray(candidate.submittedAttachmentIds)
+          ? { submittedAttachmentIds: candidate.submittedAttachmentIds.filter((id): id is string => typeof id === 'string') }
+          : {}),
+        ...(typeof candidate.fingerprint === 'string' ? { fingerprint: candidate.fingerprint } : {}),
+        ...(typeof candidate.contractId === 'string' || candidate.contractId === null
+          ? { contractId: candidate.contractId }
+          : {}),
+      };
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+/** Persists or clears admission-recovery banners in sessionStorage. */
+export function writePendingAdmissionRecoveries(recoveries: Record<string, PendingAdmissionRecovery>): void {
+  if (Object.keys(recoveries).length > 0) {
+    sessionStorageSet(PENDING_ADMISSION_RECOVERIES_KEY, JSON.stringify(recoveries));
+  } else {
+    sessionStorageRemove(PENDING_ADMISSION_RECOVERIES_KEY);
+  }
+}
+
+/**
+ * Reconstructs reload-time admission recovery banners from both persisted recovery records
+ * and orphaned `PendingSubmission` slots so a reload after `C0409`/network loss never hides
+ * the "提交结果待确认" recovery bar.
+ */
+export function reconstructPendingAdmissionRecoveries(
+  pending: PendingSubmissions,
+  persisted: Record<string, PendingAdmissionRecovery> = {},
+): Record<string, PendingAdmissionRecovery> {
+  const next: Record<string, PendingAdmissionRecovery> = {};
+  for (const [sessionId, recovery] of Object.entries(persisted)) {
+    next[sessionId] = {
+      ...recovery,
+      // Never resurrect a frozen CHECKING spinner across a page reload.
+      status: recovery.status === 'CHECKING' ? 'PENDING_CHECK' : recovery.status,
+    };
+  }
+  for (const [slotKey, submission] of Object.entries(pending)) {
+    const parsed = parsePendingSlotKey(slotKey);
+    const sessionId = parsed ? parsed.sessionId : slotKey;
+    const channel: SubmissionSource = parsed ? parsed.channel : 'composer';
+    const source: SubmissionSource = submission.source ?? channel;
+    const existing = next[sessionId];
+    if (existing) {
+      if (existing.operationKey === submission.operationKey) {
+        next[sessionId] = {
+          ...existing,
+          ...(existing.submittedRevision === undefined && submission.submittedRevision !== undefined
+            ? { submittedRevision: submission.submittedRevision }
+            : {}),
+          ...(existing.submittedAttachmentIds === undefined && submission.submittedAttachmentIds !== undefined
+            ? { submittedAttachmentIds: submission.submittedAttachmentIds }
+            : {}),
+          ...(existing.fingerprint === undefined && submission.fingerprint !== undefined
+            ? { fingerprint: submission.fingerprint }
+            : {}),
+          ...(existing.contractId === undefined && submission.contractId !== undefined
+            ? { contractId: submission.contractId }
+            : {}),
+        };
+      } else if (!persisted[sessionId] && existing.source === 'shortcut' && source === 'composer') {
+        next[sessionId] = {
+          sessionId,
+          operationKey: submission.operationKey,
+          text: submission.text,
+          source,
+          errorMessage: DEFAULT_ADMISSION_RECOVERY_MESSAGE,
+          lastCheckedAt: null,
+          status: 'PENDING_CHECK',
+          ...(submission.submittedRevision !== undefined ? { submittedRevision: submission.submittedRevision } : {}),
+          ...(submission.submittedAttachmentIds !== undefined
+            ? { submittedAttachmentIds: submission.submittedAttachmentIds }
+            : {}),
+          ...(submission.fingerprint !== undefined ? { fingerprint: submission.fingerprint } : {}),
+          ...(submission.contractId !== undefined ? { contractId: submission.contractId } : {}),
+        };
+      }
+      continue;
+    }
+    // Prefer composer slot when both channels have orphaned entries for the same session.
+    next[sessionId] = {
+      sessionId,
+      operationKey: submission.operationKey,
+      text: submission.text,
+      source,
+      errorMessage: DEFAULT_ADMISSION_RECOVERY_MESSAGE,
+      lastCheckedAt: null,
+      status: 'PENDING_CHECK',
+      ...(submission.submittedRevision !== undefined ? { submittedRevision: submission.submittedRevision } : {}),
+      ...(submission.submittedAttachmentIds !== undefined
+        ? { submittedAttachmentIds: submission.submittedAttachmentIds }
+        : {}),
+      ...(submission.fingerprint !== undefined ? { fingerprint: submission.fingerprint } : {}),
+      ...(submission.contractId !== undefined ? { contractId: submission.contractId } : {}),
+    };
+  }
+  return next;
 }
 
 /**

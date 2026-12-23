@@ -32,6 +32,7 @@ import {
 import {
   getSessionOutputSelection,
   removeSessionOutputSelection,
+  resolveSessionOutputMode,
   setSessionOutputSelection,
   transferSessionOutputSelection,
 } from './sessionOutputContract.ts';
@@ -43,11 +44,14 @@ import {
   computeUsedStagedAttachments,
   getPendingSubmission,
   initialDraftTexts,
+  readPendingAdmissionRecoveries,
   readPendingSubmissions,
+  reconstructPendingAdmissionRecoveries,
   selectSubmissionFiles,
   setPendingSubmission as setPendingSubmissionSlot,
   settleableAttachmentIds,
   shouldSettleDraftText,
+  writePendingAdmissionRecoveries,
 } from './submissionOwnership.ts';
 import type { PendingSubmission, PendingSubmissions, SubmissionSource } from './submissionOwnership.ts';
 import type { AdoptRunTarget, RunSessionIds } from './useRunLifecycle';
@@ -98,16 +102,37 @@ interface UseRunAdmissionParams {
  * @author kongweiguang
  */
 export function useRunAdmission(params: UseRunAdmissionParams) {
+  const initialPendingRef = useRef<PendingSubmissions | null>(null);
+  if (initialPendingRef.current === null) {
+    initialPendingRef.current = readPendingSubmissions();
+  }
+  const initialRecoveriesRef = useRef<Record<string, PendingAdmissionRecovery> | null>(null);
+  if (initialRecoveriesRef.current === null) {
+    initialRecoveriesRef.current = reconstructPendingAdmissionRecoveries(
+      initialPendingRef.current,
+      readPendingAdmissionRecoveries(),
+    );
+  }
   const [drafts, setDrafts] = useState<Record<string, ChatMessage[]>>({});
-  const [pendingSubmits, setPendingSubmits] = useState<PendingSubmissions>(readPendingSubmissions);
+  const [pendingSubmits, setPendingSubmits] = useState<PendingSubmissions>(initialPendingRef.current);
   const pendingSubmitsRef = useRef(pendingSubmits);
-  const [pendingAdmissionRecoveries, setPendingAdmissionRecoveries] = useState<Record<string, PendingAdmissionRecovery>>({});
+  const [pendingAdmissionRecoveries, setPendingAdmissionRecoveries] = useState<Record<string, PendingAdmissionRecovery>>(
+    initialRecoveriesRef.current,
+  );
   const pendingAdmissionRecoveriesRef = useRef<Record<string, PendingAdmissionRecovery>>(pendingAdmissionRecoveries);
   const [sessionDraftTexts, setSessionDraftTexts] = useState<Record<string, string>>(
-    () => initialDraftTexts(readPendingSubmissions(), draftStorageKey),
+    () => initialDraftTexts(initialPendingRef.current!, draftStorageKey),
   );
   const sessionDraftTextsRef = useRef<Record<string, string>>(sessionDraftTexts);
-  const draftRevisionsRef = useRef<Record<string, number>>({});
+  const draftRevisionsRef = useRef<Record<string, number>>((() => {
+    const seeded: Record<string, number> = {};
+    for (const [sessionId, recovery] of Object.entries(initialRecoveriesRef.current!)) {
+      if (recovery.source === 'composer' && typeof recovery.submittedRevision === 'number') {
+        seeded[draftStorageKey(sessionId)] = recovery.submittedRevision;
+      }
+    }
+    return seeded;
+  })());
   const titleRevisionRef = useRef<Map<string, number>>(new Map());
   const [sessionProfiles, setSessionProfiles] = useState<Record<string, string | null>>({});
   const sessionProfilesRef = useRef<Record<string, string | null>>(sessionProfiles);
@@ -138,6 +163,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     else delete next[sessionId];
     pendingAdmissionRecoveriesRef.current = next;
     setPendingAdmissionRecoveries(next);
+    writePendingAdmissionRecoveries(next);
   }
 
   function bumpTitleRevision(sessionId: string): number {
@@ -212,11 +238,26 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
   }
 
   function selectOutputContract(contractId: string | null, strategy?: string): void {
+    const mode: OutputMode = contractId && contractId.trim() ? 'CONTRACT' : 'PROFILE_DEFAULT';
     const next = setSessionOutputSelection(
       sessionOutputSelectionsRef.current,
       paramsRef.current.selectedSessionIdRef.current,
       contractId,
       strategy,
+      mode,
+    );
+    sessionOutputSelectionsRef.current = next;
+    setSessionOutputSelections(next);
+  }
+
+  function setSelectedOutputPolicy(mode: OutputMode, contractId: string | null, strategy?: string): void {
+    const effectiveContractId = mode === 'CONTRACT' ? contractId : null;
+    const next = setSessionOutputSelection(
+      sessionOutputSelectionsRef.current,
+      paramsRef.current.selectedSessionIdRef.current,
+      effectiveContractId,
+      strategy,
+      mode,
     );
     sessionOutputSelectionsRef.current = next;
     setSessionOutputSelections(next);
@@ -302,12 +343,19 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       errorMessage: string;
       submittedAttachmentIds?: string[];
       submittedRevision?: number;
+      fingerprint?: string;
       contractId?: string | null;
       optimisticMessage?: ChatMessage;
       rollbackOptimisticTitle?: () => void;
     },
   ): Promise<boolean> {
     const p = paramsRef.current;
+    const recoveryMeta = {
+      ...(options.submittedRevision !== undefined ? { submittedRevision: options.submittedRevision } : {}),
+      ...(options.submittedAttachmentIds !== undefined ? { submittedAttachmentIds: options.submittedAttachmentIds } : {}),
+      ...(options.fingerprint !== undefined ? { fingerprint: options.fingerprint } : {}),
+      ...(options.contractId !== undefined ? { contractId: options.contractId } : {}),
+    };
     setAdmissionRecovery(sessionId, {
       sessionId,
       operationKey,
@@ -316,6 +364,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       errorMessage: options.errorMessage,
       lastCheckedAt: new Date().toISOString(),
       status: 'CHECKING',
+      ...recoveryMeta,
     });
 
     let matchedOperation: { runId: string; state: string; streamEpoch?: string | null } | null = null;
@@ -334,8 +383,13 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     }
 
     if (matchedOperation) {
-      if (options.submittedAttachmentIds !== undefined && options.submittedRevision !== undefined) {
-        settleAcceptedSubmission(sessionId, options.source, options.submittedAttachmentIds, options.submittedRevision);
+      if (options.submittedRevision !== undefined) {
+        settleAcceptedSubmission(
+          sessionId,
+          options.source,
+          options.submittedAttachmentIds ?? [],
+          options.submittedRevision,
+        );
       } else {
         setPendingSubmission(sessionId, options.source, null);
         setAdmissionRecovery(sessionId, null);
@@ -379,6 +433,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       errorMessage: options.errorMessage,
       lastCheckedAt: new Date().toISOString(),
       status: 'NOT_FOUND_UNCERTAIN',
+      ...recoveryMeta,
     });
     return false;
   }
@@ -388,14 +443,21 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     const sessionId = sessionIdParam ?? paramsRef.current.selectedSessionIdRef.current;
     if (!sessionId) return false;
     const recovery = pendingAdmissionRecoveriesRef.current[sessionId];
-    const pendingComposer = getPendingSubmission(pendingSubmitsRef.current, sessionId, 'composer');
-    const operationKey = recovery?.operationKey ?? pendingComposer?.operationKey ?? null;
+    const preferredSource: SubmissionSource = recovery?.source ?? 'composer';
+    const pendingForSource = getPendingSubmission(pendingSubmitsRef.current, sessionId, preferredSource)
+      ?? getPendingSubmission(pendingSubmitsRef.current, sessionId, 'composer')
+      ?? getPendingSubmission(pendingSubmitsRef.current, sessionId, 'shortcut');
+    const operationKey = recovery?.operationKey ?? pendingForSource?.operationKey ?? null;
     if (!operationKey) return false;
+    const source: SubmissionSource = recovery?.source ?? pendingForSource?.source ?? 'composer';
     const found = await runAdmissionReconciliation(sessionId, operationKey, {
-      text: recovery?.text ?? pendingComposer?.text ?? '',
-      source: recovery?.source ?? 'composer',
+      text: recovery?.text ?? pendingForSource?.text ?? '',
+      source,
       errorMessage: recovery?.errorMessage ?? ADMISSION_OUTCOME_UNKNOWN_MESSAGE,
-      submittedAttachmentIds: pendingComposer?.submittedAttachmentIds,
+      submittedAttachmentIds: recovery?.submittedAttachmentIds ?? pendingForSource?.submittedAttachmentIds ?? [],
+      submittedRevision: recovery?.submittedRevision ?? pendingForSource?.submittedRevision,
+      fingerprint: recovery?.fingerprint ?? pendingForSource?.fingerprint,
+      contractId: recovery?.contractId ?? pendingForSource?.contractId ?? null,
     });
     if (!found) {
       paramsRef.current.pushToast({
@@ -555,11 +617,20 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         : sessionSelection.contractId;
       const contractId = contractInput && contractInput.trim() ? contractInput.trim() : null;
       const outputMode: OutputMode | undefined = options.outputMode
-        ?? (options.outputContractId === null ? 'NONE' : contractId ? 'CONTRACT' : undefined);
+        ?? (options.outputContractId === null
+          ? 'NONE'
+          : contractId
+            ? 'CONTRACT'
+            : resolveSessionOutputMode(sessionSelection));
       const rawStrategy = options.outputStrategy ?? sessionSelection.strategy;
-      const strategy = contractId
-        ? rawStrategy && rawStrategy.trim() ? rawStrategy.trim().toUpperCase() : 'AUTO'
-        : undefined;
+      const normalizedStrategy = rawStrategy && rawStrategy.trim() ? rawStrategy.trim().toUpperCase() : undefined;
+      const strategy = outputMode === 'NONE'
+        ? undefined
+        : contractId
+          ? (normalizedStrategy ?? 'AUTO')
+          : (options.outputStrategy && normalizedStrategy && normalizedStrategy !== 'AUTO'
+            ? normalizedStrategy
+            : undefined);
       const profileKey = draftStorageKey(effectiveTarget);
       const selectedProfile = sessionProfilesRef.current[profileKey] ?? null;
       const drillEnabled = p.configMode !== 'live' && Boolean(drillBySessionRef.current[profileKey]);
@@ -571,6 +642,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         strategy,
         selectedProfile,
         drillEnabled,
+        outputMode,
       );
       if (files.length > 0 && fingerprint === null) {
         if (optimisticTitleApplied && previousTitle !== null && optimisticTitle !== null) {
@@ -602,6 +674,8 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         text: normalized,
         ...(fingerprint ? { fingerprint } : {}),
         submittedAttachmentIds,
+        submittedRevision,
+        contractId,
         source,
       });
 
@@ -638,7 +712,8 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
           mode: 'start',
           ...(selectedProfile ? { profileId: selectedProfile } : {}),
           ...(outputMode ? { outputMode } : {}),
-          ...(contractId ? { outputContractId: contractId, outputStrategy: strategy } : {}),
+          ...(contractId ? { outputContractId: contractId } : {}),
+          ...(strategy ? { outputStrategy: strategy } : {}),
           ...(drillEnabled ? { drillOutcomeUnknown: true } : {}),
           ...(hasFiles ? { files } : {}),
         });
@@ -686,6 +761,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
             : errorMessage(error),
           submittedAttachmentIds,
           submittedRevision,
+          ...(fingerprint ? { fingerprint } : {}),
           contractId,
           optimisticMessage: optimistic,
           rollbackOptimisticTitle,
@@ -762,9 +838,11 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     dismissPendingAdmission,
     selectedProfileId,
     setSelectedProfileId,
+    selectedOutputMode: resolveSessionOutputMode(activeOutputSelection),
     selectedOutputContractId: activeOutputSelection.contractId,
     selectedOutputStrategy: activeOutputSelection.strategy,
     setSelectedOutputContract: selectOutputContract,
+    setSelectedOutputPolicy,
     drillOutcomeUnknown,
     setDrillOutcomeUnknown: (enabled: boolean) => setDrillForSession(params.selectedSessionIdRef.current, enabled),
     bumpTitleRevision,

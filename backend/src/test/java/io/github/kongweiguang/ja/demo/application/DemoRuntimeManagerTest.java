@@ -622,6 +622,104 @@ class DemoRuntimeManagerTest {
         }
     }
 
+    /**
+     * Completed JDBC runs delete checkpoints on terminal commit; verifies correctionAttempts are
+     * preserved from durable {@code output.correction_requested} journal events.
+     */
+    @Test
+    void completedStructuredRunPreservesCorrectionAttemptsFromJournalWhenCheckpointDeleted()
+            throws Exception {
+        String invalidJson = "{\"orderId\":\"ORD-1\"}";
+        String validJson = "{\"orderId\":\"ORD-1\",\"status\":\"OK\",\"amount\":10.00,\"risks\":[]}";
+        AtomicInteger calls = new AtomicInteger();
+        TestProvider provider = new TestProvider(request -> {
+            if (calls.getAndIncrement() == 0) {
+                return new MockModelProvider().enqueueToolCall(
+                        "syn-bad", "ja_submit_output",
+                        new JacksonJsonCodec().parseObject(invalidJson));
+            }
+            return new MockModelProvider().enqueueToolCall(
+                    "syn-ok", "ja_submit_output",
+                    new JacksonJsonCodec().parseObject(validJson));
+        });
+        AgentStore delegate = new InMemoryAgentStore();
+        // Simulate JDBC terminal commit deleting the run checkpoint once a run completes.
+        AgentStore checkpointlessStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] { AgentStore.class },
+                (proxy, method, args) -> {
+                    if ("findCheckpoint".equals(method.getName()) && args != null && args.length == 1
+                            && args[0] instanceof io.github.kongweiguang.ja.agent.run.RunKey runKey
+                            && delegate.findRun(runKey).map(run -> run.state().isTerminal()).orElse(false)) {
+                        return Optional.empty();
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
+        try (Harness harness = Harness.create(checkpointlessStore, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("correction-journal", DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
+                    sessionId, "order analysis", List.of(),
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID,
+                    DemoOutputContracts.ORDER_ANALYSIS_ID,
+                    "corr-op-1", "start", null, null, null, false,
+                    "CONTRACT", "TOOL_FALLBACK", DEFAULT_OP).run();
+            StoredRun completed = awaitTerminal(manager, sessionId, started.runId(), DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(checkpointlessStore.findCheckpoint(completed.key())).isEmpty();
+
+            var meta = manager.structuredOutputMetadata(completed);
+            assertThat(meta.correctionAttempts()).isGreaterThanOrEqualTo(1);
+            assertThat(meta.strategyUsed()).isEqualTo("TOOL_FALLBACK");
+        }
+    }
+
+    /** Verifies legacy POST /runs steer/follow-up routes share idempotency and stale-run conflict checks. */
+    @Test
+    void legacyStartOrEnqueueSteerAndFollowUpRejectStaleRunAndDeduplicateOperationKey()
+            throws Exception {
+        TestProvider provider = new TestProvider(request -> new MockModelProvider()
+                .enqueueDelay(Duration.ofSeconds(5))
+                .enqueueText("done"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("legacy-steer-guard", DEFAULT_OP).sessionId();
+            StoredRun active = manager.startOrEnqueueRun(
+                    sessionId, "slow run", List.of(), "general-assistant", null, "legacy-start-1",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+
+            var first = manager.startOrEnqueueRun(
+                    sessionId, "focus on latency", List.of(), null, null, "legacy-steer-1",
+                    "steer", null, null, null, false, DEFAULT_OP);
+            var replay = manager.startOrEnqueueRun(
+                    sessionId, "focus on latency", List.of(), null, null, "legacy-steer-1",
+                    "steer", null, null, null, false, DEFAULT_OP);
+            assertThat(replay.run().runId()).isEqualTo(first.run().runId());
+            assertThat(replay.operationKey()).isEqualTo("legacy-steer-1");
+
+            assertThatThrownBy(() -> manager.startOrEnqueueRun(
+                    sessionId, "conflicting text", List.of(), null, null, "legacy-steer-1",
+                    "steer", null, null, null, false, DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+
+            manager.sendCommand(sessionId, active.runId(), "CANCEL", null, "stop", "legacy-cancel", DEFAULT_OP);
+            awaitTerminal(manager, sessionId, active.runId(), DEFAULT_OP);
+
+            assertThatThrownBy(() -> manager.startOrEnqueueRun(
+                    sessionId, "too late steer", List.of(), null, null, "legacy-steer-2",
+                    "steer", null, null, null, false, DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+            assertThatThrownBy(() -> manager.startOrEnqueueRun(
+                    sessionId, "too late follow-up", List.of(), null, null, "legacy-followup-1",
+                    "follow-up", null, null, null, false, DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+        }
+    }
+
     /** Verifies STEER/FOLLOW_UP reject stale or finished runs with 409 and deduplicate operationKey retries. */
     @Test
     void sendCommandSteerAndFollowUpRejectStaleRunAndDeduplicateOperationKey() throws Exception {

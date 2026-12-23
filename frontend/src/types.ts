@@ -873,6 +873,14 @@ export interface PendingAdmissionRecovery {
   errorMessage: string;
   lastCheckedAt: string | null;
   status: 'PENDING_CHECK' | 'CHECKING' | 'NOT_FOUND_UNCERTAIN';
+  /** Captured composer draft revision at submission time so manual reconciliation settles safely. */
+  submittedRevision?: number;
+  /** Captured staged attachment IDs at submission time so manual reconciliation removes only consumed files. */
+  submittedAttachmentIds?: string[];
+  /** Content-based submission fingerprint preserved across reload recovery. */
+  fingerprint?: string;
+  /** Optional output contract ID captured at submission time. */
+  contractId?: string | null;
 }
 
 /** Sanitized persistent failure explanation retained across history refreshes until dismissed or replaced. */

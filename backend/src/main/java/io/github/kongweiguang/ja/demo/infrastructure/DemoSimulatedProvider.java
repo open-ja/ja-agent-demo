@@ -821,7 +821,10 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     + clipText(textOf(inventoryResult.content()), 180));
         }
         if (evidence.isEmpty()) {
-            evidence.add("已完成只读分析任务：" + clipText(prompt, 120));
+            evidence.add("缺少 query_order 与 check_inventory 只读核验证据，无法自动放行，需人工复核："
+                    + clipText(prompt, 120));
+        } else if (orderResult == null && inventoryResult == null) {
+            evidence.add("缺少 query_order 与 check_inventory 只读核验证据，无法自动放行，需人工复核");
         }
         StringBuilder report = new StringBuilder()
                 .append("VERDICT: ").append(verdict.name()).append('\n')
@@ -839,6 +842,9 @@ public final class DemoSimulatedProvider implements ModelProvider {
     /** Derives the typed risk verdict from real read-only tool results without fabricating PASS. */
     private static RiskReviewVerdict evaluateRiskVerdict(
             ToolResultMessage orderResult, ToolResultMessage inventoryResult) {
+        if (orderResult == null && inventoryResult == null) {
+            return RiskReviewVerdict.REVIEW_REQUIRED;
+        }
         if ((orderResult != null && orderResult.isError())
                 || (inventoryResult != null && inventoryResult.isError())) {
             return RiskReviewVerdict.REVIEW_REQUIRED;

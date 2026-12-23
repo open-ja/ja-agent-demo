@@ -25,6 +25,7 @@ import type {
   OpenedChildSession,
   OutcomeDispositionRequest,
   OutputContract,
+  OutputMode,
   PendingAdmissionRecovery,
   ProfileSummary,
   RunBudgetView,
@@ -118,9 +119,11 @@ export interface StudioContextValue {
   draftText: string;
   setDraftText: (text: string) => void;
   outputContracts: OutputContract[];
+  selectedOutputMode: OutputMode;
   selectedOutputContractId: string | null;
   selectedOutputStrategy: string;
   setSelectedOutputContract: (contractId: string | null, strategy?: string) => void;
+  setSelectedOutputPolicy: (mode: OutputMode, contractId: string | null, strategy?: string) => void;
   attachments: AttachmentDraftController;
   children: ChildRun[];
   selectSession: (sessionId: string) => void;
@@ -180,7 +183,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const blockingRunRef = useRef<(sessionId: string) => string | null>(() => null);
   const clearStreamRef = useRef<(sessionId: string) => void>(() => undefined);
   const deleteSessionCleanupRef = useRef<(sessionId: string) => void>(() => undefined);
-  const adoptRunRef = useRef<(sessionId: string, target: { runId: string; state?: string | null; streamEpoch?: string | null; hydrateSnapshot?: boolean; silent?: boolean }) => Promise<RunSnapshot | null>>(async () => null);
+  const adoptRunRef = useRef<(sessionId: string, target: { runId: string; state?: string | null; streamEpoch?: string | null; hydrateSnapshot?: boolean; silent?: boolean; allowResume?: boolean }) => Promise<RunSnapshot | null>>(async () => null);
+  const isTransportExhaustedRef = useRef<(runId: string) => boolean>(() => false);
   const canCancelRef = useRef<(sessionId: string) => boolean>(() => false);
 
   function notifyError(error: unknown): void {
@@ -214,6 +218,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         streamEpoch: streamEpoch ?? null,
         hydrateSnapshot: false,
         silent: true,
+        allowResume: !isTransportExhaustedRef.current(runId),
       });
     },
     getActiveRun: (sessionId) => blockingRunRef.current(sessionId),
@@ -246,6 +251,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   blockingRunRef.current = lifecycle.blockingRunForSession;
   clearStreamRef.current = lifecycle.clearSessionStream;
   adoptRunRef.current = lifecycle.adoptRun;
+  isTransportExhaustedRef.current = lifecycle.isTransportExhausted;
 
   const childRuns = useChildRuns({
     mountedRef,
@@ -360,6 +366,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     suspension,
     interactionKind: interactionState.kind,
     detailsRef,
+    setDetails,
     runSnapshotsRef: lifecycle.runSnapshotsRef,
     getCurrentRunIds: lifecycle.currentRunIdsForSession,
     commitRunSnapshots: lifecycle.commitRunSnapshots,
@@ -498,9 +505,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     draftText: admission.draftText,
     setDraftText: admission.setDraftText,
     outputContracts,
+    selectedOutputMode: admission.selectedOutputMode,
     selectedOutputContractId: admission.selectedOutputContractId,
     selectedOutputStrategy: admission.selectedOutputStrategy,
     setSelectedOutputContract: admission.setSelectedOutputContract,
+    setSelectedOutputPolicy: admission.setSelectedOutputPolicy,
     attachments: attachmentsController,
     children: childRuns.activeSessionChildren,
     selectSession: catalog.setSelectedSessionId,

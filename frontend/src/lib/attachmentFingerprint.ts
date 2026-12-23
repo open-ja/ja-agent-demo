@@ -152,7 +152,7 @@ export async function computeFileFingerprint(file: FingerprintFile): Promise<str
 }
 
 /**
- * Builds a submission fingerprint from text, contract, strategy, profile, drill flag, and content-hashed files.
+ * Builds a submission fingerprint from text, contract, strategy, profile, drill flag, outputMode, and content-hashed files.
  * Returns null when ANY file is unreadable — the caller must not reuse a retry operationKey.
  */
 export async function submissionFingerprint(
@@ -162,6 +162,7 @@ export async function submissionFingerprint(
   strategy: string | undefined,
   profileId?: string | null,
   drillOutcomeUnknown?: boolean,
+  outputMode?: string | null,
 ): Promise<string | null> {
   const fileParts: string[] = [];
   for (const file of files) {
@@ -169,5 +170,7 @@ export async function submissionFingerprint(
     if (fp === null) return null;
     fileParts.push(fp);
   }
-  return `${text}|${contractId ?? ''}|${strategy ?? ''}|${profileId?.trim() ?? ''}|${drillOutcomeUnknown ? 'drill' : ''}|${fileParts.join(',')}`;
+  const modeSegment = outputMode?.trim().toUpperCase() ?? '';
+  const modeSuffix = modeSegment ? `|mode:${modeSegment}` : '';
+  return `${text}|${contractId ?? ''}|${strategy ?? ''}|${profileId?.trim() ?? ''}|${drillOutcomeUnknown ? 'drill' : ''}|${fileParts.join(',')}${modeSuffix}`;
 }

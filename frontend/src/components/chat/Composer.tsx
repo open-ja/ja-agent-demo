@@ -70,9 +70,11 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     setDraftText,
     attachments,
     outputContracts,
+    selectedOutputMode,
     selectedOutputContractId,
     selectedOutputStrategy,
     setSelectedOutputContract,
+    setSelectedOutputPolicy,
     profiles,
     selectedProfileId,
     setSelectedProfileId,
@@ -91,34 +93,18 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   const [mode, setMode] = useState<ComposerMode>(() => storageGet('ja-studio-composer-mode') === 'follow-up' ? 'follow-up' : 'steer');
   const [stopping, setStopping] = useState(false);
   const [previewItem, setPreviewItem] = useState<DraftAttachment | null>(null);
-  const [outputModeBySession, setOutputModeBySession] = useState<Record<string, 'PROFILE_DEFAULT' | 'NONE'>>({});
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const sessionKey = selectedSessionId ?? '__new__';
   const activeProfile = profiles.find((item) => item.id === selectedProfileId) ?? profiles[0] ?? null;
   const profileDefaultContractName = activeProfile?.defaultOutputContractId
     ? (outputContracts.find((c) => c.id === activeProfile.defaultOutputContractId)?.name ?? activeProfile.defaultOutputContractId)
     : null;
   const effectiveOutputMode: OutputMode = selectedOutputContractId
     ? 'CONTRACT'
-    : (outputModeBySession[sessionKey] ?? 'PROFILE_DEFAULT');
+    : selectedOutputMode;
 
   function handleOutputModeChange(nextMode: OutputMode, contractId: string | null, strategy?: string): void {
-    if (nextMode === 'CONTRACT' && contractId) {
-      setSelectedOutputContract(contractId, strategy);
-      setOutputModeBySession((current) => {
-        if (!(sessionKey in current)) return current;
-        const next = { ...current };
-        delete next[sessionKey];
-        return next;
-      });
-      return;
-    }
-    setSelectedOutputContract(null, strategy);
-    setOutputModeBySession((current) => ({
-      ...current,
-      [sessionKey]: nextMode === 'NONE' ? 'NONE' : 'PROFILE_DEFAULT',
-    }));
+    setSelectedOutputPolicy(nextMode, contractId, strategy);
   }
 
   useEffect(() => {
@@ -176,12 +162,19 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     if (!canSubmit || submitting || stopping || isWaitingApproval || isCancelRequested || isCompacting) return;
 
     // Steer/follow-up endpoints are text-only; new runs always carry explicit 3-way outputMode.
+    const sendStrategy = effectiveOutputMode === 'CONTRACT'
+      ? selectedOutputStrategy
+      : effectiveOutputMode === 'PROFILE_DEFAULT'
+        && Boolean(activeProfile?.defaultOutputContractId)
+        && selectedOutputStrategy !== 'AUTO'
+        ? selectedOutputStrategy
+        : undefined;
     const options: ComposerSubmitOptions | undefined = !isRunning
       ? {
         ...(staged.length > 0 ? { files: staged.map((item) => item.file) } : {}),
         outputMode: effectiveOutputMode,
         outputContractId: effectiveOutputMode === 'CONTRACT' ? selectedOutputContractId : null,
-        outputStrategy: effectiveOutputMode === 'CONTRACT' ? selectedOutputStrategy : undefined,
+        ...(sendStrategy ? { outputStrategy: sendStrategy } : {}),
       }
       : undefined;
     const success = options

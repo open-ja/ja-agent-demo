@@ -14,6 +14,11 @@ import type {
 } from '../types';
 import { BatchDecisionLocks } from './batchDecisionLock.ts';
 import { SessionGenerationGuard } from './catalogGuards.ts';
+import {
+  bumpSuspensionBatchRevision,
+  pickLatestSuspensionBatch,
+  suspensionBatchKey,
+} from './lifecycleTransitions.ts';
 
 export interface SuspensionActionOutcome {
   ok: boolean;
@@ -30,6 +35,7 @@ interface UseSuspensionActionsParams {
   suspension: SuspensionBatch | null;
   interactionKind: string;
   detailsRef: MutableRefObject<Record<string, SessionDetail>>;
+  setDetails: (updater: (current: Record<string, SessionDetail>) => Record<string, SessionDetail>) => void;
   runSnapshotsRef: MutableRefObject<Record<string, RunSnapshot>>;
   getCurrentRunIds: (sessionId: string) => { active: string | null; suspended: string | null };
   commitRunSnapshots: (updater: (current: Record<string, RunSnapshot>) => Record<string, RunSnapshot>) => void;
@@ -77,6 +83,7 @@ function hasExpiredOpenItem(batch: SuspensionBatch | null): boolean {
 export function useSuspensionActions(params: UseSuspensionActionsParams) {
   const approvalGuardRef = useRef(new SessionGenerationGuard());
   const batchLocksRef = useRef(new BatchDecisionLocks());
+  const batchCacheRef = useRef<Map<string, SuspensionBatch>>(new Map());
   const decisionKeyCacheRef = useRef(new DecisionOperationKeyCache());
   const paramsRef = useRef(params);
   paramsRef.current = params;
@@ -87,6 +94,10 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
 
   function clearSuspensionStateForSession(sessionId: string): void {
     decisionKeyCacheRef.current.clearSession(sessionId);
+    const prefix = `${sessionId}:`;
+    for (const key of batchCacheRef.current.keys()) {
+      if (key.startsWith(prefix)) batchCacheRef.current.delete(key);
+    }
   }
 
   async function refreshSessionApprovals(sessionId: string, notify = false): Promise<void> {
@@ -111,10 +122,23 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
       const status = await api.getSuspension(sessionId, runId);
       if (!p.mountedRef.current || approvalGuardRef.current.isStale(sessionId, seq)) return;
       const batch = status && typeof status === 'object' ? status.batch ?? null : null;
+      if (batch) {
+        batchCacheRef.current.set(suspensionBatchKey(sessionId, runId, batch.batchId), batch);
+      } else {
+        const prefix = `${sessionId}:${runId}:`;
+        for (const key of batchCacheRef.current.keys()) {
+          if (key.startsWith(prefix)) batchCacheRef.current.delete(key);
+        }
+      }
       p.commitRunSnapshots((current) => {
         const existing = current[sessionId];
         if (!existing || existing.runId !== runId) return current;
         return { ...current, [sessionId]: { ...existing, suspension: batch } };
+      });
+      p.setDetails((current) => {
+        const detail = current[sessionId];
+        if (!detail) return current;
+        return { ...current, [sessionId]: { ...detail, suspension: batch } };
       });
     } catch (error) {
       if (approvalGuardRef.current.isStale(sessionId, seq)) return;
@@ -144,10 +168,16 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
     const runId = runs.suspended ?? runs.active ?? p.runSnapshotsRef.current[sessionId]?.runId ?? null;
     if (!runId) return { ok: false, message: '未找到关联运行' };
 
-    const lockKey = `${sessionId}:${runId}:${request.batchId}`;
+    const lockKey = suspensionBatchKey(sessionId, runId, request.batchId);
     return batchLocksRef.current.run(lockKey, async (): Promise<SuspensionActionOutcome> => {
       const latestSnap = p.runSnapshotsRef.current[sessionId];
-      const latestBatch = latestSnap?.runId === runId ? latestSnap.suspension : null;
+      const latestDetail = p.detailsRef.current[sessionId];
+      const latestBatch = pickLatestSuspensionBatch(
+        request.batchId,
+        batchCacheRef.current.get(lockKey),
+        latestSnap?.runId === runId ? latestSnap.suspension : null,
+        latestDetail?.suspension,
+      );
       const effectiveRevision = resolveEffectiveBatchRevision(
         request.expectedRevision,
         latestBatch,
@@ -177,18 +207,41 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
         decisionKeyCacheRef.current.clear(sessionId, runId, request.batchId, itemId);
         if (!p.mountedRef.current) return { ok: true };
 
-        // Apply returned authoritative batch/snapshot IMMEDIATELY inside the lock so the next
-        // queued decision observes the bumped revision before issuing its HTTP call.
+        // Apply returned authoritative batch/snapshot IMMEDIATELY into batch cache, snapshot,
+        // AND session detail so the next queued decision observes the bumped revision even when
+        // `runSnapshot` was initially null (restored from `detail.suspension`, P1 #7).
         if (response.snapshot) {
+          if (response.snapshot.suspension) {
+            batchCacheRef.current.set(
+              suspensionBatchKey(sessionId, runId, response.snapshot.suspension.batchId),
+              response.snapshot.suspension,
+            );
+          } else {
+            batchCacheRef.current.delete(lockKey);
+          }
           p.runSnapshotGuardRef.current.invalidate(sessionId);
           p.applyAuthoritativeSnapshot(sessionId, response.snapshot, { syncStreamState: true, force: true });
         } else if (response.batch) {
+          const nextBatch = response.batch;
+          batchCacheRef.current.set(
+            suspensionBatchKey(sessionId, runId, nextBatch.batchId),
+            nextBatch,
+          );
           p.commitRunSnapshots((current) => {
             const existing = current[sessionId];
             if (!existing || existing.runId !== runId) return current;
-            return { ...current, [sessionId]: { ...existing, suspension: response.batch ?? null } };
+            return { ...current, [sessionId]: { ...existing, suspension: nextBatch } };
+          });
+          p.setDetails((current) => {
+            const detail = current[sessionId];
+            if (!detail) return current;
+            return { ...current, [sessionId]: { ...detail, suspension: nextBatch } };
           });
         } else if (typeof response.revision === 'number' && Number.isFinite(response.revision)) {
+          const nextRevision = response.revision;
+          const cached = batchCacheRef.current.get(lockKey);
+          const bumpedCached = bumpSuspensionBatchRevision(cached, request.batchId, nextRevision);
+          if (bumpedCached) batchCacheRef.current.set(lockKey, bumpedCached);
           p.commitRunSnapshots((current) => {
             const existing = current[sessionId];
             if (!existing || existing.runId !== runId || !existing.suspension) return current;
@@ -197,16 +250,25 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
               ...current,
               [sessionId]: {
                 ...existing,
-                suspension: {
-                  ...existing.suspension,
-                  revision: Math.max(existing.suspension.revision, response.revision!),
-                },
+                suspension: bumpSuspensionBatchRevision(existing.suspension, request.batchId, nextRevision),
+              },
+            };
+          });
+          p.setDetails((current) => {
+            const detail = current[sessionId];
+            if (!detail || !detail.suspension || detail.suspension.batchId !== request.batchId) return current;
+            return {
+              ...current,
+              [sessionId]: {
+                ...detail,
+                suspension: bumpSuspensionBatchRevision(detail.suspension, request.batchId, nextRevision),
               },
             };
           });
         }
 
         if (response.resumed || response.becameReady) {
+          batchCacheRef.current.delete(lockKey);
           p.clearParkedStreamMessages(sessionId, runId, true);
           p.markRunResumed(sessionId, runId, response.state ?? 'RUNNING', response.streamEpoch ?? null);
           p.pushToast({ variant: 'success', title: '已处理并继续执行', description: `运行 ${runId} 已恢复` });
@@ -225,11 +287,17 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
         if (!p.mountedRef.current) return { ok: false };
         if (error instanceof ApiError && error.status === 410) {
           // Mandatory expiry reconciliation (P2 #21): clear stale batch immediately and resync.
+          batchCacheRef.current.delete(lockKey);
           decisionKeyCacheRef.current.clear(sessionId, runId, request.batchId, itemId);
           p.commitRunSnapshots((current) => {
             const existing = current[sessionId];
             if (!existing || existing.runId !== runId) return current;
             return { ...current, [sessionId]: { ...existing, suspension: null } };
+          });
+          p.setDetails((current) => {
+            const detail = current[sessionId];
+            if (!detail || detail.suspension?.batchId !== request.batchId) return current;
+            return { ...current, [sessionId]: { ...detail, suspension: null } };
           });
           await Promise.all([
             p.refreshRunSnapshot(sessionId, runId, { syncStreamState: true, force: true }),

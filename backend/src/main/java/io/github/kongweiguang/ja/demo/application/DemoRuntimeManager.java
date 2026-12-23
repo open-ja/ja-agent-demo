@@ -47,6 +47,7 @@ import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.store.CancelRequest;
 import io.github.kongweiguang.ja.agent.store.CancelResult;
+import io.github.kongweiguang.ja.agent.store.JournalEvent;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
@@ -718,15 +719,13 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 : mode.trim().toLowerCase(Locale.ROOT);
         if ("steer".equals(normalizedMode) || "follow-up".equals(normalizedMode)) {
             AgentSession session = session(id, operator);
-            UserMessage message = UserMessage.text(requireText(text, "text", 20_000));
-            if ("steer".equals(normalizedMode)) {
-                session.steer(message);
-            } else {
-                session.followUp(message);
-            }
-            StoredRun latest = latestRun(session.key())
-                    .orElseThrow(() -> new DemoNotFoundException("No active run in session: " + id));
-            return new RunSubmissionResult(latest, latest.state().name(), operationKey);
+            String commandType = "steer".equals(normalizedMode) ? "STEER" : "FOLLOW_UP";
+            String opKey = normalizeOperationKey(operationKey);
+            StoredRun targetRun = resolveLegacyCommandTargetRun(session.key(), id);
+            RunCommandResult result = dispatchActiveRunCommand(
+                    targetRun, session, commandType, text, opKey);
+            StoredRun refreshed = store.findRun(targetRun.key()).orElse(targetRun);
+            return new RunSubmissionResult(refreshed, result.state(), opKey);
         }
 
         String opKey = normalizeOperationKey(operationKey);
@@ -1053,56 +1052,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
         String normalizedType = requireText(type, "type", 32).toUpperCase(Locale.ROOT);
         switch (normalizedType) {
             case "STEER", "FOLLOW_UP" -> {
-                String commandText = requireText(text, "text", 20_000);
-                String opKey = normalizeOperationKey(operationKey);
-                Object guard = sessionCommandLocks.computeIfAbsent(
-                        stored.sessionKey(), ignored -> new Object());
-                synchronized (guard) {
-                    CommandIdempotencyKey idempotencyKey = opKey == null
-                            ? null
-                            : new CommandIdempotencyKey(stored.sessionKey(), stored.runId(), normalizedType, opKey);
-                    String fingerprint = idempotencyKey == null ? null : sha256Hex(commandText);
-                    if (idempotencyKey != null) {
-                        CommandIdempotencyEntry existing = commandIdempotencyCache.get(idempotencyKey);
-                        if (existing != null) {
-                            if (!existing.textFingerprint().equals(fingerprint)) {
-                                throw new SessionConflictException(
-                                        stored.sessionId(),
-                                        "Operation key '" + opKey
-                                                + "' was already used with different " + normalizedType + " text");
-                            }
-                            return existing.result();
-                        }
-                    }
-                    StoredRun latest = store.findRun(stored.key()).orElse(stored);
-                    SessionSnapshot snapshot = store.find(stored.sessionKey())
-                            .orElseThrow(() -> new DemoNotFoundException("Session not found: " + stored.sessionId()));
-                    if (latest.state().isTerminal() || !stored.runId().equals(snapshot.activeRunId())) {
-                        throw new SessionConflictException(
-                                stored.sessionId(),
-                                "Run '" + stored.runId() + "' is no longer the active run for session '"
-                                        + stored.sessionId() + "'");
-                    }
-                    if ("STEER".equals(normalizedType)) {
-                        session.steer(UserMessage.text(commandText));
-                    } else {
-                        session.followUp(UserMessage.text(commandText));
-                    }
-                    StoredRun refreshed = store.findRun(stored.key()).orElse(latest);
-                    RunCommandResult result = new RunCommandResult(
-                            refreshed.sessionId(),
-                            refreshed.runId(),
-                            normalizedType,
-                            true,
-                            refreshed.state().name(),
-                            null,
-                            null);
-                    if (idempotencyKey != null) {
-                        commandIdempotencyCache.put(
-                                idempotencyKey, new CommandIdempotencyEntry(fingerprint, result));
-                    }
-                    return result;
-                }
+                return dispatchActiveRunCommand(stored, session, normalizedType, text, operationKey);
             }
             case "CANCEL" -> {
                 String cancelReason = reason == null || reason.isBlank()
@@ -1306,21 +1256,166 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return childRunProjection(child).summary();
     }
 
-    /** Resolves effective strategy and persisted checkpoint correction attempts for one run. */
+    /**
+     * Resolves the target run for legacy {@code POST /runs} steer/follow-up requests so they pass
+     * through the exact same active-run conflict guard as {@link #sendCommand}.
+     */
+    private StoredRun resolveLegacyCommandTargetRun(SessionKey sessionKey, String sessionId) {
+        SessionSnapshot snapshot = store.find(sessionKey)
+                .orElseThrow(() -> new DemoNotFoundException("Session not found: " + sessionId));
+        String activeRunId = snapshot.activeRunId();
+        if (activeRunId != null && !activeRunId.isBlank()) {
+            return store.findRun(RunKey.of(sessionKey, activeRunId))
+                    .orElseThrow(() -> new SessionConflictException(
+                            sessionId, "Active run '" + activeRunId + "' is no longer available"));
+        }
+        StoredRun latest = latestRun(sessionKey)
+                .orElseThrow(() -> new DemoNotFoundException("No active run in session: " + sessionId));
+        throw new SessionConflictException(
+                sessionId,
+                "Run '" + latest.runId() + "' is no longer the active run for session '" + sessionId + "'");
+    }
+
+    /**
+     * Single per-session locked STEER/FOLLOW_UP path shared by {@link #sendCommand} and legacy
+     * {@code POST /runs} so idempotency and stale-run rejection stay identical across entry points.
+     */
+    private RunCommandResult dispatchActiveRunCommand(
+            StoredRun stored,
+            AgentSession session,
+            String normalizedType,
+            String text,
+            String operationKey) {
+        String commandText = requireText(text, "text", 20_000);
+        String opKey = normalizeOperationKey(operationKey);
+        Object guard = sessionCommandLocks.computeIfAbsent(
+                stored.sessionKey(), ignored -> new Object());
+        synchronized (guard) {
+            CommandIdempotencyKey idempotencyKey = opKey == null
+                    ? null
+                    : new CommandIdempotencyKey(stored.sessionKey(), stored.runId(), normalizedType, opKey);
+            String fingerprint = idempotencyKey == null ? null : sha256Hex(commandText);
+            if (idempotencyKey != null) {
+                CommandIdempotencyEntry existing = commandIdempotencyCache.get(idempotencyKey);
+                if (existing != null) {
+                    if (!existing.textFingerprint().equals(fingerprint)) {
+                        throw new SessionConflictException(
+                                stored.sessionId(),
+                                "Operation key '" + opKey
+                                        + "' was already used with different " + normalizedType + " text");
+                    }
+                    return existing.result();
+                }
+            }
+            StoredRun latest = store.findRun(stored.key()).orElse(stored);
+            SessionSnapshot snapshot = store.find(stored.sessionKey())
+                    .orElseThrow(() -> new DemoNotFoundException("Session not found: " + stored.sessionId()));
+            if (latest.state().isTerminal() || !stored.runId().equals(snapshot.activeRunId())) {
+                throw new SessionConflictException(
+                        stored.sessionId(),
+                        "Run '" + stored.runId() + "' is no longer the active run for session '"
+                                + stored.sessionId() + "'");
+            }
+            if ("STEER".equals(normalizedType)) {
+                session.steer(UserMessage.text(commandText));
+            } else {
+                session.followUp(UserMessage.text(commandText));
+            }
+            StoredRun refreshed = store.findRun(stored.key()).orElse(latest);
+            RunCommandResult result = new RunCommandResult(
+                    refreshed.sessionId(),
+                    refreshed.runId(),
+                    normalizedType,
+                    true,
+                    refreshed.state().name(),
+                    null,
+                    null);
+            if (idempotencyKey != null) {
+                commandIdempotencyCache.put(
+                        idempotencyKey, new CommandIdempotencyEntry(fingerprint, result));
+            }
+            return result;
+        }
+    }
+
+    /**
+     * Resolves effective strategy and correction attempts for one run. Completed JDBC runs delete
+     * their checkpoint during terminal commit, so correction counts and any journaled strategy
+     * hints are reconstructed from the durable event journal when the checkpoint is absent.
+     */
     public StructuredOutputMeta structuredOutputMetadata(StoredRun stored) {
         if (stored == null || stored.outputContractId() == null) {
             return new StructuredOutputMeta(null, 0);
         }
+        JournalOutputMeta journalMeta = readStructuredOutputFromJournal(stored.key());
         String recordedStrategy = effectiveOutputStrategies.get(stored.key());
-        String strategy = recordedStrategy != null
-                ? recordedStrategy
-                : DemoOutputContracts.find(stored.outputContractId())
-                        .map(reg -> reg.contract().strategy().name())
-                        .orElse("AUTO");
-        int correctionAttempts = store.findCheckpoint(stored.key())
+        String fallbackStrategy = DemoOutputContracts.find(stored.outputContractId())
+                .map(reg -> reg.contract().strategy().name())
+                .orElse(null);
+        String strategy;
+        if (journalMeta.strategyUsed() != null) {
+            strategy = journalMeta.strategyUsed();
+        } else if (recordedStrategy != null && !recordedStrategy.isBlank()) {
+            strategy = recordedStrategy;
+        } else {
+            strategy = fallbackStrategy != null ? fallbackStrategy : "AUTO";
+        }
+        int checkpointAttempts = store.findCheckpoint(stored.key())
                 .map(checkpoint -> checkpoint.output().correctionAttempts())
                 .orElse(0);
+        int correctionAttempts = Math.max(checkpointAttempts, journalMeta.correctionAttempts());
         return new StructuredOutputMeta(strategy, correctionAttempts);
+    }
+
+    /** Reads durable structured-output correction counts and optional strategy metadata from journal events. */
+    private JournalOutputMeta readStructuredOutputFromJournal(RunKey runKey) {
+        long cursor = 0L;
+        int eventCount = 0;
+        int maxAttempt = 0;
+        String strategyUsed = null;
+        final int pageSize = 200;
+        try {
+            while (true) {
+                List<JournalEvent> page = store.readAfter(runKey, cursor, pageSize);
+                if (page == null || page.isEmpty()) {
+                    break;
+                }
+                long nextCursor = cursor;
+                for (JournalEvent event : page) {
+                    if (event == null) {
+                        continue;
+                    }
+                    if (event.cursor() > nextCursor) {
+                        nextCursor = event.cursor();
+                    }
+                    if ("output.correction_requested".equals(event.eventType())) {
+                        eventCount++;
+                        Integer attempt = event.payload().getInt("attempt");
+                        if (attempt != null && attempt > maxAttempt) {
+                            maxAttempt = attempt;
+                        }
+                    }
+                    String eventStrategy = event.payload().getString("strategyUsed");
+                    if (eventStrategy == null || eventStrategy.isBlank()) {
+                        eventStrategy = event.payload().getString("outputStrategy");
+                    }
+                    if (eventStrategy != null && !eventStrategy.isBlank()) {
+                        strategyUsed = eventStrategy.trim().toUpperCase(Locale.ROOT);
+                    }
+                }
+                if (nextCursor <= cursor || page.size() < pageSize) {
+                    break;
+                }
+                cursor = nextCursor;
+            }
+        } catch (RuntimeException error) {
+            LOGGER.debug("Unable to read journal metadata for run {}: {}",
+                    runKey.runId(), error.getClass().getSimpleName());
+        }
+        return new JournalOutputMeta(strategyUsed, Math.max(eventCount, maxAttempt));
+    }
+
+    private record JournalOutputMeta(String strategyUsed, int correctionAttempts) {
     }
 
     /** Returns the human-readable display name for a registered profile ID. */

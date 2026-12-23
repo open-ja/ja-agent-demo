@@ -7,9 +7,13 @@
  * the contract per-submission but never persist it to the session bucket.
  */
 
+import type { OutputMode } from '../types.ts';
+
 export interface SessionOutputSelection {
   contractId: string | null;
   strategy: string;
+  /** Explicit 3-way output policy preserved across session creation (e.g. `__new__` -> new session). */
+  mode?: OutputMode;
 }
 
 export const DEFAULT_OUTPUT_SELECTION: SessionOutputSelection = { contractId: null, strategy: 'AUTO' };
@@ -29,15 +33,22 @@ export function getSessionOutputSelection(
   return selections[sessionBucketKey(sessionId)] ?? DEFAULT_OUTPUT_SELECTION;
 }
 
+/** Resolves the effective 3-way {@link OutputMode} for a session selection bucket. */
+export function resolveSessionOutputMode(selection: SessionOutputSelection): OutputMode {
+  if (selection.contractId) return 'CONTRACT';
+  return selection.mode === 'NONE' ? 'NONE' : 'PROFILE_DEFAULT';
+}
+
 /**
  * Sets the output-contract selection for one session bucket. Normalizes the contractId
- * (trimmed, empty → null) and strategy (trimmed uppercase, empty → 'AUTO').
+ * (trimmed, empty → null), strategy (trimmed uppercase, empty → 'AUTO'), and optional mode.
  */
 export function setSessionOutputSelection(
   selections: SessionOutputSelections,
   sessionId: string | null | undefined,
   contractId: string | null,
   strategy?: string,
+  mode?: OutputMode,
 ): SessionOutputSelections {
   const key = sessionBucketKey(sessionId);
   const normalizedId = contractId && contractId.trim() ? contractId.trim() : null;
@@ -45,11 +56,20 @@ export function setSessionOutputSelection(
   const normalizedStrategy = strategy !== undefined
     ? (strategy.trim() ? strategy.trim().toUpperCase() : 'AUTO')
     : normalizedId === null
-      ? 'AUTO'
+      ? (mode === 'PROFILE_DEFAULT' ? (current?.strategy ?? 'AUTO') : 'AUTO')
       : (current?.strategy ?? 'AUTO');
+  const nextMode: OutputMode | undefined = normalizedId
+    ? 'CONTRACT'
+    : mode !== undefined
+      ? mode
+      : (current?.mode === 'NONE' ? 'NONE' : undefined);
   return {
     ...selections,
-    [key]: { contractId: normalizedId, strategy: normalizedStrategy },
+    [key]: {
+      contractId: normalizedId,
+      strategy: normalizedStrategy,
+      ...(nextMode ? { mode: nextMode } : {}),
+    },
   };
 }
 

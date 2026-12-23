@@ -829,6 +829,37 @@ class DemoSimulatedProviderTest {
         assertThat(childReply.text()).startsWith("VERDICT: REJECT");
     }
 
+    /** Verifies risk-reviewer refuses to emit PASS when both evidence tool results are absent. */
+    @Test
+    void riskReviewerReturnsReviewRequiredWhenBothEvidenceToolResultsAreAbsent() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        CompletionRequest noEvidenceWithoutOrderId = CompletionRequest.builder()
+                .model(model(FULL_CAPABILITIES))
+                .messages(List.of(UserMessage.text("委派一个数据库分析任务")))
+                .tools(List.of(definition("query_order"), definition("check_inventory")))
+                .metadata("runId", "child-risk-no-evidence-1")
+                .metadata("turnIndex", 0)
+                .metadata("profileId", "risk-reviewer")
+                .build();
+        AssistantMessage replyWithoutOrder = complete(provider, noEvidenceWithoutOrderId);
+        assertThat(replyWithoutOrder.text()).startsWith("VERDICT: REVIEW_REQUIRED");
+        assertThat(replyWithoutOrder.text()).doesNotContain("VERDICT: PASS");
+        assertThat(replyWithoutOrder.text()).contains("query_order", "check_inventory");
+
+        CompletionRequest noEvidenceWithOrderId = CompletionRequest.builder()
+                .model(model(FULL_CAPABILITIES))
+                .messages(List.of(UserMessage.text("核验订单 ORD-8888 风险")))
+                .tools(List.of())
+                .metadata("runId", "child-risk-no-evidence-2")
+                .metadata("turnIndex", 1)
+                .metadata("profileId", "risk-reviewer")
+                .build();
+        AssistantMessage replyWithOrder = complete(provider, noEvidenceWithOrderId);
+        assertThat(replyWithOrder.text()).startsWith("VERDICT: REVIEW_REQUIRED");
+        assertThat(replyWithOrder.text()).doesNotContain("VERDICT: PASS");
+        assertThat(replyWithOrder.text()).contains("query_order", "check_inventory");
+    }
+
     /** Drains one provider stream to its terminal assistant message. */
     private static AssistantMessage complete(
             DemoSimulatedProvider provider, CompletionRequest request) throws Exception {
