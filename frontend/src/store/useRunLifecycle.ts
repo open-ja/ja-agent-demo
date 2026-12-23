@@ -900,12 +900,17 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
 
     const promise = (async (): Promise<GapRecoveryResult> => {
       const p = paramsRef.current;
-      const isRunOwned = (): boolean => isGapRecoveryRunOwned(
-        streamsRef.current[info.sessionId]?.runId ?? null,
-        runSnapshotsRef.current[info.sessionId]?.runId ?? null,
-        p.detailsRef.current[info.sessionId]?.activeRunId ?? null,
-        info.runId,
-      );
+      const isRunOwned = (): boolean => {
+        const detail = p.detailsRef.current[info.sessionId];
+        return isGapRecoveryRunOwned(
+          streamsRef.current[info.sessionId]?.runId ?? null,
+          runSnapshotsRef.current[info.sessionId]?.runId ?? null,
+          detail?.activeRunId ?? null,
+          info.runId,
+          detail?.suspendedRunId ?? null,
+          detail?.latestRunId ?? null,
+        );
+      };
       const snapshot = await runSequentialGapRecovery({
         fetchSnapshot: () => api.getRun(info.sessionId, info.runId),
         fetchHistory: () => p.loadSession(info.sessionId, false, true),

@@ -167,17 +167,26 @@ export function mergeSubscribableStream(
 
 /**
  * Guards async gap recovery against cross-run state overwrites or deleting a newer run's stream.
- * Returns `false` when any non-empty tracked run ID belongs to a run other than `targetRunId`.
+ * Checks active, suspended, and latest detail run IDs alongside stream and snapshot run IDs because
+ * the backend projects `activeRunId = null` for `SUSPENDED` and `OUTCOME_UNKNOWN` runs.
  */
 export function isGapRecoveryRunOwned(
   currentStreamRunId: string | null | undefined,
   currentSnapshotRunId: string | null | undefined,
   currentActiveRunId: string | null | undefined,
   targetRunId: string,
+  currentSuspendedRunId?: string | null,
+  currentLatestRunId?: string | null,
 ): boolean {
   const normalizedTarget = targetRunId.trim();
   if (!normalizedTarget) return false;
-  for (const candidate of [currentStreamRunId, currentSnapshotRunId, currentActiveRunId]) {
+  for (const candidate of [
+    currentStreamRunId,
+    currentSnapshotRunId,
+    currentActiveRunId,
+    currentSuspendedRunId,
+    currentLatestRunId,
+  ]) {
     if (typeof candidate !== 'string') continue;
     const normalized = candidate.trim();
     if (normalized && normalized !== normalizedTarget) return false;

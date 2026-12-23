@@ -700,12 +700,12 @@ test('P1-D4: existingParked with null incoming snapshot exits SUSPENDED only whe
 
 // --- P1-D5: Gap recovery run-ownership guards ---
 
-test('P1-D5: isGapRecoveryRunOwned rejects cross-run stream, snapshot, or activeRunId ownership', () => {
+test('P1-D5: isGapRecoveryRunOwned rejects cross-run stream, snapshot, activeRunId, suspendedRunId, or latestRunId ownership', () => {
   // All matching or absent/empty tracked IDs remain owned by run-A.
-  assert.equal(isGapRecoveryRunOwned('run-A', 'run-A', 'run-A', 'run-A'), true);
-  assert.equal(isGapRecoveryRunOwned(null, null, null, 'run-A'), true);
-  assert.equal(isGapRecoveryRunOwned(undefined, '', '  ', 'run-A'), true);
-  assert.equal(isGapRecoveryRunOwned('run-A', null, 'run-A', 'run-A'), true);
+  assert.equal(isGapRecoveryRunOwned('run-A', 'run-A', 'run-A', 'run-A', 'run-A', 'run-A'), true);
+  assert.equal(isGapRecoveryRunOwned(null, null, null, 'run-A', null, null), true);
+  assert.equal(isGapRecoveryRunOwned(undefined, '', '  ', 'run-A', undefined, ''), true);
+  assert.equal(isGapRecoveryRunOwned('run-A', null, 'run-A', 'run-A', null, 'run-A'), true);
 
   // Any mismatching non-empty run ID means run-B has taken over and run-A must abort cleanup/writes.
   assert.equal(isGapRecoveryRunOwned('run-B', 'run-A', 'run-A', 'run-A'), false);
@@ -714,6 +714,12 @@ test('P1-D5: isGapRecoveryRunOwned rejects cross-run stream, snapshot, or active
   assert.equal(isGapRecoveryRunOwned(null, null, 'run-B', 'run-A'), false);
   assert.equal(isGapRecoveryRunOwned('run-B', null, null, 'run-A'), false);
   assert.equal(isGapRecoveryRunOwned(null, 'run-B', null, 'run-A'), false);
+
+  // Backend projects activeRunId = null for SUSPENDED/OUTCOME_UNKNOWN runs; newer parked run B
+  // surfaced via suspendedRunId or latestRunId must still block run A from overwriting state.
+  assert.equal(isGapRecoveryRunOwned('run-A', 'run-A', null, 'run-A', 'run-B', 'run-A'), false);
+  assert.equal(isGapRecoveryRunOwned('run-A', 'run-A', null, 'run-A', null, 'run-B'), false);
+  assert.equal(isGapRecoveryRunOwned('run-A', 'run-A', null, 'run-A', 'run-B', 'run-B'), false);
 
   // Empty target run ID never owns recovery.
   assert.equal(isGapRecoveryRunOwned(null, null, null, ''), false);
