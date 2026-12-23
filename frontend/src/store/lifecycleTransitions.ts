@@ -104,7 +104,9 @@ export function shouldAdoptIncomingSnapshot(
     return {
       acceptIncoming: false,
       force: false,
-      preserveExisting: sameRun && isSubscribable,
+      // When explicitly resuming a parked run without a snapshot payload, replace the parked
+      // snapshot with a subscribable one so adoptRun does not loop back into park_suspended.
+      preserveExisting: sameRun && isSubscribable && !existingParked,
       ignoreStale: false,
     };
   }
@@ -161,6 +163,26 @@ export function mergeSubscribableStream(
     streamEpoch: input.streamEpoch,
     transportCursor: normalizedIncomingCursor,
   };
+}
+
+/**
+ * Guards async gap recovery against cross-run state overwrites or deleting a newer run's stream.
+ * Returns `false` when any non-empty tracked run ID belongs to a run other than `targetRunId`.
+ */
+export function isGapRecoveryRunOwned(
+  currentStreamRunId: string | null | undefined,
+  currentSnapshotRunId: string | null | undefined,
+  currentActiveRunId: string | null | undefined,
+  targetRunId: string,
+): boolean {
+  const normalizedTarget = targetRunId.trim();
+  if (!normalizedTarget) return false;
+  for (const candidate of [currentStreamRunId, currentSnapshotRunId, currentActiveRunId]) {
+    if (typeof candidate !== 'string') continue;
+    const normalized = candidate.trim();
+    if (normalized && normalized !== normalizedTarget) return false;
+  }
+  return true;
 }
 
 /**

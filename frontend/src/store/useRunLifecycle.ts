@@ -33,6 +33,7 @@ import {
   shouldApplyAuthoritativeSnapshot,
 } from './snapshotReconciliation.ts';
 import {
+  isGapRecoveryRunOwned,
   mergeSubscribableStream,
   resolveAdoptRunAllowResume,
   runSequentialGapRecovery,
@@ -627,6 +628,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
 
     const incomingEpoch = snapshot?.streamEpoch ?? target.streamEpoch ?? null;
     const incomingCursor = normalizeDualCursor(snapshot?.lastCursor ?? target.cursor, incomingEpoch);
+    const existingEpoch = existingSnapshot?.streamEpoch?.trim() || null;
+    const sameEpochOrUnknown = !existingEpoch || !incomingEpoch || existingEpoch === incomingEpoch;
     const authoritativeSnapshot = snapshot
       ? (snapshotDecision.acceptIncoming
         ? applyAuthoritativeSnapshot(sessionId, snapshot, {
@@ -636,14 +639,21 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         : existingSnapshot!)
       : snapshotDecision.preserveExisting
         ? existingSnapshot!
-        : createAcceptedRunSnapshot({
-          sessionId,
-          runId: target.runId,
-          state: incomingState,
-          streamEpoch: incomingEpoch,
-          cursor: incomingCursor,
-          profileId: target.profileId ?? null,
-        });
+        : (() => {
+          const created = createAcceptedRunSnapshot({
+            sessionId,
+            runId: target.runId,
+            state: incomingState,
+            streamEpoch: incomingEpoch,
+            cursor: incomingCursor,
+            profileId: target.profileId ?? null,
+          });
+          // Preserve monotonic revision when synthesizing a subscribable snapshot on resume
+          // within the same epoch so revision never regresses to 0.
+          return existingSnapshot?.runId === target.runId && sameEpochOrUnknown
+            ? { ...created, revision: existingSnapshot.revision }
+            : created;
+        })();
 
     if (!snapshot && !snapshotDecision.preserveExisting) {
       commitRunSnapshots((current) => ({ ...current, [sessionId]: authoritativeSnapshot }));
@@ -890,10 +900,19 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
 
     const promise = (async (): Promise<GapRecoveryResult> => {
       const p = paramsRef.current;
+      const isRunOwned = (): boolean => isGapRecoveryRunOwned(
+        streamsRef.current[info.sessionId]?.runId ?? null,
+        runSnapshotsRef.current[info.sessionId]?.runId ?? null,
+        p.detailsRef.current[info.sessionId]?.activeRunId ?? null,
+        info.runId,
+      );
       const snapshot = await runSequentialGapRecovery({
         fetchSnapshot: () => api.getRun(info.sessionId, info.runId),
         fetchHistory: () => p.loadSession(info.sessionId, false, true),
       });
+      if (!isRunOwned()) {
+        return { action: 'close' };
+      }
       const applied = applyAuthoritativeSnapshot(info.sessionId, snapshot, {
         syncStreamState: true,
         force: true,
@@ -907,7 +926,9 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           p.loadSessions(false, true),
           p.loadContextUsage(info.sessionId, true),
         ]);
-        clearSessionStream(info.sessionId);
+        if (isRunOwned()) {
+          clearSessionStream(info.sessionId);
+        }
         return { action: 'close' };
       }
       if (action === 'park_suspended' || action === 'park_outcome_unknown') {

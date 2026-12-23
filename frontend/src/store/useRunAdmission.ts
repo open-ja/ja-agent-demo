@@ -51,6 +51,7 @@ import {
   selectSubmissionFiles,
   setPendingSubmission as setPendingSubmissionSlot,
   settleableAttachmentIds,
+  shouldClearPendingOnDismiss,
   shouldSettleDraftText,
   writePendingAdmissionRecoveries,
 } from './submissionOwnership.ts';
@@ -534,7 +535,15 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     const sessionId = sessionIdParam ?? paramsRef.current.selectedSessionIdRef.current;
     if (!sessionId) return;
     const recovery = pendingAdmissionRecoveriesRef.current[sessionId];
-    if (recovery) setPendingSubmission(sessionId, recovery.source, null);
+    if (
+      recovery
+      && shouldClearPendingOnDismiss(
+        recovery,
+        getPendingSubmission(pendingSubmitsRef.current, sessionId, recovery.source),
+      )
+    ) {
+      setPendingSubmission(sessionId, recovery.source, null);
+    }
     setAdmissionRecovery(sessionId, null);
   }
 

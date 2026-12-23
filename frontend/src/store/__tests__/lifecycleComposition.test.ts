@@ -11,6 +11,7 @@ import { BatchDecisionLocks } from '../batchDecisionLock.ts';
 import { bumpDraftRevision, shouldClearDraftText } from '../draftRevisions.ts';
 import {
   bumpSuspensionBatchRevision,
+  isGapRecoveryRunOwned,
   mergeSubscribableStream,
   pickLatestSuspensionBatch,
   resolveAdoptRunAllowResume,
@@ -33,6 +34,7 @@ import {
   readPendingAdmissionRecoveries,
   reconstructPendingAdmissionRecoveries,
   settleableAttachmentIds,
+  shouldClearPendingOnDismiss,
   shouldSettleDraftText,
   writePendingAdmissionRecoveries,
 } from '../submissionOwnership.ts';
@@ -656,4 +658,94 @@ test('P1-D3: delayed reconciliation for operation A cannot overwrite or clear op
   assert.equal(recovery, null);
   assert.equal(pending, null);
   assert.equal(draftsCleared, true);
+});
+
+// --- P1-D4: Parked-run resume without snapshot payload exits SUSPENDED into subscribe ---
+
+test('P1-D4: existingParked with null incoming snapshot exits SUSPENDED only when allowResume is true', () => {
+  const suspendedSnapshot = makeSnapshot({ state: 'SUSPENDED', phase: 'SUSPENDED', revision: 7 });
+  const unknownSnapshot = makeSnapshot({ state: 'OUTCOME_UNKNOWN', phase: 'OUTCOME_UNKNOWN', revision: 9 });
+
+  for (const parked of [suspendedSnapshot, unknownSnapshot]) {
+    // Omitted or false allowResume must stay blocked and preserve the parked snapshot.
+    for (const allowResume of [undefined, false] as const) {
+      const blocked = shouldAdoptIncomingSnapshot(parked, null, 'run-1', 'subscribe', allowResume);
+      assert.equal(blocked.acceptIncoming, false);
+      assert.equal(blocked.force, false);
+      assert.equal(blocked.preserveExisting, true);
+      assert.equal(blocked.ignoreStale, true);
+    }
+
+    // Explicit allowResume=true must drop preserveExisting so adoptRun exits SUSPENDED into subscribe.
+    const resumed = shouldAdoptIncomingSnapshot(parked, null, 'run-1', 'subscribe', true);
+    assert.equal(resumed.acceptIncoming, false);
+    assert.equal(resumed.force, false);
+    assert.equal(resumed.preserveExisting, false);
+    assert.equal(resumed.ignoreStale, false);
+
+    const resumedCancelPending = shouldAdoptIncomingSnapshot(parked, null, 'run-1', 'subscribe_cancel_pending', true);
+    assert.equal(resumedCancelPending.acceptIncoming, false);
+    assert.equal(resumedCancelPending.force, false);
+    assert.equal(resumedCancelPending.preserveExisting, false);
+    assert.equal(resumedCancelPending.ignoreStale, false);
+  }
+
+  // Non-parked same-run subscribable adoption with null incoming snapshot still preserves live snapshot.
+  const runningSnapshot = makeSnapshot({ state: 'RUNNING', phase: 'RUNNING', revision: 7 });
+  const keepRunning = shouldAdoptIncomingSnapshot(runningSnapshot, null, 'run-1', 'subscribe', true);
+  assert.equal(keepRunning.acceptIncoming, false);
+  assert.equal(keepRunning.preserveExisting, true);
+  assert.equal(keepRunning.ignoreStale, false);
+});
+
+// --- P1-D5: Gap recovery run-ownership guards ---
+
+test('P1-D5: isGapRecoveryRunOwned rejects cross-run stream, snapshot, or activeRunId ownership', () => {
+  // All matching or absent/empty tracked IDs remain owned by run-A.
+  assert.equal(isGapRecoveryRunOwned('run-A', 'run-A', 'run-A', 'run-A'), true);
+  assert.equal(isGapRecoveryRunOwned(null, null, null, 'run-A'), true);
+  assert.equal(isGapRecoveryRunOwned(undefined, '', '  ', 'run-A'), true);
+  assert.equal(isGapRecoveryRunOwned('run-A', null, 'run-A', 'run-A'), true);
+
+  // Any mismatching non-empty run ID means run-B has taken over and run-A must abort cleanup/writes.
+  assert.equal(isGapRecoveryRunOwned('run-B', 'run-A', 'run-A', 'run-A'), false);
+  assert.equal(isGapRecoveryRunOwned('run-A', 'run-B', 'run-A', 'run-A'), false);
+  assert.equal(isGapRecoveryRunOwned('run-A', 'run-A', 'run-B', 'run-A'), false);
+  assert.equal(isGapRecoveryRunOwned(null, null, 'run-B', 'run-A'), false);
+  assert.equal(isGapRecoveryRunOwned('run-B', null, null, 'run-A'), false);
+  assert.equal(isGapRecoveryRunOwned(null, 'run-B', null, 'run-A'), false);
+
+  // Empty target run ID never owns recovery.
+  assert.equal(isGapRecoveryRunOwned(null, null, null, ''), false);
+});
+
+// --- P2-D3: Dismissing admission recovery only clears matching pending slot ---
+
+test('P2-D3: shouldClearPendingOnDismiss only clears pending slot owned by the dismissed recovery', () => {
+  const recoveryA: PendingAdmissionRecovery = {
+    sessionId: 'sess-1',
+    operationKey: 'op-A',
+    text: 'old prompt',
+    source: 'composer',
+    errorMessage: 'pending',
+    lastCheckedAt: '2026-12-23T00:00:00Z',
+    status: 'PENDING_CHECK',
+  };
+  const pendingA: PendingSubmission = {
+    operationKey: 'op-A',
+    text: 'old prompt',
+    source: 'composer',
+  };
+  const pendingB: PendingSubmission = {
+    operationKey: 'op-B',
+    text: 'new prompt',
+    source: 'composer',
+  };
+
+  assert.equal(shouldClearPendingOnDismiss(recoveryA, pendingA), true);
+  assert.equal(shouldClearPendingOnDismiss(recoveryA, pendingB), false);
+  assert.equal(shouldClearPendingOnDismiss(recoveryA, undefined), false);
+  assert.equal(shouldClearPendingOnDismiss(recoveryA, null), false);
+  assert.equal(shouldClearPendingOnDismiss(null, pendingA), false);
+  assert.equal(shouldClearPendingOnDismiss(undefined, pendingA), false);
 });

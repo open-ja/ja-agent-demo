@@ -357,6 +357,17 @@ export function isAdmissionOwner(
 }
 
 /**
+ * Guards `dismissPendingAdmission` so dismissing a recovery banner only clears the matching
+ * pending submission slot and never drops a newer operation that replaced it.
+ */
+export function shouldClearPendingOnDismiss(
+  recovery: PendingAdmissionRecovery | null | undefined,
+  currentPending: PendingSubmission | null | undefined,
+): boolean {
+  return Boolean(recovery && currentPending && currentPending.operationKey === recovery.operationKey);
+}
+
+/**
  * P1-04: computes whether the composer's staged attachments were actually consumed by this
  * submission. Shortcuts never claim staged attachments even when explicit files match.
  */
