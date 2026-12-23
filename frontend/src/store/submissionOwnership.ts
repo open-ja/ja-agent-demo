@@ -337,6 +337,26 @@ export function settleableAttachmentIds(source: SubmissionSource, submittedIds: 
 }
 
 /**
+ * Verifies that `operationKey` still owns admission state for a session.
+ *
+ * When a `PendingAdmissionRecovery` exists, it is authoritative so a delayed reconciliation
+ * for operation A loses ownership the moment operation B replaces the recovery banner — even
+ * if an older pending slot still carries A. When no recovery exists yet, ownership falls back
+ * to the pending submission slot.
+ */
+export function isAdmissionOwner(
+  currentRecovery: PendingAdmissionRecovery | null | undefined,
+  currentPending: PendingSubmission | null | undefined,
+  operationKey: string,
+): boolean {
+  if (!operationKey) return false;
+  if (currentRecovery) {
+    return currentRecovery.operationKey === operationKey;
+  }
+  return Boolean(currentPending && currentPending.operationKey === operationKey);
+}
+
+/**
  * P1-04: computes whether the composer's staged attachments were actually consumed by this
  * submission. Shortcuts never claim staged attachments even when explicit files match.
  */

@@ -720,6 +720,127 @@ class DemoRuntimeManagerTest {
         }
     }
 
+    /**
+     * Verifies legacy POST /runs steer idempotency stays pinned to Run A after Run A completes
+     * and Run B starts, never leaking Run A's steer text into Run B.
+     */
+    @Test
+    void legacySteerRetryAfterRunCompletedAndNewRunStartedDoesNotLeakIntoRunB() throws Exception {
+        CountDownLatch runAEntered = new CountDownLatch(1);
+        CountDownLatch runARelease = new CountDownLatch(1);
+        CountDownLatch runBEntered = new CountDownLatch(1);
+        CountDownLatch runBRelease = new CountDownLatch(1);
+        List<String> seenRunBMessages = java.util.Collections.synchronizedList(new ArrayList<>());
+        TestProvider provider = new TestProvider(request -> {
+            String rendered = request.messages().toString();
+            if (rendered.contains("run-b task")) {
+                seenRunBMessages.add(rendered);
+                runBEntered.countDown();
+                try {
+                    runBRelease.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return new MockModelProvider().enqueueText("run-b done");
+            }
+            if (rendered.contains("run-a task") && !rendered.contains("steer-A-text")) {
+                runAEntered.countDown();
+                try {
+                    runARelease.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return new MockModelProvider().enqueueText("run-a done");
+        });
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("legacy-steer-boundary", DEFAULT_OP).sessionId();
+            StoredRun runA = manager.startOrEnqueueRun(
+                    sessionId, "run-a task", List.of(), "general-assistant", null, "run-a-start",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            assertThat(runAEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            var first = manager.startOrEnqueueRun(
+                    sessionId, "steer-A-text", List.of(), null, null, "steer-A",
+                    "steer", null, null, null, false, DEFAULT_OP);
+            assertThat(first.run().runId()).isEqualTo(runA.runId());
+
+            runARelease.countDown();
+            StoredRun completedA = awaitTerminal(manager, sessionId, runA.runId(), DEFAULT_OP);
+            assertThat(completedA.state()).isEqualTo(RunState.COMPLETED);
+
+            StoredRun runB = manager.startOrEnqueueRun(
+                    sessionId, "run-b task", List.of(), "general-assistant", null, "run-b-start",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            assertThat(runBEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            var replay = manager.startOrEnqueueRun(
+                    sessionId, "steer-A-text", List.of(), null, null, "steer-A",
+                    "steer", null, null, null, false, DEFAULT_OP);
+            assertThat(replay.run().runId()).isEqualTo(runA.runId());
+            assertThat(replay.operationKey()).isEqualTo("steer-A");
+
+            assertThatThrownBy(() -> manager.startOrEnqueueRun(
+                    sessionId, "conflicting-steer-text", List.of(), null, null, "steer-A",
+                    "steer", null, null, null, false, DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+
+            runBRelease.countDown();
+            StoredRun completedB = awaitTerminal(manager, sessionId, runB.runId(), DEFAULT_OP);
+            assertThat(completedB.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(seenRunBMessages)
+                    .hasSize(1)
+                    .allSatisfy(msg -> {
+                        int runBIndex = msg.indexOf("run-b task");
+                        assertThat(runBIndex).isGreaterThanOrEqualTo(0);
+                        // Historical Run A turn remains in session context, but no steer-A-text is
+                        // injected after Run B starts (and Run B finishes in a single model call).
+                        assertThat(msg.substring(runBIndex)).doesNotContain("steer-A-text");
+                    });
+        } finally {
+            runARelease.countDown();
+            runBRelease.countDown();
+        }
+    }
+
+    /**
+     * Verifies an explicit TOOL_FALLBACK strategy override survives a simulated restart where the
+     * in-memory {@code effectiveOutputStrategies} cache is empty, reconstructing from the durable journal.
+     */
+    @Test
+    void completedStructuredRunPreservesExplicitStrategyOverrideAfterCacheClear() throws Exception {
+        String json = "{\"orderId\":\"ORD-1\",\"status\":\"OK\",\"amount\":10.00,\"risks\":[]}";
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueToolCall(
+                "syn-restart-1", "ja_submit_output",
+                new JacksonJsonCodec().parseObject(json)));
+        AgentStore sharedStore = new InMemoryAgentStore();
+        String sessionId;
+        String runId;
+        try (Harness harness = Harness.create(sharedStore, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            sessionId = manager.createSession("strategy-restart", DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
+                    sessionId, "order analysis", List.of(),
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID,
+                    DemoOutputContracts.ORDER_ANALYSIS_ID,
+                    "strategy-restart-op-1", "start", null, null, null, false,
+                    "CONTRACT", "TOOL_FALLBACK", DEFAULT_OP).run();
+            runId = started.runId();
+            StoredRun completed = awaitTerminal(manager, sessionId, runId, DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(manager.structuredOutputMetadata(completed).strategyUsed())
+                    .isEqualTo("TOOL_FALLBACK");
+        }
+        // Fresh manager backed by the same durable store starts with an empty strategy cache.
+        try (Harness restarted = Harness.create(sharedStore, provider, List.of())) {
+            StoredRun completed = restarted.manager().requireRun(sessionId, runId, DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(restarted.manager().structuredOutputMetadata(completed).strategyUsed())
+                    .isEqualTo("TOOL_FALLBACK");
+        }
+    }
+
     /** Verifies STEER/FOLLOW_UP reject stale or finished runs with 409 and deduplicate operationKey retries. */
     @Test
     void sendCommandSteerAndFollowUpRejectStaleRunAndDeduplicateOperationKey() throws Exception {

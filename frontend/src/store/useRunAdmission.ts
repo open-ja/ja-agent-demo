@@ -44,6 +44,7 @@ import {
   computeUsedStagedAttachments,
   getPendingSubmission,
   initialDraftTexts,
+  isAdmissionOwner,
   readPendingAdmissionRecoveries,
   readPendingSubmissions,
   reconstructPendingAdmissionRecoveries,
@@ -311,9 +312,19 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     source: SubmissionSource,
     submittedAttachmentIds: string[],
     submittedRevision: number,
+    expectedOperationKey?: string,
   ): void {
-    setPendingSubmission(sessionId, source, null);
-    setAdmissionRecovery(sessionId, null);
+    const currentPending = getPendingSubmission(pendingSubmitsRef.current, sessionId, source);
+    const currentRecovery = pendingAdmissionRecoveriesRef.current[sessionId];
+    if (expectedOperationKey && !isAdmissionOwner(currentRecovery, currentPending, expectedOperationKey)) {
+      return;
+    }
+    if (!expectedOperationKey || currentPending?.operationKey === expectedOperationKey) {
+      setPendingSubmission(sessionId, source, null);
+    }
+    if (!expectedOperationKey || currentRecovery?.operationKey === expectedOperationKey) {
+      setAdmissionRecovery(sessionId, null);
+    }
     setDrafts((current) => {
       if (!(sessionId in current)) return current;
       const next = { ...current };
@@ -347,9 +358,27 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       contractId?: string | null;
       optimisticMessage?: ChatMessage;
       rollbackOptimisticTitle?: () => void;
+      /**
+       * Set only when entering directly from `submit()` under the mutation lock, allowing a
+       * newly ambiguous submission to supersede an earlier recovery banner if its pending slot
+       * is still intact.
+       */
+      allowTakeover?: boolean;
     },
   ): Promise<boolean> {
     const p = paramsRef.current;
+    const ownsSession = (): boolean => isAdmissionOwner(
+      pendingAdmissionRecoveriesRef.current[sessionId],
+      getPendingSubmission(pendingSubmitsRef.current, sessionId, options.source),
+      operationKey,
+    );
+    const canEnter = options.allowTakeover
+      ? getPendingSubmission(pendingSubmitsRef.current, sessionId, options.source)?.operationKey === operationKey
+      : ownsSession();
+    if (!canEnter) {
+      return false;
+    }
+
     const recoveryMeta = {
       ...(options.submittedRevision !== undefined ? { submittedRevision: options.submittedRevision } : {}),
       ...(options.submittedAttachmentIds !== undefined ? { submittedAttachmentIds: options.submittedAttachmentIds } : {}),
@@ -382,6 +411,10 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       // Lookup itself can fail offline or return 5xx; keep operationKey for explicit retry.
     }
 
+    if (!p.mountedRef.current || !ownsSession()) {
+      return false;
+    }
+
     if (matchedOperation) {
       if (options.submittedRevision !== undefined) {
         settleAcceptedSubmission(
@@ -389,10 +422,15 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
           options.source,
           options.submittedAttachmentIds ?? [],
           options.submittedRevision,
+          operationKey,
         );
       } else {
-        setPendingSubmission(sessionId, options.source, null);
-        setAdmissionRecovery(sessionId, null);
+        if (getPendingSubmission(pendingSubmitsRef.current, sessionId, options.source)?.operationKey === operationKey) {
+          setPendingSubmission(sessionId, options.source, null);
+        }
+        if (pendingAdmissionRecoveriesRef.current[sessionId]?.operationKey === operationKey) {
+          setAdmissionRecovery(sessionId, null);
+        }
       }
       await p.adoptRun(sessionId, {
         runId: matchedOperation.runId,
@@ -417,11 +455,16 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     // Refresh authoritative session detail so sidebar/history reflect reality without discarding operationKey.
     try {
       const refreshed = await api.getSession(sessionId);
-      if (p.mountedRef.current) {
-        p.setDetails((current) => ({ ...current, [sessionId]: refreshed }));
+      if (!p.mountedRef.current || !ownsSession()) {
+        return false;
       }
+      p.setDetails((current) => ({ ...current, [sessionId]: refreshed }));
     } catch {
       // Session refresh failure keeps recovery banner visible with original operationKey.
+    }
+
+    if (!p.mountedRef.current || !ownsSession()) {
+      return false;
     }
 
     options.rollbackOptimisticTitle?.();
@@ -440,33 +483,50 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
 
   /** Explicit user-triggered reconciliation button action for pending `C0409`/ambiguous admission. */
   async function reconcilePendingAdmission(sessionIdParam?: string): Promise<boolean> {
-    const sessionId = sessionIdParam ?? paramsRef.current.selectedSessionIdRef.current;
+    const p = paramsRef.current;
+    const sessionId = sessionIdParam ?? p.selectedSessionIdRef.current;
     if (!sessionId) return false;
-    const recovery = pendingAdmissionRecoveriesRef.current[sessionId];
-    const preferredSource: SubmissionSource = recovery?.source ?? 'composer';
-    const pendingForSource = getPendingSubmission(pendingSubmitsRef.current, sessionId, preferredSource)
-      ?? getPendingSubmission(pendingSubmitsRef.current, sessionId, 'composer')
-      ?? getPendingSubmission(pendingSubmitsRef.current, sessionId, 'shortcut');
-    const operationKey = recovery?.operationKey ?? pendingForSource?.operationKey ?? null;
-    if (!operationKey) return false;
-    const source: SubmissionSource = recovery?.source ?? pendingForSource?.source ?? 'composer';
-    const found = await runAdmissionReconciliation(sessionId, operationKey, {
-      text: recovery?.text ?? pendingForSource?.text ?? '',
-      source,
-      errorMessage: recovery?.errorMessage ?? ADMISSION_OUTCOME_UNKNOWN_MESSAGE,
-      submittedAttachmentIds: recovery?.submittedAttachmentIds ?? pendingForSource?.submittedAttachmentIds ?? [],
-      submittedRevision: recovery?.submittedRevision ?? pendingForSource?.submittedRevision,
-      fingerprint: recovery?.fingerprint ?? pendingForSource?.fingerprint,
-      contractId: recovery?.contractId ?? pendingForSource?.contractId ?? null,
-    });
-    if (!found) {
-      paramsRef.current.pushToast({
+    if (!p.tryAcquireSessionMutation(sessionId, 'submit')) {
+      p.pushToast({
         variant: 'info',
-        title: '仍未确认该次提交',
-        description: '服务端暂未查询到对应运行记录，可稍后再次核查或确认放弃后重新发送',
+        title: '正在处理中',
+        description: '当前有提交或核查操作正在进行，请稍后再试',
       });
+      return false;
     }
-    return found;
+    try {
+      const recovery = pendingAdmissionRecoveriesRef.current[sessionId];
+      const preferredSource: SubmissionSource = recovery?.source ?? 'composer';
+      const pendingForSource = getPendingSubmission(pendingSubmitsRef.current, sessionId, preferredSource)
+        ?? getPendingSubmission(pendingSubmitsRef.current, sessionId, 'composer')
+        ?? getPendingSubmission(pendingSubmitsRef.current, sessionId, 'shortcut');
+      const operationKey = recovery?.operationKey ?? pendingForSource?.operationKey ?? null;
+      if (!operationKey) return false;
+      const source: SubmissionSource = recovery?.source ?? pendingForSource?.source ?? 'composer';
+      const found = await runAdmissionReconciliation(sessionId, operationKey, {
+        text: recovery?.text ?? pendingForSource?.text ?? '',
+        source,
+        errorMessage: recovery?.errorMessage ?? ADMISSION_OUTCOME_UNKNOWN_MESSAGE,
+        submittedAttachmentIds: recovery?.submittedAttachmentIds ?? pendingForSource?.submittedAttachmentIds ?? [],
+        submittedRevision: recovery?.submittedRevision ?? pendingForSource?.submittedRevision,
+        fingerprint: recovery?.fingerprint ?? pendingForSource?.fingerprint,
+        contractId: recovery?.contractId ?? pendingForSource?.contractId ?? null,
+      });
+      if (!found && isAdmissionOwner(
+        pendingAdmissionRecoveriesRef.current[sessionId],
+        getPendingSubmission(pendingSubmitsRef.current, sessionId, source),
+        operationKey,
+      )) {
+        p.pushToast({
+          variant: 'info',
+          title: '仍未确认该次提交',
+          description: '服务端暂未查询到对应运行记录，可稍后再次核查或确认放弃后重新发送',
+        });
+      }
+      return found;
+    } finally {
+      p.releaseSessionMutation(sessionId);
+    }
   }
 
   /** Explicitly clears an unresolved admission-recovery marker when the user chooses to move on. */
@@ -765,6 +825,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
           contractId,
           optimisticMessage: optimistic,
           rollbackOptimisticTitle,
+          allowTakeover: true,
         });
         if (!reconciled) {
           p.pushToast({

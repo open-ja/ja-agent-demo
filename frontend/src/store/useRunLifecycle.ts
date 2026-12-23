@@ -35,8 +35,8 @@ import {
 import {
   mergeSubscribableStream,
   resolveAdoptRunAllowResume,
+  runSequentialGapRecovery,
   shouldAdoptIncomingSnapshot,
-  shouldAdvanceGapRecovery,
 } from './lifecycleTransitions.ts';
 
 export interface AdoptRunTarget {
@@ -610,13 +610,23 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       if (!p.mountedRef.current) return snapshot;
     }
 
-    const effectiveState = (snapshot?.state ?? target.state ?? 'ACCEPTED').trim().toUpperCase();
-    const effectiveEpoch = snapshot?.streamEpoch ?? target.streamEpoch ?? null;
-    const effectiveCursor = normalizeDualCursor(snapshot?.lastCursor ?? target.cursor, effectiveEpoch);
-    const action = classifyRunAdoption(effectiveState);
+    const incomingState = (snapshot?.state ?? target.state ?? 'ACCEPTED').trim().toUpperCase();
+    const incomingAction = classifyRunAdoption(incomingState);
 
     const existingSnapshot = runSnapshotsRef.current[sessionId];
-    const snapshotDecision = shouldAdoptIncomingSnapshot(existingSnapshot, snapshot, target.runId, action);
+    const snapshotDecision = shouldAdoptIncomingSnapshot(
+      existingSnapshot,
+      snapshot,
+      target.runId,
+      incomingAction,
+      target.allowResume,
+    );
+    if (snapshotDecision.ignoreStale && existingSnapshot) {
+      return existingSnapshot;
+    }
+
+    const incomingEpoch = snapshot?.streamEpoch ?? target.streamEpoch ?? null;
+    const incomingCursor = normalizeDualCursor(snapshot?.lastCursor ?? target.cursor, incomingEpoch);
     const authoritativeSnapshot = snapshot
       ? (snapshotDecision.acceptIncoming
         ? applyAuthoritativeSnapshot(sessionId, snapshot, {
@@ -629,15 +639,24 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         : createAcceptedRunSnapshot({
           sessionId,
           runId: target.runId,
-          state: effectiveState,
-          streamEpoch: effectiveEpoch,
-          cursor: effectiveCursor,
+          state: incomingState,
+          streamEpoch: incomingEpoch,
+          cursor: incomingCursor,
           profileId: target.profileId ?? null,
         });
 
     if (!snapshot && !snapshotDecision.preserveExisting) {
       commitRunSnapshots((current) => ({ ...current, [sessionId]: authoritativeSnapshot }));
     }
+
+    const effectiveState = (authoritativeSnapshot.state ?? 'ACCEPTED').trim().toUpperCase();
+    const action = classifyRunAdoption(effectiveState);
+    const effectiveEpoch = authoritativeSnapshot.streamEpoch ?? target.streamEpoch ?? null;
+    const effectiveCursor = pickNewerCursor(
+      normalizeDualCursor(authoritativeSnapshot.lastCursor, effectiveEpoch),
+      incomingCursor,
+      effectiveEpoch,
+    );
 
     if (action === 'finish_terminal') {
       getRunManager().closeRun(target.runId);
@@ -871,16 +890,11 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
 
     const promise = (async (): Promise<GapRecoveryResult> => {
       const p = paramsRef.current;
-      const [snapshotResult, historyResult] = await Promise.allSettled([
-        api.getRun(info.sessionId, info.runId),
-        p.loadSession(info.sessionId, false, true),
-      ]);
-      const snapshotOk = snapshotResult.status === 'fulfilled' && Boolean(snapshotResult.value);
-      const historyOk = historyResult.status === 'fulfilled' && historyResult.value === true;
-      if (!shouldAdvanceGapRecovery(snapshotOk, historyOk) || snapshotResult.status !== 'fulfilled' || !snapshotResult.value) {
-        throw new Error('回放缺口同步失败');
-      }
-      const applied = applyAuthoritativeSnapshot(info.sessionId, snapshotResult.value, {
+      const snapshot = await runSequentialGapRecovery({
+        fetchSnapshot: () => api.getRun(info.sessionId, info.runId),
+        fetchHistory: () => p.loadSession(info.sessionId, false, true),
+      });
+      const applied = applyAuthoritativeSnapshot(info.sessionId, snapshot, {
         syncStreamState: true,
         force: true,
         rebuildCursor: true,

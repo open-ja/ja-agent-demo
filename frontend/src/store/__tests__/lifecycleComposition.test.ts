@@ -14,6 +14,7 @@ import {
   mergeSubscribableStream,
   pickLatestSuspensionBatch,
   resolveAdoptRunAllowResume,
+  runSequentialGapRecovery,
   shouldAdoptIncomingSnapshot,
   shouldAdvanceGapRecovery,
   suspensionBatchKey,
@@ -28,13 +29,14 @@ import {
 import type { SessionOutputSelections } from '../sessionOutputContract.ts';
 import {
   PENDING_ADMISSION_RECOVERIES_KEY,
+  isAdmissionOwner,
   readPendingAdmissionRecoveries,
   reconstructPendingAdmissionRecoveries,
   settleableAttachmentIds,
   shouldSettleDraftText,
   writePendingAdmissionRecoveries,
 } from '../submissionOwnership.ts';
-import type { PendingSubmissions } from '../submissionOwnership.ts';
+import type { PendingSubmission, PendingSubmissions } from '../submissionOwnership.ts';
 
 async function flush(times = 12): Promise<void> {
   for (let i = 0; i < times; i += 1) {
@@ -467,4 +469,191 @@ test('P2: free-text NONE mode survives session creation, PROFILE_DEFAULT preserv
   const fpContractNative = await submissionFingerprint('hello', [], 'order_analysis_v1', 'NATIVE_JSON_SCHEMA', 'order-assistant', false, 'CONTRACT');
 
   assert.equal(new Set([fpNone, fpDefault, fpDefaultTool, fpContract, fpContractNative]).size, 5);
+});
+
+// --- P1-D1: Stale adoption cannot reactivate a settled or parked run ---
+
+test('P1-D1: stale RUNNING adoption ignores terminal and parked snapshots without downgrading state', () => {
+  const completedSnapshot = makeSnapshot({ state: 'COMPLETED', phase: 'COMPLETED', revision: 7 });
+  const suspendedSnapshot = makeSnapshot({ state: 'SUSPENDED', phase: 'SUSPENDED', revision: 7 });
+  const unknownSnapshot = makeSnapshot({ state: 'OUTCOME_UNKNOWN', phase: 'OUTCOME_UNKNOWN', revision: 7 });
+  const staleRunning = makeSnapshot({ state: 'RUNNING', phase: 'RUNNING', revision: 6 });
+  const equalRevRunning = makeSnapshot({ state: 'RUNNING', phase: 'RUNNING', revision: 7 });
+  const higherRevRunning = makeSnapshot({ state: 'RUNNING', phase: 'RUNNING', revision: 8 });
+  const nextEpochRunning = makeSnapshot({ state: 'RUNNING', phase: 'RUNNING', revision: 1, streamEpoch: 'epoch-2' });
+
+  // COMPLETED cannot be reactivated by older, equal, newer, or absent RUNNING adoption.
+  for (const incoming of [staleRunning, equalRevRunning, higherRevRunning, null]) {
+    const decision = shouldAdoptIncomingSnapshot(completedSnapshot, incoming, 'run-1', 'subscribe');
+    assert.equal(decision.acceptIncoming, false);
+    assert.equal(decision.force, false);
+    assert.equal(decision.preserveExisting, true);
+    assert.equal(decision.ignoreStale, true);
+  }
+
+  // SUSPENDED and OUTCOME_UNKNOWN cannot be reactivated at equal or lower revision without allowResume.
+  for (const parked of [suspendedSnapshot, unknownSnapshot]) {
+    for (const incoming of [staleRunning, equalRevRunning, null]) {
+      const blocked = shouldAdoptIncomingSnapshot(parked, incoming, 'run-1', 'subscribe');
+      assert.equal(blocked.acceptIncoming, false);
+      assert.equal(blocked.force, false);
+      assert.equal(blocked.preserveExisting, true);
+      assert.equal(blocked.ignoreStale, true);
+    }
+    const cancelBlocked = shouldAdoptIncomingSnapshot(parked, equalRevRunning, 'run-1', 'subscribe_cancel_pending');
+    assert.equal(cancelBlocked.ignoreStale, true);
+
+    // Explicit resume, newer revision, or new epoch may advance a parked run.
+    const resumed = shouldAdoptIncomingSnapshot(parked, equalRevRunning, 'run-1', 'subscribe', true);
+    assert.equal(resumed.acceptIncoming, true);
+    assert.equal(resumed.force, false);
+    assert.equal(resumed.ignoreStale, false);
+
+    const advanced = shouldAdoptIncomingSnapshot(parked, higherRevRunning, 'run-1', 'subscribe');
+    assert.equal(advanced.acceptIncoming, true);
+    assert.equal(advanced.force, false);
+    assert.equal(advanced.ignoreStale, false);
+
+    const epochReset = shouldAdoptIncomingSnapshot(parked, nextEpochRunning, 'run-1', 'subscribe');
+    assert.equal(epochReset.acceptIncoming, true);
+    assert.equal(epochReset.ignoreStale, false);
+  }
+
+  // Stale SUSPENDED snapshot cannot overwrite a newer RUNNING snapshot (never force non-terminal).
+  const runningRev9 = makeSnapshot({ state: 'RUNNING', phase: 'RUNNING', revision: 9 });
+  const stalePark = shouldAdoptIncomingSnapshot(runningRev9, suspendedSnapshot, 'run-1', 'park_suspended');
+  assert.equal(stalePark.acceptIncoming, false);
+  assert.equal(stalePark.force, false);
+  assert.equal(stalePark.ignoreStale, true);
+
+  // Terminal transition may still force-overwrite an active run snapshot.
+  const finish = shouldAdoptIncomingSnapshot(runningRev9, completedSnapshot, 'run-1', 'finish_terminal');
+  assert.equal(finish.acceptIncoming, true);
+  assert.equal(finish.force, true);
+  assert.equal(finish.ignoreStale, false);
+});
+
+// --- P1-D2: Sequential gap recovery eliminates snapshot/history race ---
+
+test('P1-D2: runSequentialGapRecovery fetches snapshot strictly before history and fails on either error', async () => {
+  const order: string[] = [];
+  const terminal = makeSnapshot({ state: 'COMPLETED', phase: 'COMPLETED', revision: 12 });
+  let releaseSnapshot!: () => void;
+  const snapshotGate = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+
+  const recoveryPromise = runSequentialGapRecovery({
+    fetchSnapshot: async () => {
+      order.push('snapshot:start');
+      await snapshotGate;
+      order.push('snapshot:done');
+      return terminal;
+    },
+    fetchHistory: async () => {
+      order.push('history:start');
+      order.push('history:done');
+      return true;
+    },
+  });
+
+  await flush(4);
+  // History MUST NOT start while snapshot fetch is still pending.
+  assert.deepEqual(order, ['snapshot:start']);
+  releaseSnapshot();
+  const result = await recoveryPromise;
+  assert.equal(result, terminal);
+  assert.deepEqual(order, ['snapshot:start', 'snapshot:done', 'history:start', 'history:done']);
+
+  // Null or rejected snapshot must throw without calling fetchHistory.
+  let historyCalled = false;
+  await assert.rejects(
+    () => runSequentialGapRecovery({
+      fetchSnapshot: async () => null,
+      fetchHistory: async () => { historyCalled = true; return true; },
+    }),
+    /回放缺口同步失败/,
+  );
+  assert.equal(historyCalled, false);
+
+  await assert.rejects(
+    () => runSequentialGapRecovery({
+      fetchSnapshot: async () => { throw new Error('network down'); },
+      fetchHistory: async () => { historyCalled = true; return true; },
+    }),
+    /回放缺口同步失败/,
+  );
+  assert.equal(historyCalled, false);
+
+  // False or rejected history must throw after snapshot resolved.
+  await assert.rejects(
+    () => runSequentialGapRecovery({
+      fetchSnapshot: async () => terminal,
+      fetchHistory: async () => false,
+    }),
+    /回放缺口同步失败/,
+  );
+  await assert.rejects(
+    () => runSequentialGapRecovery({
+      fetchSnapshot: async () => terminal,
+      fetchHistory: async () => { throw new Error('history 500'); },
+    }),
+    /回放缺口同步失败/,
+  );
+});
+
+// --- P1-D3: Admission operation-key ownership guards ---
+
+test('P1-D3: delayed reconciliation for operation A cannot overwrite or clear operation B', () => {
+  const recoveryB: PendingAdmissionRecovery = {
+    sessionId: 'sess-1',
+    operationKey: 'op-B',
+    text: 'new prompt',
+    source: 'composer',
+    errorMessage: 'pending',
+    lastCheckedAt: '2026-12-23T00:00:00Z',
+    status: 'PENDING_CHECK',
+  };
+  const pendingA: PendingSubmission = {
+    operationKey: 'op-A',
+    text: 'old prompt',
+    source: 'composer',
+  };
+  const pendingB: PendingSubmission = {
+    operationKey: 'op-B',
+    text: 'new prompt',
+    source: 'composer',
+  };
+
+  // Recovery banner is authoritative: op-A loses ownership once op-B owns recovery even if pending still holds op-A.
+  assert.equal(isAdmissionOwner(recoveryB, pendingA, 'op-A'), false);
+  assert.equal(isAdmissionOwner(recoveryB, pendingB, 'op-A'), false);
+  assert.equal(isAdmissionOwner(recoveryB, pendingB, 'op-B'), true);
+
+  // After dismiss (both recovery and pending cleared), op-A no longer owns the session.
+  assert.equal(isAdmissionOwner(null, undefined, 'op-A'), false);
+  assert.equal(isAdmissionOwner(undefined, undefined, ''), false);
+
+  // When no recovery banner exists yet, pending slot determines ownership.
+  assert.equal(isAdmissionOwner(null, pendingA, 'op-A'), true);
+  assert.equal(isAdmissionOwner(null, pendingB, 'op-A'), false);
+
+  // Simulate delayed settlement/reconciliation for A after B took over.
+  let recovery: PendingAdmissionRecovery | null = recoveryB;
+  let pending: PendingSubmission | null = pendingB;
+  let draftsCleared = false;
+  const settleWithGuard = (expectedKey: string): void => {
+    if (!isAdmissionOwner(recovery, pending, expectedKey)) return;
+    if (pending?.operationKey === expectedKey) pending = null;
+    if (recovery?.operationKey === expectedKey) recovery = null;
+    draftsCleared = true;
+  };
+  settleWithGuard('op-A');
+  assert.equal(recovery?.operationKey, 'op-B');
+  assert.equal(pending?.operationKey, 'op-B');
+  assert.equal(draftsCleared, false);
+
+  // B's own settlement clears cleanly.
+  settleWithGuard('op-B');
+  assert.equal(recovery, null);
+  assert.equal(pending, null);
+  assert.equal(draftsCleared, true);
 });

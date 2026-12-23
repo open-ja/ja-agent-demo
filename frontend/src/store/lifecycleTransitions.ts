@@ -3,6 +3,7 @@ import type { ChatMessage, RunSnapshot, StreamState, SuspensionBatch } from '../
 import { normalizeDualCursor } from '../lib/dualCursor.ts';
 import { emptyStream } from '../lib/stream.ts';
 import {
+  isTerminalRunState,
   pickNewerCursor,
   shouldApplyAuthoritativeSnapshot,
 } from './snapshotReconciliation.ts';
@@ -38,30 +39,94 @@ export function resolveAdoptRunAllowResume(
   return !isExhausted;
 }
 
+export interface SnapshotAdoptionDecision {
+  acceptIncoming: boolean;
+  force: boolean;
+  preserveExisting: boolean;
+  ignoreStale: boolean;
+}
+
+export interface SequentialGapRecoveryInput<TSnapshot> {
+  fetchSnapshot: () => Promise<TSnapshot | null | undefined>;
+  fetchHistory: () => Promise<boolean>;
+}
+
+function isParkedRunState(state: string | null | undefined): boolean {
+  if (typeof state !== 'string') return false;
+  const upper = state.trim().toUpperCase();
+  return upper === 'SUSPENDED' || upper === 'OUTCOME_UNKNOWN';
+}
+
+function isEqualOrLowerRevisionSameEpoch(existing: RunSnapshot, incoming: RunSnapshot): boolean {
+  const existingEpoch = typeof existing.streamEpoch === 'string' && existing.streamEpoch.trim()
+    ? existing.streamEpoch.trim()
+    : null;
+  const incomingEpoch = typeof incoming.streamEpoch === 'string' && incoming.streamEpoch.trim()
+    ? incoming.streamEpoch.trim()
+    : null;
+  if (existingEpoch && incomingEpoch && existingEpoch !== incomingEpoch) {
+    return false;
+  }
+  const existingRev = typeof existing.revision === 'number' && Number.isFinite(existing.revision)
+    ? existing.revision
+    : 0;
+  const incomingRev = typeof incoming.revision === 'number' && Number.isFinite(incoming.revision)
+    ? incoming.revision
+    : 0;
+  return incomingRev <= existingRev;
+}
+
 /**
- * Decides whether `adoptRun` should keep an existing live `RunSnapshot` rather than
- * overwriting it with a synthetic rev-0 placeholder or an older HTTP snapshot.
+ * Decides whether `adoptRun` should keep an existing live `RunSnapshot`, ignore a stale or
+ * regressive adoption entirely, or apply an authoritative incoming snapshot.
  */
 export function shouldAdoptIncomingSnapshot(
   existing: RunSnapshot | null | undefined,
   incoming: RunSnapshot | null | undefined,
   targetRunId: string,
   action: RunAdoptionAction,
-): { acceptIncoming: boolean; force: boolean; preserveExisting: boolean } {
+  allowResume?: boolean,
+): SnapshotAdoptionDecision {
   const sameRun = Boolean(existing && existing.runId === targetRunId);
+  const isSubscribable = action === 'subscribe' || action === 'subscribe_cancel_pending';
+  const existingTerminal = sameRun && isTerminalRunState(existing?.state);
+  const existingParked = sameRun && isParkedRunState(existing?.state);
+
+  // Never allow a non-terminal adoption to reactivate an already-terminal run snapshot.
+  if (existingTerminal && action !== 'finish_terminal') {
+    return { acceptIncoming: false, force: false, preserveExisting: true, ignoreStale: true };
+  }
+
   if (!incoming) {
-    const isSubscribable = action === 'subscribe' || action === 'subscribe_cancel_pending';
+    if (existingParked && isSubscribable && allowResume !== true) {
+      return { acceptIncoming: false, force: false, preserveExisting: true, ignoreStale: true };
+    }
     return {
       acceptIncoming: false,
       force: false,
       preserveExisting: sameRun && isSubscribable,
+      ignoreStale: false,
     };
   }
-  const force = action !== 'subscribe' && action !== 'subscribe_cancel_pending';
-  if (!force && !shouldApplyAuthoritativeSnapshot(existing, incoming, { force: false })) {
-    return { acceptIncoming: false, force: false, preserveExisting: sameRun };
+
+  // Only terminal transitions may force-overwrite an existing snapshot; never force RUNNING
+  // or SUSPENDED over a terminal or newer-revision snapshot.
+  const force = action === 'finish_terminal';
+  if (sameRun && !force) {
+    if (!shouldApplyAuthoritativeSnapshot(existing, incoming, { force: false })) {
+      return { acceptIncoming: false, force: false, preserveExisting: true, ignoreStale: true };
+    }
+    if (
+      existingParked
+      && isSubscribable
+      && allowResume !== true
+      && isEqualOrLowerRevisionSameEpoch(existing!, incoming)
+    ) {
+      return { acceptIncoming: false, force: false, preserveExisting: true, ignoreStale: true };
+    }
   }
-  return { acceptIncoming: true, force, preserveExisting: false };
+
+  return { acceptIncoming: true, force, preserveExisting: false, ignoreStale: false };
 }
 
 /**
@@ -107,6 +172,26 @@ export function shouldAdvanceGapRecovery(
   historyOk: boolean,
 ): boolean {
   return snapshotOk && historyOk;
+}
+
+/**
+ * Runs gap recovery sequentially: fetches the authoritative run snapshot FIRST, and only
+ * reloads session history after the snapshot resolves. Eliminates the race where a history
+ * read finishes before a terminal snapshot was observed and drops final messages.
+ */
+export async function runSequentialGapRecovery<TSnapshot>(
+  input: SequentialGapRecoveryInput<TSnapshot>,
+): Promise<TSnapshot> {
+  const snapshot = await input.fetchSnapshot().catch(() => null);
+  const snapshotOk = snapshot !== null && snapshot !== undefined;
+  if (!snapshotOk) {
+    throw new Error('回放缺口同步失败');
+  }
+  const historyOk = await input.fetchHistory().catch(() => false);
+  if (!shouldAdvanceGapRecovery(snapshotOk, historyOk === true)) {
+    throw new Error('回放缺口同步失败');
+  }
+  return snapshot;
 }
 
 /** Builds the per-batch cache/lock key shared by `useSuspensionActions`. */

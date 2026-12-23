@@ -161,6 +161,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
     private static final int SESSION_LIST_PAGE_SIZE = 200;
     private static final int MAX_COMMAND_IDEMPOTENCY_ENTRIES = 2_048;
+    private static final int MAX_IDEMPOTENCY_CACHE_SIZE = 4_096;
     private static final int MAX_OUTPUT_STRATEGY_ENTRIES = 512;
     private static final int MAX_CHILD_TITLE_CODE_POINTS = 48;
     private static final Duration DRAIN_TIMEOUT = Duration.ofSeconds(5);
@@ -237,6 +238,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final ConcurrentHashMap<SessionKey, Object> sessionCommandLocks = new ConcurrentHashMap<>();
     private final Map<CommandIdempotencyKey, CommandIdempotencyEntry> commandIdempotencyCache =
             boundedLruMap(MAX_COMMAND_IDEMPOTENCY_ENTRIES);
+    private final Map<LegacyCommandIdempotencyKey, CommandIdempotencyEntry> legacyCommandIdempotencyCache =
+            boundedLruMap(MAX_IDEMPOTENCY_CACHE_SIZE);
     private final Map<RunKey, String> effectiveOutputStrategies =
             boundedLruMap(MAX_OUTPUT_STRATEGY_ENTRIES);
 
@@ -635,6 +638,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             synchronized (commandIdempotencyCache) {
                 commandIdempotencyCache.keySet().removeIf(entryKey -> key.equals(entryKey.sessionKey()));
             }
+            synchronized (legacyCommandIdempotencyCache) {
+                legacyCommandIdempotencyCache.keySet().removeIf(entryKey -> key.equals(entryKey.sessionKey()));
+            }
             synchronized (effectiveOutputStrategies) {
                 effectiveOutputStrategies.keySet().removeIf(runKey -> key.equals(runKey.sessionKey()));
             }
@@ -720,12 +726,45 @@ public final class DemoRuntimeManager implements AutoCloseable {
         if ("steer".equals(normalizedMode) || "follow-up".equals(normalizedMode)) {
             AgentSession session = session(id, operator);
             String commandType = "steer".equals(normalizedMode) ? "STEER" : "FOLLOW_UP";
+            String commandText = requireText(text, "text", 20_000);
             String opKey = normalizeOperationKey(operationKey);
-            StoredRun targetRun = resolveLegacyCommandTargetRun(session.key(), id);
-            RunCommandResult result = dispatchActiveRunCommand(
-                    targetRun, session, commandType, text, opKey);
-            StoredRun refreshed = store.findRun(targetRun.key()).orElse(targetRun);
-            return new RunSubmissionResult(refreshed, result.state(), opKey);
+            // Lock per session BEFORE checking cache or resolving active run so legacy retries stay
+            // pinned to their original run and never leak into a newer run after completion.
+            Object guard = sessionCommandLocks.computeIfAbsent(
+                    session.key(), ignored -> new Object());
+            synchronized (guard) {
+                LegacyCommandIdempotencyKey legacyKey = opKey == null
+                        ? null
+                        : new LegacyCommandIdempotencyKey(session.key(), commandType, opKey);
+                String fingerprint = legacyKey == null ? null : sha256Hex(commandText);
+                if (legacyKey != null) {
+                    CommandIdempotencyEntry existing = legacyCommandIdempotencyCache.get(legacyKey);
+                    if (existing != null) {
+                        if (!existing.textFingerprint().equals(fingerprint)) {
+                            throw new SessionConflictException(
+                                    id,
+                                    "Operation key '" + opKey
+                                            + "' was already used with different " + commandType + " text");
+                        }
+                        RunCommandResult original = existing.result();
+                        StoredRun originalRun = store.findRun(RunKey.of(session.key(), original.runId()))
+                                .orElseThrow(() -> new SessionConflictException(
+                                        id,
+                                        "Original run '" + original.runId()
+                                                + "' for operation key '" + opKey + "' is no longer available"));
+                        return new RunSubmissionResult(originalRun, original.state(), opKey);
+                    }
+                }
+                StoredRun targetRun = resolveLegacyCommandTargetRun(session.key(), id);
+                RunCommandResult result = dispatchActiveRunCommand(
+                        targetRun, session, commandType, commandText, opKey);
+                if (legacyKey != null) {
+                    legacyCommandIdempotencyCache.put(
+                            legacyKey, new CommandIdempotencyEntry(fingerprint, result));
+                }
+                StoredRun refreshed = store.findRun(targetRun.key()).orElse(targetRun);
+                return new RunSubmissionResult(refreshed, result.state(), opKey);
+            }
         }
 
         String opKey = normalizeOperationKey(operationKey);
@@ -2257,6 +2296,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
     /** Idempotency key scoping {@code STEER} and {@code FOLLOW_UP} retries cleanly. */
     private record CommandIdempotencyKey(
             SessionKey sessionKey, String runId, String commandType, String operationKey) {
+    }
+
+    /** Idempotency key pinning legacy {@code POST /runs} steer/follow-up retries to their original run. */
+    private record LegacyCommandIdempotencyKey(
+            SessionKey sessionKey, String commandType, String operationKey) {
     }
 
     /** Cached response bound to the exact SHA-256 fingerprint of the original command text. */
