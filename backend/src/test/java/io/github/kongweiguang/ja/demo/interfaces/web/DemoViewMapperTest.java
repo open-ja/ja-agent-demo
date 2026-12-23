@@ -233,7 +233,7 @@ class DemoViewMapperTest {
         assertThat(snapshot.budget()).isNotNull();
     }
 
-    /** Verifies {@link CompactionOutcome} applied and skipped mappings. */
+    /** Verifies {@link CompactionOutcome} applied, skipped, failed, and cancelled status mappings. */
     @Test
     void compactionOutcomeMapsAppliedAndSkipped() {
         CompactionDetails details = new CompactionDetails(
@@ -252,14 +252,33 @@ class DemoViewMapperTest {
         CompactionOutcome applied = CompactionOutcome.applied(payload, Usage.ZERO, Duration.ofMillis(12));
         CompactResponse appliedView = DemoViewMapper.compactionOutcome(applied, "MANUAL");
         assertThat(appliedView.compacted()).isTrue();
+        assertThat(appliedView.status()).isEqualTo("APPLIED");
         assertThat(appliedView.savedTokens()).isEqualTo(380L);
         assertThat(appliedView.reason()).isEqualTo("APPLIED");
+        assertThat(appliedView.skipReason()).isNull();
 
         CompactionOutcome skipped = CompactionOutcome.skipped(
                 CompactionOutcome.SkipReason.NOTHING_TO_COMPACT, Usage.ZERO, Duration.ZERO);
         CompactResponse skippedView = DemoViewMapper.compactionOutcome(skipped, "MANUAL");
         assertThat(skippedView.compacted()).isFalse();
+        assertThat(skippedView.status()).isEqualTo("SKIPPED");
         assertThat(skippedView.skipReason()).isEqualTo("NOTHING_TO_COMPACT");
+
+        CompactionOutcome failed = CompactionOutcome.failed(
+                "summary timeout", Usage.ZERO, Duration.ofMillis(50));
+        CompactResponse failedView = DemoViewMapper.compactionOutcome(failed, "MANUAL");
+        assertThat(failedView.compacted()).isFalse();
+        assertThat(failedView.status()).isEqualTo("FAILED");
+        assertThat(failedView.reason()).isEqualTo("summary timeout");
+        assertThat(failedView.skipReason()).isNull();
+
+        CompactionOutcome cancelled = CompactionOutcome.cancelled(
+                "operator cancelled", Usage.ZERO, Duration.ofMillis(20));
+        CompactResponse cancelledView = DemoViewMapper.compactionOutcome(cancelled, "MANUAL");
+        assertThat(cancelledView.compacted()).isFalse();
+        assertThat(cancelledView.status()).isEqualTo("CANCELLED");
+        assertThat(cancelledView.reason()).isEqualTo("operator cancelled");
+        assertThat(cancelledView.skipReason()).isNull();
     }
 
     /** Verifies persisted attachment metadata and exact finalEntryId structured output attachment. */
@@ -311,6 +330,25 @@ class DemoViewMapperTest {
         StoredRun plainText = sampleStoredRun(null, null, now);
         DemoApiModels.ChildRunView plainView = DemoViewMapper.childRun(plainText, "风险审核通过：低风险");
         assertThat(plainView.summary()).isEqualTo("风险审核通过：低风险");
+        assertThat(plainView.title()).isEqualTo("订单助手");
+
+        DemoApiModels.ChildRunView titledView = DemoViewMapper.childRun(
+                plainText, "核验 ORD-1025 风险", "VERDICT: PASS");
+        assertThat(titledView.title()).isEqualTo("核验 ORD-1025 风险");
+        assertThat(titledView.title()).isNotEqualTo(titledView.profileId());
+    }
+
+    /** Verifies structuredOutput honors overridden effective strategy and correction attempts. */
+    @Test
+    void structuredOutputUsesActualStrategyAndCorrectionAttempts() {
+        Instant now = Instant.parse("2026-12-22T08:00:00Z");
+        StoredRun stored = sampleStoredRun(
+                JsonObject.builder().put("orderId", "ORD-1025").put("amount", "68.00").build(),
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                now);
+        StructuredOutputView view = DemoViewMapper.structuredOutput(stored, "TOOL_FALLBACK", 2);
+        assertThat(view.strategyUsed()).isEqualTo("TOOL_FALLBACK");
+        assertThat(view.correctionAttempts()).isEqualTo(2);
     }
 
     /** Verifies approval summaries, unknown-outcome arguments, and tool calls redact secrets recursively. */

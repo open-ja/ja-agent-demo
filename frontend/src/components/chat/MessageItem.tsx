@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, GitBranch } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, GitBranch } from 'lucide-react';
 import type { AttachmentMeta, ChatMessage, ToolCall } from '../../types';
 import { cn, copyText } from '../../lib/utils';
 import { useToast } from '../ui/ToastProvider';
@@ -56,6 +56,7 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
   const { pushToast } = useToast();
   const [copied, setCopied] = useState(false);
   const [branching, setBranching] = useState(false);
+  const [rawExpanded, setRawExpanded] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const canBranch = !message.entryId.startsWith('stream-') && !message.entryId.startsWith('local-') && !branchDisabled;
 
@@ -164,12 +165,11 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
 
   const assistantText = message.text ?? '';
   const structuredOutput = message.structuredOutput ?? null;
-  const suppressText = Boolean(assistantText) && (
-    isRawBase64Dump(assistantText)
-    || (structuredOutput != null && looksLikeStructuredJson(assistantText))
-  );
-  const visibleText = suppressText ? '' : assistantText;
-  const hasContent = Boolean(visibleText || message.thinking || message.toolCalls?.length || structuredOutput);
+  const isEncodedLongText = Boolean(assistantText) && !(structuredOutput != null && looksLikeStructuredJson(assistantText)) && isRawBase64Dump(assistantText);
+  const hideDuplicateJson = Boolean(assistantText) && structuredOutput != null && looksLikeStructuredJson(assistantText);
+  const visibleText = (isEncodedLongText || hideDuplicateJson) ? '' : assistantText;
+  const copyableText = isEncodedLongText ? assistantText : visibleText;
+  const hasContent = Boolean(visibleText || isEncodedLongText || message.thinking || message.toolCalls?.length || structuredOutput);
 
   return (
     <article className="group flex animate-fade-slide gap-3 sm:gap-4" aria-label="助手消息">
@@ -189,6 +189,41 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
         {message.toolCalls?.map((call) => (
           <ToolCallCard key={call.id} toolCall={call} onInspectOutcome={onInspectOutcome} />
         ))}
+        {isEncodedLongText && (
+          <div className="my-2 overflow-hidden rounded-xl border border-line bg-subtle/40">
+            <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+              <button
+                type="button"
+                aria-expanded={rawExpanded}
+                onClick={() => setRawExpanded((current) => !current)}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-ink transition-colors hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                {rawExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden="true" />
+                )}
+                <span className="truncate">
+                  {rawExpanded ? '已展开长编码文本，点击收起' : `检测到长编码文本（${assistantText.length} 字符），点击展开查看`}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopy(assistantText)}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-line/80 bg-surface px-2 text-[11px] font-medium text-muted transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                aria-label="复制长编码文本"
+              >
+                {copied ? <Check className="h-3 w-3 text-success" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+                {copied ? '已复制' : '复制'}
+              </button>
+            </div>
+            {rawExpanded && (
+              <pre className="max-h-72 overflow-auto border-t border-line/70 bg-surface p-3 font-mono text-[11px] leading-5 text-ink break-all whitespace-pre-wrap select-all">
+                {assistantText}
+              </pre>
+            )}
+          </div>
+        )}
         {visibleText && (
           <div className="relative">
             <MarkdownView content={visibleText} />
@@ -204,8 +239,8 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
         )}
 
         <div className="mt-2 flex min-h-7 items-center gap-1 text-[10px] text-faint opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-          {visibleText && (
-            <button type="button" onClick={() => void handleCopy(visibleText)} className="flex h-7 items-center gap-1 rounded-lg px-2 transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label="复制助手消息">
+          {copyableText && (
+            <button type="button" onClick={() => void handleCopy(copyableText)} className="flex h-7 items-center gap-1 rounded-lg px-2 transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label="复制助手消息">
               {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />} {copied ? '已复制' : '复制'}
             </button>
           )}

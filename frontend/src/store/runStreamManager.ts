@@ -8,11 +8,20 @@ import { isRetryableError } from '../lib/errorCodes.ts';
 const MAX_RETAINED_RUNS = 100;
 /** Maximum consecutive 5xx/network reconnect attempts before giving up (P2-11). */
 const MAX_RECONNECT_ATTEMPTS = 8;
+/** Maximum consecutive stream.gap recovery attempts before surfacing transport exhaustion (P1 #2). */
+const MAX_GAP_RECOVERY_ATTEMPTS = 4;
 
 export interface TerminalRunInfo {
   sessionId: string;
   runId: string;
   abortRequested: boolean;
+}
+
+export interface GapRecoveryResult {
+  action: 'reconnect' | 'park' | 'close';
+  streamEpoch?: string | null;
+  afterCursor?: string | null;
+  afterSequence?: number;
 }
 
 export interface RunStreamCallbacks {
@@ -30,6 +39,11 @@ export interface RunStreamCallbacks {
   onEpochChange?: (info: TerminalRunInfo, newEpoch: string) => void;
   /** Invoked when the server signals a replay gap requiring authoritative snapshot resync. */
   onGap?: (info: TerminalRunInfo, event: AgentStreamEvent) => void;
+  /**
+   * Awaited single-flight gap recovery owned by the stream manager (P1 #2).
+   * Returns the recovered cursor and whether to reconnect, park, or close the stream.
+   */
+  onGapRecover?: (info: TerminalRunInfo, event: AgentStreamEvent) => Promise<GapRecoveryResult | void>;
 }
 
 export type ConsumeRunEventsFn = (options: ConsumeOptions) => Promise<RunStreamOutcome>;
@@ -63,6 +77,8 @@ interface Connection extends TerminalRunInfo {
   lastCursor: string | null;
   streamEpoch: string | null;
   retry: number;
+  gapRetry: number;
+  lastGapCursor: string | null;
   terminal: boolean;
   suspended: boolean;
   suspendedNotified: boolean;
@@ -91,8 +107,11 @@ function isReconnectable(error: unknown): boolean {
 export class RunStreamManager {
   private readonly connections = new Map<string, Connection>();
   private readonly suspendedRuns = new Map<string, string>();
+  /** Reserved strictly for confirmed business terminal runs (NEVER transport retry exhaustion). */
   private readonly terminalRuns = new Set<string>();
   private readonly terminalRunOrder: string[] = [];
+  /** Runs whose SSE transport hit retry/gap exhaustion while the backend run may still be active. */
+  private readonly exhaustedRuns = new Set<string>();
   private readonly cursors = new Map<string, StoredCursor>();
   private readonly cursorOrder: string[] = [];
   private readonly callbacks: RunStreamCallbacks;
@@ -150,6 +169,8 @@ export class RunStreamManager {
       return;
     }
     if (this.terminalRuns.has(runId)) return;
+    if (this.exhaustedRuns.has(runId) && !options.allowResume) return;
+    this.exhaustedRuns.delete(runId);
     if (this.suspendedRuns.has(runId)) {
       if (!options.allowResume) return;
       this.suspendedRuns.delete(runId);
@@ -174,6 +195,7 @@ export class RunStreamManager {
    */
   resume(sessionId: string, runId: string, streamEpoch?: string | null, afterCursor?: string | null): void {
     this.terminalRuns.delete(runId);
+    this.exhaustedRuns.delete(runId);
     const idx = this.terminalRunOrder.indexOf(runId);
     if (idx >= 0) this.terminalRunOrder.splice(idx, 1);
     this.suspendedRuns.delete(runId);
@@ -203,9 +225,21 @@ export class RunStreamManager {
     if (connection) connection.abortRequested = true;
   }
 
+  /** Clears a speculative abort intent when the CANCEL command request fails (P2 #15). */
+  clearAbortRequested(runId: string): void {
+    const connection = this.connections.get(runId);
+    if (connection) connection.abortRequested = false;
+  }
+
+  /** Reports whether a run's SSE transport is currently exhausted without being business-terminal. */
+  isTransportExhausted(runId: string): boolean {
+    return this.exhaustedRuns.has(runId);
+  }
+
   /** Cleanly closes and marks one specific run terminal without touching sibling runs in the session. */
   closeRun(runId: string): void {
     this.suspendedRuns.delete(runId);
+    this.exhaustedRuns.delete(runId);
     this.trackTerminalRun(runId);
     this.clearCursor(runId);
     const existing = this.connections.get(runId);
@@ -218,6 +252,7 @@ export class RunStreamManager {
 
   /** Parks a run without scheduling reconnects (used when authoritative snapshot reports OUTCOME_UNKNOWN or SUSPENDED). */
   parkRun(sessionId: string, runId: string): void {
+    this.exhaustedRuns.delete(runId);
     this.suspendedRuns.set(runId, sessionId);
     const existing = this.connections.get(runId);
     if (existing) {
@@ -260,6 +295,7 @@ export class RunStreamManager {
     this.connections.clear();
     this.suspendedRuns.clear();
     this.terminalRuns.clear();
+    this.exhaustedRuns.clear();
     this.terminalRunOrder.length = 0;
     this.cursors.clear();
     this.cursorOrder.length = 0;
@@ -397,6 +433,8 @@ export class RunStreamManager {
       lastCursor: afterCursor,
       streamEpoch,
       retry: 0,
+      gapRetry: 0,
+      lastGapCursor: null,
       terminal: false,
       suspended: false,
       suspendedNotified: false,
@@ -440,21 +478,21 @@ export class RunStreamManager {
     const { controller, sessionId, runId } = connection;
     let outcomeUnknownEvent: AgentStreamEvent | undefined;
     let outcomeUnknownParked = false;
+    let lastGapEvent: AgentStreamEvent | undefined;
     try {
       const { consumeRunEvents } = await this.getDependencies();
       while (this.connections.get(runId) === connection && !connection.terminal && !connection.suspended) {
-        // Cap persistent 5xx/network reconnects cleanly (P2-11) — infinite retry loops hammer
-        // a downed backend and never surface the failure to the user.
+        // Cap persistent 5xx/network reconnects WITHOUT marking the business run terminal (P1 #3).
         if (connection.retry >= MAX_RECONNECT_ATTEMPTS) {
-          connection.terminal = true;
-          this.trackTerminalRun(runId);
+          this.exhaustedRuns.add(runId);
           if (this.connections.get(runId) === connection) this.connections.delete(runId);
           this.callbacks.onConnection(sessionId, runId, 'error');
-          this.callbacks.onUnrecoverable(this.info(connection), new Error('连续重连失败，请检查网络或后端状态后手动刷新'));
+          this.callbacks.onUnrecoverable(this.info(connection), new Error('连续重连失败，请检查网络或后端状态后手动重试'));
           break;
         }
         this.callbacks.onConnection(sessionId, runId, connection.retry > 0 ? 'reconnecting' : 'connecting');
         try {
+          lastGapEvent = undefined;
           const result = await consumeRunEvents({
             sessionId,
             runId,
@@ -466,6 +504,8 @@ export class RunStreamManager {
               const recovered = connection.disconnectNotified;
               connection.lastSequence = Math.max(connection.lastSequence, sequence);
               connection.retry = 0;
+              connection.gapRetry = 0;
+              connection.lastGapCursor = null;
               connection.disconnectNotified = false;
               this.writeCursor(runId, {
                 epoch: connection.streamEpoch,
@@ -523,7 +563,11 @@ export class RunStreamManager {
               connection.suspended = true;
             },
             onGap: (event) => {
-              this.callbacks.onGap?.(this.info(connection), event);
+              lastGapEvent = event;
+              // Deduplicate: when onGapRecover owns recovery, skip firing overlapping onGap snapshot requests.
+              if (!this.callbacks.onGapRecover) {
+                this.callbacks.onGap?.(this.info(connection), event);
+              }
             },
             onEpochChange: (newEpoch) => {
               connection.streamEpoch = newEpoch;
@@ -559,9 +603,65 @@ export class RunStreamManager {
             continue;
           }
           if (result === 'gap') {
-            // Replay gap: immediately reconnect after asking the store to refresh RunSnapshot.
+            // Bounded awaited gap recovery owned by the stream manager (P1 #2).
+            connection.gapRetry += 1;
+            const gapEvent = lastGapEvent ?? { type: 'stream.gap' };
+            let recovery: GapRecoveryResult | void = undefined;
+            let recoveryFailed = false;
+            if (this.callbacks.onGapRecover) {
+              try {
+                recovery = await this.callbacks.onGapRecover(this.info(connection), gapEvent);
+              } catch {
+                recoveryFailed = true;
+              }
+            }
+            if (controller.signal.aborted || connection.terminal || connection.suspended || this.connections.get(runId) !== connection) {
+              break;
+            }
+            const nextAction = recovery?.action ?? 'reconnect';
+            if (nextAction === 'close') {
+              this.closeRun(runId);
+              break;
+            }
+            if (nextAction === 'park') {
+              this.parkRun(sessionId, runId);
+              this.callbacks.onConnection(sessionId, runId, 'closed');
+              break;
+            }
+            const previousCursor = connection.lastCursor;
+            if (recovery && recovery.streamEpoch !== undefined && recovery.streamEpoch !== null) {
+              const trimmedEpoch = recovery.streamEpoch.trim();
+              if (trimmedEpoch) connection.streamEpoch = trimmedEpoch;
+            }
+            if (recovery && recovery.afterCursor !== undefined) {
+              connection.lastCursor = recovery.afterCursor;
+            }
+            if (recovery && typeof recovery.afterSequence === 'number' && Number.isFinite(recovery.afterSequence)) {
+              connection.lastSequence = Math.max(0, Math.floor(recovery.afterSequence));
+            }
+            if (recovery && (recovery.afterCursor !== undefined || recovery.afterSequence !== undefined || recovery.streamEpoch !== undefined)) {
+              this.writeCursor(runId, {
+                epoch: connection.streamEpoch,
+                sequence: connection.lastSequence,
+                cursor: connection.lastCursor,
+              });
+            }
+            const cursorDidNotAdvance = connection.lastCursor === previousCursor;
+            if (connection.gapRetry > MAX_GAP_RECOVERY_ATTEMPTS || (recoveryFailed && connection.gapRetry >= MAX_GAP_RECOVERY_ATTEMPTS)) {
+              this.exhaustedRuns.add(runId);
+              if (this.connections.get(runId) === connection) this.connections.delete(runId);
+              this.callbacks.onConnection(sessionId, runId, 'error');
+              this.callbacks.onUnrecoverable(this.info(connection), new Error('事件回放缺口恢复次数已达上限，请手动同步状态'));
+              break;
+            }
+            connection.lastGapCursor = connection.lastCursor;
             connection.retry = 0;
             connection.disconnectNotified = false;
+            if (recoveryFailed || cursorDidNotAdvance || connection.gapRetry > 1) {
+              const delay = Math.min(500 * 2 ** (connection.gapRetry - 1), 4000);
+              const { waitForReconnect } = await this.getDependencies();
+              if (!await waitForReconnect(delay, controller.signal)) break;
+            }
             continue;
           }
           if (outcomeUnknownParked || result === 'outcome-unknown') {
@@ -585,9 +685,8 @@ export class RunStreamManager {
           }
           if (controller.signal.aborted || connection.terminal || this.connections.get(runId) !== connection) break;
           if (!isReconnectable(error)) {
-            connection.terminal = true;
-            this.trackTerminalRun(runId);
-            this.clearCursor(runId);
+            // Transport error must NOT poison terminalRuns — preserve cursor & active controls for manual recovery (P1 #3).
+            this.exhaustedRuns.add(runId);
             if (this.connections.get(runId) === connection) this.connections.delete(runId);
             this.callbacks.onConnection(sessionId, runId, 'error');
             this.callbacks.onUnrecoverable(this.info(connection), error);

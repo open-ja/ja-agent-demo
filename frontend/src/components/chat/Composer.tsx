@@ -13,10 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
-import type { ComposerMode, DraftAttachment } from '../../types';
+import type { ComposerMode, DraftAttachment, OutputMode } from '../../types';
 import { findUnsupportedAttachments, resolveAttachmentPolicy } from '../../lib/attachmentValidation';
 import { isCompactSlashPrefix, parseCompactSlashCommand } from '../../lib/contextBudget';
 import { cn, storageGet, storageSet } from '../../lib/utils';
+import { hasOpenOverlay } from '../ui/overlayStack.ts';
 import { useToast } from '../ui/ToastProvider';
 import { Button, IconButton } from '../ui/Button';
 import { AttachmentTray } from './AttachmentTray';
@@ -28,6 +29,7 @@ import { RunBudgetIndicator } from './RunBudgetIndicator';
 
 export interface ComposerSubmitOptions {
   files?: File[];
+  outputMode?: OutputMode;
   outputContractId?: string | null;
   outputStrategy?: string;
 }
@@ -89,8 +91,35 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   const [mode, setMode] = useState<ComposerMode>(() => storageGet('ja-studio-composer-mode') === 'follow-up' ? 'follow-up' : 'steer');
   const [stopping, setStopping] = useState(false);
   const [previewItem, setPreviewItem] = useState<DraftAttachment | null>(null);
+  const [outputModeBySession, setOutputModeBySession] = useState<Record<string, 'PROFILE_DEFAULT' | 'NONE'>>({});
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const sessionKey = selectedSessionId ?? '__new__';
+  const activeProfile = profiles.find((item) => item.id === selectedProfileId) ?? profiles[0] ?? null;
+  const profileDefaultContractName = activeProfile?.defaultOutputContractId
+    ? (outputContracts.find((c) => c.id === activeProfile.defaultOutputContractId)?.name ?? activeProfile.defaultOutputContractId)
+    : null;
+  const effectiveOutputMode: OutputMode = selectedOutputContractId
+    ? 'CONTRACT'
+    : (outputModeBySession[sessionKey] ?? 'PROFILE_DEFAULT');
+
+  function handleOutputModeChange(nextMode: OutputMode, contractId: string | null, strategy?: string): void {
+    if (nextMode === 'CONTRACT' && contractId) {
+      setSelectedOutputContract(contractId, strategy);
+      setOutputModeBySession((current) => {
+        if (!(sessionKey in current)) return current;
+        const next = { ...current };
+        delete next[sessionKey];
+        return next;
+      });
+      return;
+    }
+    setSelectedOutputContract(null, strategy);
+    setOutputModeBySession((current) => ({
+      ...current,
+      [sessionKey]: nextMode === 'NONE' ? 'NONE' : 'PROFILE_DEFAULT',
+    }));
+  }
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -131,9 +160,9 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
         return;
       }
       const submittedDraft = text;
-      await compactSession(parsedCompact.customInstructions);
-      // Clear the slash command only if the user hasn't started typing a different draft meanwhile.
-      if (textareaRef.current?.value === submittedDraft) {
+      const outcome = await compactSession(parsedCompact.customInstructions);
+      // Clear the slash command draft ONLY when compaction actually applied and user didn't edit it.
+      if (outcome.status === 'APPLIED' && textareaRef.current?.value === submittedDraft) {
         setText('');
       }
       requestAnimationFrame(() => textareaRef.current?.focus());
@@ -144,15 +173,15 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     const staged = attachments.attachments;
     const hasUnsupported = !isRunning && unsupportedStaged.length > 0;
     const canSubmit = isRunning ? trimmed.length > 0 : (trimmed.length > 0 || staged.length > 0) && !hasUnsupported;
-    if (!canSubmit || submitting || stopping || isWaitingApproval || isCancelRequested) return;
+    if (!canSubmit || submitting || stopping || isWaitingApproval || isCancelRequested || isCompacting) return;
 
-    // Steer/follow-up endpoints are text-only, so files and output contracts only apply to new runs.
-    const hasNewRunPayload = !isRunning && (staged.length > 0 || selectedOutputContractId != null);
-    const options: ComposerSubmitOptions | undefined = hasNewRunPayload
+    // Steer/follow-up endpoints are text-only; new runs always carry explicit 3-way outputMode.
+    const options: ComposerSubmitOptions | undefined = !isRunning
       ? {
         ...(staged.length > 0 ? { files: staged.map((item) => item.file) } : {}),
-        outputContractId: selectedOutputContractId,
-        outputStrategy: selectedOutputStrategy,
+        outputMode: effectiveOutputMode,
+        outputContractId: effectiveOutputMode === 'CONTRACT' ? selectedOutputContractId : null,
+        outputStrategy: effectiveOutputMode === 'CONTRACT' ? selectedOutputStrategy : undefined,
       }
       : undefined;
     const success = options
@@ -181,7 +210,16 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   useEffect(() => {
     if (!interactionState.canCancel) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      // Never cancel an active run while any overlay (modal, drawer, popover, mobile drawer) is open
+      // or when an inline editor (input/select/contenteditable) owns Escape.
+      if (hasOpenOverlay()) return;
+      const target = event.target as HTMLElement | null;
+      if (target && target !== textareaRef.current) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'SELECT' || target.isContentEditable) return;
+      }
       event.preventDefault();
       void handleAbort();
     };
@@ -239,7 +277,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
 
   const isCompactDraft = isCompactSlashPrefix(text);
   const compactBlocked = isRunning || isWaitingApproval || isCancelRequested || isCompacting || !selectedSessionId || messages.length === 0;
-  const attachDisabled = isRunning || isWaitingApproval || isCancelRequested || submitting || stopping;
+  const attachDisabled = isRunning || isWaitingApproval || isCancelRequested || isCompacting || submitting || stopping;
   const pickerDisabled = attachDisabled || !attachmentPolicy.supportsAttachments;
   const hasUnsupportedStaged = !isRunning && unsupportedStaged.length > 0;
   const submitDisabled = isCompactDraft
@@ -247,6 +285,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     : stopping
       || isWaitingApproval
       || isCancelRequested
+      || isCompacting
       || submitting
       || hasUnsupportedStaged
       || !(isRunning ? text.trim().length > 0 : text.trim().length > 0 || attachments.attachments.length > 0);
@@ -276,7 +315,12 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
               {isCancelRequested
                 ? <LoaderCircle className="mt-0.5 h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
                 : <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />}
-              <span className="min-w-0 flex-1">{interactionState.composerBanner}</span>
+              <span className="min-w-0 flex-1">
+                {interactionState.composerBanner}
+                {(interactionState.kind === 'awaiting_approval' || interactionState.kind === 'awaiting_input') && (
+                  <span className="ml-1.5 text-[11px] opacity-85">（取消本次运行将直接终止整次任务，而非仅收起卡片）</span>
+                )}
+              </span>
             </div>
             {interactionState.canCancel && (
               <Button
@@ -287,8 +331,9 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                 onClick={() => void handleAbort()}
                 loading={stopping}
                 disabled={stopping}
+                title="终止本次运行（不会保留当前等待状态）"
               >
-                {interactionState.kind === 'waiting_children' ? '取消运行' : '取消等待'}
+                取消本次运行
               </Button>
             )}
           </div>
@@ -452,7 +497,10 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                   contracts={outputContracts}
                   selectedId={selectedOutputContractId}
                   strategy={selectedOutputStrategy}
+                  outputMode={effectiveOutputMode}
+                  profileDefaultContractName={profileDefaultContractName}
                   onChange={setSelectedOutputContract}
+                  onOutputModeChange={handleOutputModeChange}
                 />
               )}
               {!isRunning && !isWaitingApproval && config?.mode === 'demo' && (

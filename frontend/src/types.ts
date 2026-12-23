@@ -51,6 +51,9 @@ export interface SessionSummary {
   /** Most recent run ID in the session (including terminal runs) for authoritative snapshot loading. */
   latestRunId?: string | null;
   runState?: string | null;
+  /** Canonical v1 field: total pending suspension items across APPROVAL/INPUT/CHILD_WAIT. */
+  pendingSuspensionCount?: number;
+  /** Normalized compatibility alias mirrored from `pendingSuspensionCount` at the API boundary. */
   pendingApprovalCount?: number;
   createdAt: string;
   updatedAt: string;
@@ -187,6 +190,9 @@ export interface ChildOutcome {
   childRunId: string;
   childSessionId?: string | null;
   state: string;
+  /** Canonical v1 backend field returned by POST .../children/wait. */
+  summaryText?: string | null;
+  /** Normalized alias mirrored from `summaryText` at the API boundary. */
   summary?: string | null;
   errorMessage?: string | null;
   durationMillis?: number;
@@ -201,6 +207,8 @@ export interface CancelChildResponse {
   childRunId: string;
   state: string;
   cancelled: boolean;
+  newlyRequested?: boolean;
+  terminal?: boolean;
 }
 
 /** Ja 1.0.0 role profile budget summary returned by GET /api/v1/profiles. */
@@ -392,6 +400,8 @@ export interface RunCommandResponse {
   command: RunCommandType;
   accepted: boolean;
   state: string;
+  newlyRequested?: boolean;
+  terminal?: boolean;
 }
 
 /** Ja 1.0.0 authoritative run snapshot returned by GET /api/v1/sessions/{sid}/runs/{rid}. */
@@ -601,13 +611,13 @@ export interface SessionDetail {
   /** Most recent run ID in the session (including terminal runs) for authoritative snapshot loading. */
   latestRunId?: string | null;
   runState?: string | null;
+  /** Canonical v1 unified suspension batch returned on GET /api/v1/sessions/{sid}. */
+  suspension?: SuspensionBatch | null;
   pendingApproval?: ApprovalBatch | null;
   messages: ChatMessage[];
   children?: ChildRun[];
   /** Authoritative SSE stream epoch for recovery; a mismatch against the stored cursor resets replay. */
   streamEpoch?: string | null;
-  /** Operation key of the currently accepted submission, used to confirm ambiguous retries. */
-  activeOperationKey?: string | null;
   /** Total number of nodes in the session tree (messages + tool calls + branches). */
   nodeCount?: number;
   /**
@@ -801,13 +811,17 @@ export interface RunAccepted {
   profileId?: string | null;
 }
 
+export type OutputMode = 'PROFILE_DEFAULT' | 'NONE' | 'CONTRACT';
+export type OutputStrategy = 'AUTO' | 'NATIVE_JSON_SCHEMA' | 'TOOL_FALLBACK';
+
 export interface StartRunPayload {
   text?: string;
   profileId?: string;
   operationKey?: string;
   mode?: 'start' | 'steer' | 'follow-up';
+  outputMode?: OutputMode;
   outputContractId?: string;
-  outputStrategy?: string;
+  outputStrategy?: OutputStrategy | string;
   temperature?: number;
   maxTokens?: number;
   thinkingLevel?: string;
@@ -815,8 +829,11 @@ export interface StartRunPayload {
   files?: File[];
 }
 
+export type CompactionStatus = 'APPLIED' | 'SKIPPED' | 'FAILED' | 'CANCELLED';
+
 export interface CompactionResult {
   compacted: boolean;
+  status?: CompactionStatus;
   summary: string;
   tokensBefore: number;
   tokensAfter: number;
@@ -833,6 +850,39 @@ export interface CompactionResult {
   durationMillis?: number | null;
 }
 
+export interface CompactOutcome {
+  ok: boolean;
+  status: CompactionStatus;
+  message?: string;
+  result?: CompactionResult;
+}
+
+/** Explicitly opened internal child session kept isolated from main session-catalog refreshes. */
+export interface OpenedChildSession {
+  childSessionId: string;
+  parentSessionId: string;
+  parentRunId: string;
+}
+
+/** Pending run-admission reconciliation state (strictly separate from tool OUTCOME_UNKNOWN / B0400). */
+export interface PendingAdmissionRecovery {
+  sessionId: string;
+  operationKey: string;
+  text: string;
+  source: 'composer' | 'shortcut';
+  errorMessage: string;
+  lastCheckedAt: string | null;
+  status: 'PENDING_CHECK' | 'CHECKING' | 'NOT_FOUND_UNCERTAIN';
+}
+
+/** Sanitized persistent failure explanation retained across history refreshes until dismissed or replaced. */
+export interface TerminalFailure {
+  runId: string;
+  errorCode: string | null;
+  errorMessage: string;
+  at: string;
+}
+
 export interface StreamState {
   sessionId: string;
   runId: string;
@@ -840,13 +890,18 @@ export interface StreamState {
   currentMessageId: string | null;
   connection: ConnectionState;
   error: string | null;
+  /** True only for confirmed business terminal run states (`COMPLETED`/`FAILED`/`CANCELLED`). */
   terminal?: boolean;
+  /** True when SSE retries/gap recovery are exhausted while the backend run may still be active. */
+  transportExhausted?: boolean;
   /** Server boot/run epoch used to scope sequence deduplication across reconnects. */
   streamEpoch?: string | null;
   /** Highest applied SSE sequence within the current epoch. */
   lastSequence?: number;
-  /** Dual-cursor `journalCursor:epoch:liveSeq` token for Last-Event-ID replay. */
+  /** Projected history dual-cursor token (`journalCursor:epoch:liveSeq`) for message deduplication. */
   lastCursor?: string | null;
+  /** Highest received/acknowledged transport dual-cursor token for SSE reconnect `afterCursor`. */
+  transportCursor?: string | null;
   /** True when the server signaled a replay gap and a full snapshot resync is pending. */
   streamGap?: boolean;
   suspended?: boolean;

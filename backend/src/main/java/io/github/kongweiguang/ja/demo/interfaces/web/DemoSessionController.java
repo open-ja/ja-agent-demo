@@ -192,8 +192,9 @@ public class DemoSessionController {
 
     private SessionSummary summary(SessionKey key) {
         SessionReadView readView = manager.store().readActive(key);
-        StoredRun latestRun = manager.latestRun(key).orElse(null);
-        int pendingCount = manager.openSuspensionForSession(key)
+        List<StoredRun> runs = manager.store().listRuns(key);
+        StoredRun latestRun = runs.isEmpty() ? null : runs.getLast();
+        int pendingCount = manager.openSuspensionForRuns(runs)
                 .map(DemoSessionController::pendingSuspensionCount)
                 .orElse(0);
         return DemoViewMapper.summary(readView, latestRun, pendingCount);
@@ -213,20 +214,28 @@ public class DemoSessionController {
         SessionKey key = session.key();
         List<StoredRun> runs = manager.store().listRuns(key);
         StoredRun latestRun = runs.isEmpty() ? null : runs.getLast();
-        SuspensionBatch suspension = manager.openSuspensionForSession(key).orElse(null);
-        List<StoredRun> children = manager.listSessionChildren(sessionId, operator);
-        Map<String, String> childSummaries = manager.childRunSummaries(children);
+        SuspensionBatch suspension = manager.openSuspensionForRuns(runs).orElse(null);
+        List<StoredRun> children = manager.listSessionChildren(runs);
+        var childProjections = manager.childRunProjections(children);
         Map<String, StructuredOutputView> structuredOutputs = new LinkedHashMap<>();
         for (StoredRun run : runs) {
-            StructuredOutputView output = DemoViewMapper.structuredOutput(run);
-            if (output != null && run.finalEntryId() != null) {
-                structuredOutputs.put(run.finalEntryId(), output);
+            if (run.terminalResultJson() != null && run.finalEntryId() != null) {
+                DemoRuntimeManager.StructuredOutputMeta meta = manager.structuredOutputMetadata(run);
+                StructuredOutputView output = DemoViewMapper.structuredOutput(
+                        run, meta.strategyUsed(), meta.correctionAttempts());
+                if (output != null) {
+                    structuredOutputs.put(run.finalEntryId(), output);
+                }
             }
         }
         String streamEpoch = latestRun == null ? null : epochResolver.epochFor(latestRun.runId());
         String eligibleParentRunId = manager.eligibleParentRunId(runs).orElse(null);
-        return DemoViewMapper.detail(
-                session, latestRun, suspension, children, childSummaries,
-                structuredOutputs, streamEpoch, eligibleParentRunId, !runs.isEmpty());
+        String defaultChildProfileId = manager.defaultChildProfileId(runs, eligibleParentRunId);
+        String childDelegationDisabledReason =
+                manager.childDelegationDisabledReason(runs, eligibleParentRunId);
+        return DemoViewMapper.detailWithProjections(
+                session, latestRun, suspension, children, childProjections, null,
+                structuredOutputs, streamEpoch, eligibleParentRunId, !runs.isEmpty(),
+                defaultChildProfileId, childDelegationDisabledReason);
     }
 }

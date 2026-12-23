@@ -1,4 +1,5 @@
-import type { ApprovalBatch, SessionDetail, SessionSummary } from '../types.ts';
+import type { ApprovalBatch, OpenedChildSession, SessionDetail, SessionSummary } from '../types.ts';
+import { countOpenSuspensionItems } from '../lib/wireNormalizers.ts';
 
 /**
  * P2-02 + P1-06: Pure catalog guard helpers extracted from useSessionCatalog.ts and
@@ -25,10 +26,17 @@ export function mergeDetailIntoSummary(summary: SessionSummary, detail: SessionD
     tipEntryId: detail.tipEntryId ?? summary.tipEntryId,
     activeRunId: detail.activeRunId ?? null,
     suspendedRunId: 'suspendedRunId' in detail ? detail.suspendedRunId ?? null : summary.suspendedRunId ?? null,
+    latestRunId: 'latestRunId' in detail ? detail.latestRunId ?? null : summary.latestRunId ?? null,
     runState: detail.runState ?? summary.runState ?? null,
   };
-  if (detail.pendingApproval !== undefined) {
-    next.pendingApprovalCount = pendingApprovalCount(detail.pendingApproval);
+  if (detail.suspension !== undefined) {
+    const count = countOpenSuspensionItems(detail.suspension);
+    next.pendingSuspensionCount = count;
+    next.pendingApprovalCount = count;
+  } else if (detail.pendingApproval !== undefined) {
+    const count = pendingApprovalCount(detail.pendingApproval);
+    next.pendingSuspensionCount = count;
+    next.pendingApprovalCount = count;
   }
   return next;
 }
@@ -77,5 +85,55 @@ export class SessionGenerationGuard {
 
   invalidate(sessionId: string): void {
     this.seqs[sessionId] = (this.seqs[sessionId] ?? 0) + 1;
+  }
+}
+
+/**
+ * Pure helper for P2 #12: decides whether a catalog refresh may redirect away from the selected
+ * session. Explicitly opened internal child sessions are omitted from the catalog intentionally
+ * and MUST remain selected until the user navigates away or the server confirms deletion.
+ */
+export function shouldRedirectMissingSelection(
+  currentSelected: string | null,
+  sessions: ReadonlyArray<Pick<SessionSummary, 'sessionId'>>,
+  openedChildSession: OpenedChildSession | null,
+): boolean {
+  if (!currentSelected) return true;
+  if (openedChildSession && openedChildSession.childSessionId === currentSelected) return false;
+  return !sessions.some((session) => session.sessionId === currentSelected);
+}
+
+/**
+ * Pure helper for P2 #24: foreground request counter ensuring superseded foreground requests
+ * always release their loading flag rather than leaving UI spinners permanently stuck.
+ */
+export class ForegroundLoadCounter {
+  private total = 0;
+  private readonly byKey = new Map<string, number>();
+
+  begin(key?: string): () => boolean {
+    let released = false;
+    if (key === undefined) {
+      this.total += 1;
+    } else {
+      this.byKey.set(key, (this.byKey.get(key) ?? 0) + 1);
+    }
+    return () => {
+      if (released) return this.isLoading(key);
+      released = true;
+      if (key === undefined) {
+        this.total = Math.max(0, this.total - 1);
+        return this.total > 0;
+      }
+      const next = Math.max(0, (this.byKey.get(key) ?? 0) - 1);
+      if (next === 0) this.byKey.delete(key);
+      else this.byKey.set(key, next);
+      return next > 0;
+    };
+  }
+
+  isLoading(key?: string): boolean {
+    if (key === undefined) return this.total > 0;
+    return (this.byKey.get(key) ?? 0) > 0;
   }
 }

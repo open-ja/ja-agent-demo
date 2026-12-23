@@ -15,8 +15,8 @@ export { forgetRunStreamEpoch } from './streamEpochCache.ts';
 export type RunStreamOutcome = 'terminal' | 'eof' | 'suspended' | 'outcome-unknown' | 'epoch-reset' | 'gap';
 
 export interface ConsumeOptions {
-  /** Session ID enabling the canonical Ja 1.0.0 `/sessions/{sid}/runs/{rid}/events` stream URL. */
-  sessionId?: string;
+  /** Session ID for the canonical Ja 1.0.0 `/sessions/{sid}/runs/{rid}/events` stream URL. */
+  sessionId: string;
   runId: string;
   afterSequence: number;
   /** Canonical dual-cursor token (`journalCursor:epoch:liveSeq`) for Last-Event-ID replay. */
@@ -102,15 +102,16 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
   let highWaterSequence: number | null = afterSequence > 0 ? afterSequence : null;
   let highWaterCursor: string | null = typeof afterCursor === 'string' && afterCursor.trim() ? afterCursor.trim() : null;
   const lastEventId = resolveLastEventId(highWaterCursor, streamEpoch, afterSequence);
-  const streamUrl = sessionId
-    ? `/api/v1/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/events${
-      highWaterCursor
-        ? `?afterCursor=${encodeURIComponent(highWaterCursor)}`
-        : afterSequence > 0
-          ? `?afterCursor=${encodeURIComponent(lastEventId)}`
-          : ''
-    }`
-    : `/api/v1/runs/${encodeURIComponent(runId)}/events?afterSequence=${afterSequence}`;
+  if (!sessionId || !sessionId.trim()) {
+    throw new ApiError('缺少 sessionId，无法建立事件流订阅', 400);
+  }
+  const streamUrl = `/api/v1/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/events${
+    highWaterCursor
+      ? `?afterCursor=${encodeURIComponent(highWaterCursor)}`
+      : afterSequence > 0
+        ? `?afterCursor=${encodeURIComponent(lastEventId)}`
+        : ''
+  }`;
 
   /** Adopts a newly discovered epoch, resetting the high-water mark and notifying the manager. */
   const adoptEpoch = (incomingEpoch: string, source: 'header' | 'payload'): void => {

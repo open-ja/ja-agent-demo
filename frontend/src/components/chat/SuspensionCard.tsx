@@ -128,6 +128,7 @@ function ApprovalSuspensionItem({
   const [showReason, setShowReason] = useState<'APPROVE' | 'DENY' | null>(null);
   const [busy, setBusy] = useState(false);
   const [expiredLocally, setExpiredLocally] = useState(false);
+  const [expiredMessage, setExpiredMessage] = useState<string | null>(null);
   const [conflictMessage, setConflictMessage] = useState<string | null>(null);
   const opKeyRef = useRef<string | null>(null);
 
@@ -172,6 +173,10 @@ function ApprovalSuspensionItem({
         opKeyRef.current = null;
         setShowReason(null);
         setReason('');
+      } else if (outcome.expired) {
+        opKeyRef.current = null;
+        setExpiredLocally(true);
+        setExpiredMessage(outcome.message ?? '该审批项已过期或已在其他终端处理，正在同步最新状态…');
       } else if (outcome.conflict) {
         opKeyRef.current = null;
         setConflictMessage(outcome.message ?? '审批版本已变化，已同步最新状态并保留你填写的原因。');
@@ -202,7 +207,13 @@ function ApprovalSuspensionItem({
         )}
       </header>
       <div className="space-y-3 p-3">
-        {conflictMessage && (
+        {expiredLocally && (
+          <div role="status" className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/[0.08] px-3 py-2 text-[11px] leading-5 text-warning">
+            <LoaderCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            <span>{expiredMessage ?? '该审批项已到达截止时间，正在重新同步权威状态…'}</span>
+          </div>
+        )}
+        {conflictMessage && !expiredLocally && (
           <div role="alert" className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/[0.08] px-3 py-2 text-[11px] leading-5 text-warning">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{conflictMessage}</span>
@@ -302,6 +313,8 @@ function InputSuspensionItem({
   const [values, setValues] = useState<Record<string, unknown>>(() => initialSuspensionFormValues(fields));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [conflictMessage, setConflictMessage] = useState<string | null>(null);
+  const [expiredLocally, setExpiredLocally] = useState(false);
+  const [expiredMessage, setExpiredMessage] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const fieldRefs = useRef<Record<string, HTMLElement | null>>({});
   const formId = useId();
@@ -361,6 +374,10 @@ function InputSuspensionItem({
       });
       if (outcome.ok) {
         opKeyRef.current = null;
+      } else if (outcome.expired) {
+        opKeyRef.current = null;
+        setExpiredLocally(true);
+        setExpiredMessage(outcome.message ?? '该表单已过期或已在其他终端处理，正在同步最新状态…');
       } else if (outcome.conflict) {
         opKeyRef.current = null;
         // Preserve ALL entered form values so the user never loses drafted input on 409.
@@ -387,7 +404,13 @@ function InputSuspensionItem({
       </header>
 
       <form id={formId} onSubmit={(event) => void handleSubmit(event)} className="space-y-3.5 p-3.5" noValidate>
-        {conflictMessage && (
+        {expiredLocally && (
+          <div role="status" className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/[0.08] px-3 py-2 text-[11px] leading-5 text-warning">
+            <LoaderCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            <span>{expiredMessage ?? '该审批项已到达截止时间，正在重新同步权威状态…'}</span>
+          </div>
+        )}
+        {conflictMessage && !expiredLocally && (
           <div role="alert" className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/[0.08] px-3 py-2 text-[11px] leading-5 text-warning">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{conflictMessage}</span>
@@ -557,7 +580,7 @@ function InputSuspensionItem({
         })}
 
         <div className="flex items-center justify-end pt-1">
-          <Button type="submit" size="sm" variant="primary" loading={submitting} disabled={submitting}>
+          <Button type="submit" size="sm" variant="primary" loading={submitting} disabled={submitting || expiredLocally}>
             提交答复
           </Button>
         </div>
@@ -658,12 +681,18 @@ export function SuspensionCard({ batch, onSubmitItem, onExpired, onAbort, classN
             onClick={() => void handleAbort()}
             loading={aborting}
             disabled={aborting}
+            title="终止本次运行（而非仅收起当前待处理卡片）"
           >
             {!aborting && <Square className="h-3 w-3" aria-hidden="true" />}
-            取消运行
+            取消本次运行
           </Button>
         )}
       </header>
+      {onAbort && hasActionable && (
+        <p className="px-1 text-[11px] text-faint">
+          提示：点击「取消本次运行」将直接终止整次任务，而非仅跳过当前审批或表单。
+        </p>
+      )}
 
       <div className="space-y-2.5">
         {batch.items.map((item) => {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SetStateAction } from 'react';
-import { api, errorMessage, errorTitle } from '../lib/api';
+import { ApiError, api, errorMessage, errorTitle } from '../lib/api';
 import {
   compactionSavedPercent,
   compactionSkipMessage,
@@ -8,45 +8,34 @@ import {
 } from '../lib/contextBudget';
 import { isSubscribableRunState } from '../lib/runInteractionState.ts';
 import { createOperationKey, storageGet, storageSet } from '../lib/utils';
-import type { SessionContextUsage, SessionDetail, SessionSummary, SessionTree } from '../types';
+import { normalizeSessionDetail, normalizeSessionSummary, resolveCompactionStatus } from '../lib/wireNormalizers.ts';
+import type {
+  CompactOutcome,
+  OpenedChildSession,
+  SessionContextUsage,
+  SessionDetail,
+  SessionSummary,
+  SessionTree,
+} from '../types';
 import { useToast } from '../components/ui/ToastProvider';
-import { GenerationGuard, mergeDetailIntoSummary } from './catalogGuards.ts';
+import {
+  ForegroundLoadCounter,
+  GenerationGuard,
+  mergeDetailIntoSummary,
+  shouldRedirectMissingSelection,
+} from './catalogGuards.ts';
 
 interface CatalogOptions {
   /** streamEpoch and runState are forwarded so recovery guards epoch and non-subscribable states. */
   onActiveRun: (sessionId: string, runId: string, streamEpoch?: string | null, runState?: string | null) => void;
+  /** Called whenever a session detail loads so run-adoption and child-collection stay authoritative. */
+  onSessionDetailLoaded?: (sessionId: string, detail: SessionDetail) => void;
   getActiveRun: (sessionId: string) => string | null;
   onClearStream: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
 }
 
-function normalizeSummary(summary: SessionSummary): SessionSummary {
-  return {
-    ...summary,
-    activeRunId: summary.activeRunId ?? null,
-    suspendedRunId: summary.suspendedRunId ?? null,
-    runState: summary.runState ?? null,
-    pendingApprovalCount: summary.pendingApprovalCount ?? 0,
-  };
-}
-
-function normalizeDetail(detail: SessionDetail): SessionDetail {
-  return {
-    ...detail,
-    activeRunId: detail.activeRunId ?? null,
-    suspendedRunId: detail.suspendedRunId ?? null,
-    latestRunId: detail.latestRunId ?? null,
-    runState: detail.runState ?? null,
-    pendingApproval: detail.pendingApproval ?? null,
-    streamEpoch: detail.streamEpoch ?? null,
-    eligibleParentRunId: detail.eligibleParentRunId ?? null,
-    hasRuns: detail.hasRuns ?? false,
-    messages: Array.isArray(detail.messages) ? detail.messages : [],
-    children: Array.isArray(detail.children) ? detail.children : [],
-  };
-}
-
-/** Session catalog owns history, selection and branch/compact commands, not ephemeral SSE frames. */
+/** Session catalog owns history, selection, opened child isolation, and branch/compact mutations. */
 export function useSessionCatalog(options: CatalogOptions) {
   const { pushToast } = useToast();
   const optionsRef = useRef(options);
@@ -55,6 +44,7 @@ export function useSessionCatalog(options: CatalogOptions) {
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionIdState] = useState<string | null>(() => storageGet('ja-studio-session') || null);
+  const [openedChildSession, setOpenedChildSessionState] = useState<OpenedChildSession | null>(null);
   const [details, setDetailsState] = useState<Record<string, SessionDetail>>({});
   const [trees, setTrees] = useState<Record<string, SessionTree>>({});
   const [contextUsages, setContextUsages] = useState<Record<string, SessionContextUsage>>({});
@@ -62,20 +52,30 @@ export function useSessionCatalog(options: CatalogOptions) {
   const [treeLoading, setTreeLoading] = useState<Record<string, boolean>>({});
   const [contextUsageLoading, setContextUsageLoading] = useState<Record<string, boolean>>({});
   const [compactingBySessionId, setCompactingBySessionId] = useState<Record<string, boolean>>({});
+  const [mutatingBySessionId, setMutatingBySessionId] = useState<Record<string, boolean>>({});
   const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
   const [treeErrors, setTreeErrors] = useState<Record<string, string>>({});
   const sessionsRef = useRef(sessions);
   const detailsRef = useRef(details);
   const contextUsagesRef = useRef(contextUsages);
   const selectedSessionIdRef = useRef(selectedSessionId);
+  const openedChildSessionRef = useRef<OpenedChildSession | null>(openedChildSession);
   const loadSequenceRef = useRef<Record<string, number>>({});
   const appliedSequenceRef = useRef<Record<string, number>>({});
   const contextSequenceRef = useRef<Record<string, number>>({});
   const compactingRef = useRef<Record<string, boolean>>({});
+  /** Shared per-session mutation lock coordinating submit, branchTo, and compactSession (P2 #16). */
+  const sessionMutationsRef = useRef<Record<string, string>>({});
   /** Monotonic generation for catalog-wide loads; stale responses are dropped (P1-06). */
   const catalogGuardRef = useRef(new GenerationGuard());
+  /** Foreground counters so superseded requests never leave loading spinners stuck (P2 #24). */
+  const sessionsFgRef = useRef(new ForegroundLoadCounter());
+  const detailFgRef = useRef(new ForegroundLoadCounter());
+  const treeFgRef = useRef(new ForegroundLoadCounter());
+  const contextFgRef = useRef(new ForegroundLoadCounter());
   optionsRef.current = options;
   selectedSessionIdRef.current = selectedSessionId;
+  openedChildSessionRef.current = openedChildSession;
   contextUsagesRef.current = contextUsages;
 
   /** Sync wrapper keeps refs current immediately for event handlers issued before the next render. */
@@ -97,10 +97,61 @@ export function useSessionCatalog(options: CatalogOptions) {
     setDetailsState(next);
   }
 
+  function setOpenedChildSession(next: OpenedChildSession | null): void {
+    openedChildSessionRef.current = next;
+    setOpenedChildSessionState(next);
+  }
+
   function setSelectedSessionId(next: string | null): void {
+    const activeChild = openedChildSessionRef.current;
+    if (activeChild && next !== activeChild.childSessionId) {
+      setOpenedChildSession(null);
+    }
     if (selectedSessionIdRef.current === next) return;
     selectedSessionIdRef.current = next;
     setSelectedSessionIdState(next);
+  }
+
+  /** Opens an internal child session while keeping it protected from catalog refreshes (P2 #12). */
+  function openChildSession(info: OpenedChildSession): void {
+    setOpenedChildSession(info);
+    selectedSessionIdRef.current = info.childSessionId;
+    setSelectedSessionIdState(info.childSessionId);
+  }
+
+  /** Returns from an inspected child session back to its originating parent session (P2 #12). */
+  function returnToParentSession(): void {
+    const activeChild = openedChildSessionRef.current;
+    if (!activeChild) return;
+    const parentId = activeChild.parentSessionId;
+    setOpenedChildSession(null);
+    selectedSessionIdRef.current = parentId;
+    setSelectedSessionIdState(parentId);
+  }
+
+  /** Attempts to acquire the per-session mutation lock (`compact` / `branch` / `submit`). */
+  function tryAcquireSessionMutation(sessionId: string, kind: 'compact' | 'branch' | 'submit'): boolean {
+    if (sessionMutationsRef.current[sessionId]) return false;
+    sessionMutationsRef.current[sessionId] = kind;
+    setMutatingBySessionId((current) => ({ ...current, [sessionId]: true }));
+    return true;
+  }
+
+  function releaseSessionMutation(sessionId: string): void {
+    if (!(sessionId in sessionMutationsRef.current)) return;
+    delete sessionMutationsRef.current[sessionId];
+    if (mountedRef.current) {
+      setMutatingBySessionId((current) => {
+        if (!(sessionId in current)) return current;
+        const next = { ...current };
+        delete next[sessionId];
+        return next;
+      });
+    }
+  }
+
+  function getSessionMutationKind(sessionId: string): string | null {
+    return sessionMutationsRef.current[sessionId] ?? null;
   }
 
   function notifyError(error: unknown): void {
@@ -114,17 +165,18 @@ export function useSessionCatalog(options: CatalogOptions) {
 
   async function loadSessions(notify = false, background = false): Promise<SessionSummary[] | undefined> {
     const seq = catalogGuardRef.current.begin();
-    if (!background) setSessionsLoading(true);
+    const releaseFg = !background ? sessionsFgRef.current.begin() : null;
+    if (releaseFg) setSessionsLoading(true);
     try {
       const result = await api.getSessions();
       if (!mountedRef.current) return result;
       // Drop stale responses: a newer loadSessions or a mutation has already been applied.
       if (catalogGuardRef.current.isStale(seq)) return undefined;
-      const normalized = (Array.isArray(result) ? result : []).map(normalizeSummary);
+      const normalized = (Array.isArray(result) ? result : []).map(normalizeSessionSummary);
       setSessions(() => normalized);
       setSessionsError(null);
       const currentSelected = selectedSessionIdRef.current;
-      if (!currentSelected || !normalized.some((session) => session.sessionId === currentSelected)) {
+      if (shouldRedirectMissingSelection(currentSelected, normalized, openedChildSessionRef.current)) {
         setSelectedSessionId(normalized[0]?.sessionId ?? null);
       }
       return normalized;
@@ -135,21 +187,25 @@ export function useSessionCatalog(options: CatalogOptions) {
       }
       return undefined;
     } finally {
-      if (mountedRef.current && !background && !catalogGuardRef.current.isStale(seq)) setSessionsLoading(false);
+      if (releaseFg) {
+        const stillLoading = releaseFg();
+        if (mountedRef.current) setSessionsLoading(stillLoading);
+      }
     }
   }
 
   async function loadSession(sessionId: string, notify = false, background = false): Promise<boolean> {
     const sequence = (loadSequenceRef.current[sessionId] ?? 0) + 1;
     loadSequenceRef.current[sessionId] = sequence;
-    if (!background) setDetailLoading((current) => ({ ...current, [sessionId]: true }));
+    const releaseFg = !background ? detailFgRef.current.begin(sessionId) : null;
+    if (releaseFg) setDetailLoading((current) => ({ ...current, [sessionId]: true }));
     try {
       const result = await api.getSession(sessionId);
       if (!mountedRef.current) return false;
       // A newer request already applied detail; do not overwrite it with this older snapshot.
       if (sequence < (appliedSequenceRef.current[sessionId] ?? 0)) return true;
       appliedSequenceRef.current[sessionId] = sequence;
-      const normalized = normalizeDetail(result);
+      const normalized = normalizeSessionDetail(result);
       setDetails((current) => ({ ...current, [sessionId]: normalized }));
       setDetailErrors((current) => {
         if (!(sessionId in current)) return current;
@@ -167,6 +223,7 @@ export function useSessionCatalog(options: CatalogOptions) {
         });
         return changed ? next : current;
       });
+      optionsRef.current.onSessionDetailLoaded?.(sessionId, normalized);
       // Only genuinely subscribable active runs may auto-open SSE; OUTCOME_UNKNOWN/SUSPENDED stay parked.
       if (
         normalized.activeRunId
@@ -184,6 +241,13 @@ export function useSessionCatalog(options: CatalogOptions) {
       return true;
     } catch (error) {
       if (mountedRef.current) {
+        // Server confirmed an explicitly opened child session was deleted -> return cleanly to parent.
+        const activeChild = openedChildSessionRef.current;
+        if (error instanceof ApiError && error.status === 404 && activeChild?.childSessionId === sessionId) {
+          pushToast({ variant: 'info', title: '子会话已不可用', description: '已返回父会话' });
+          returnToParentSession();
+          return false;
+        }
         if (loadSequenceRef.current[sessionId] === sequence && !background) {
           setDetailErrors((current) => ({ ...current, [sessionId]: errorMessage(error) }));
         }
@@ -191,12 +255,18 @@ export function useSessionCatalog(options: CatalogOptions) {
       }
       return false;
     } finally {
-      if (mountedRef.current && !background) setDetailLoading((current) => ({ ...current, [sessionId]: false }));
+      if (releaseFg) {
+        const stillLoading = releaseFg();
+        if (mountedRef.current) {
+          setDetailLoading((current) => ({ ...current, [sessionId]: stillLoading }));
+        }
+      }
     }
   }
 
   async function loadTree(sessionId: string, notify = false, background = false): Promise<boolean> {
-    if (!background) setTreeLoading((current) => ({ ...current, [sessionId]: true }));
+    const releaseFg = !background ? treeFgRef.current.begin(sessionId) : null;
+    if (releaseFg) setTreeLoading((current) => ({ ...current, [sessionId]: true }));
     try {
       const result = await api.getTree(sessionId);
       if (!mountedRef.current) return false;
@@ -215,7 +285,12 @@ export function useSessionCatalog(options: CatalogOptions) {
       }
       return false;
     } finally {
-      if (mountedRef.current && !background) setTreeLoading((current) => ({ ...current, [sessionId]: false }));
+      if (releaseFg) {
+        const stillLoading = releaseFg();
+        if (mountedRef.current) {
+          setTreeLoading((current) => ({ ...current, [sessionId]: stillLoading }));
+        }
+      }
     }
   }
 
@@ -226,7 +301,8 @@ export function useSessionCatalog(options: CatalogOptions) {
   async function loadContextUsage(sessionId: string, background = false): Promise<SessionContextUsage | undefined> {
     const seq = (contextSequenceRef.current[sessionId] ?? 0) + 1;
     contextSequenceRef.current[sessionId] = seq;
-    if (!background) setContextUsageLoading((current) => ({ ...current, [sessionId]: true }));
+    const releaseFg = !background ? contextFgRef.current.begin(sessionId) : null;
+    if (releaseFg) setContextUsageLoading((current) => ({ ...current, [sessionId]: true }));
     try {
       const result = await api.getSessionContext(sessionId);
       if (!mountedRef.current || contextSequenceRef.current[sessionId] !== seq) return undefined;
@@ -235,8 +311,11 @@ export function useSessionCatalog(options: CatalogOptions) {
     } catch {
       return undefined;
     } finally {
-      if (mountedRef.current && !background && contextSequenceRef.current[sessionId] === seq) {
-        setContextUsageLoading((current) => ({ ...current, [sessionId]: false }));
+      if (releaseFg) {
+        const stillLoading = releaseFg();
+        if (mountedRef.current) {
+          setContextUsageLoading((current) => ({ ...current, [sessionId]: stillLoading }));
+        }
       }
     }
   }
@@ -251,7 +330,7 @@ export function useSessionCatalog(options: CatalogOptions) {
 
   async function createSession(title?: string): Promise<SessionSummary | undefined> {
     try {
-      const created = normalizeSummary(await api.createSession(title));
+      const created = normalizeSessionSummary(await api.createSession(title));
       // Invalidate outstanding catalog reads before applying the mutation (P1-06).
       invalidateCatalog();
       setSessions((current) => [created, ...current.filter((session) => session.sessionId !== created.sessionId)]);
@@ -265,6 +344,7 @@ export function useSessionCatalog(options: CatalogOptions) {
           activeRunId: null,
           suspendedRunId: null,
           runState: null,
+          suspension: null,
           pendingApproval: null,
           messages: [],
           children: [],
@@ -283,7 +363,7 @@ export function useSessionCatalog(options: CatalogOptions) {
     const normalized = title.trim();
     if (!normalized) return false;
     try {
-      const updated = normalizeSummary(await api.renameSession(sessionId, normalized));
+      const updated = normalizeSessionSummary(await api.renameSession(sessionId, normalized));
       invalidateCatalog();
       setSessions((current) => current.map((session) => session.sessionId === sessionId ? { ...session, ...updated } : session));
       setDetails((current) => {
@@ -324,12 +404,16 @@ export function useSessionCatalog(options: CatalogOptions) {
         return next;
       });
       delete compactingRef.current[sessionId];
+      releaseSessionMutation(sessionId);
       setCompactingBySessionId((current) => {
         if (!(sessionId in current)) return current;
         const next = { ...current };
         delete next[sessionId];
         return next;
       });
+      if (openedChildSessionRef.current?.parentSessionId === sessionId || openedChildSessionRef.current?.childSessionId === sessionId) {
+        setOpenedChildSession(null);
+      }
       if (selectedSessionIdRef.current === sessionId) setSelectedSessionId(nextSessions[0]?.sessionId ?? null);
       pushToast({ variant: 'success', title: '会话已删除' });
       return true;
@@ -346,10 +430,21 @@ export function useSessionCatalog(options: CatalogOptions) {
       pushToast({ variant: 'info', title: '请先结束当前运行', description: '运行结束或审批处理完成后再切换分支，避免流式事件写入错误路径' });
       return false;
     }
+    const activeMutation = getSessionMutationKind(sessionId);
+    if (activeMutation) {
+      pushToast({
+        variant: 'info',
+        title: activeMutation === 'compact' ? '上下文压缩中' : '当前有操作正在进行',
+        description: '请等待当前操作结束后再切换分支',
+      });
+      return false;
+    }
+    if (!tryAcquireSessionMutation(sessionId, 'branch')) return false;
     try {
-      const result = normalizeDetail(await api.branchSession(sessionId, targetEntryId));
+      const result = normalizeSessionDetail(await api.branchSession(sessionId, targetEntryId));
       setDetails((current) => ({ ...current, [sessionId]: result }));
       setSessions((current) => current.map((session) => session.sessionId === sessionId ? mergeDetailIntoSummary(session, result) : session));
+      optionsRef.current.onSessionDetailLoaded?.(sessionId, result);
       optionsRef.current.onClearStream(sessionId);
       await Promise.all([
         loadTree(sessionId, false, true),
@@ -361,20 +456,26 @@ export function useSessionCatalog(options: CatalogOptions) {
     } catch (error) {
       notifyError(error);
       return false;
+    } finally {
+      releaseSessionMutation(sessionId);
     }
   }
 
   /**
-   * Executes manual compaction behind a synchronous per-session lock so Header, Composer,
-   * ContextBudgetMeter, and SessionTreePanel all share one pending state and never double-submit.
+   * Executes manual compaction behind the per-session mutation lock and returns a typed
+   * `CompactOutcome` so Composer clears `/compact` drafts strictly on `APPLIED` (P2 #16/#17).
    */
-  async function compactSession(customInstructions?: string): Promise<boolean> {
+  async function compactSession(customInstructions?: string): Promise<CompactOutcome> {
     const sessionId = selectedSessionIdRef.current;
-    if (!sessionId) return false;
-    if (compactingRef.current[sessionId]) return false;
+    if (!sessionId) return { ok: false, status: 'FAILED', message: '未选择会话' };
+    if (compactingRef.current[sessionId]) return { ok: false, status: 'CANCELLED', message: '压缩正在进行中' };
     if (optionsRef.current.getActiveRun(sessionId)) {
       pushToast({ variant: 'info', title: '运行中暂不能压缩', description: '请等待当前回复结束或审批处理完成，或先停止运行' });
-      return false;
+      return { ok: false, status: 'SKIPPED', message: '运行中暂不能压缩' };
+    }
+    if (!tryAcquireSessionMutation(sessionId, 'compact')) {
+      pushToast({ variant: 'info', title: '当前有操作正在进行', description: '请等待当前操作完成后再执行压缩' });
+      return { ok: false, status: 'SKIPPED', message: '当前有操作正在进行' };
     }
     compactingRef.current[sessionId] = true;
     setCompactingBySessionId((current) => ({ ...current, [sessionId]: true }));
@@ -384,14 +485,18 @@ export function useSessionCatalog(options: CatalogOptions) {
         operationKey: createOperationKey(),
         ...(trimmedInstructions ? { customInstructions: trimmedInstructions } : {}),
       });
-      optionsRef.current.onClearStream(sessionId);
+      const status = resolveCompactionStatus(result);
+      // Only clear ephemeral stream when compaction actually modified history and no run started meanwhile.
+      if (status === 'APPLIED' && !optionsRef.current.getActiveRun(sessionId)) {
+        optionsRef.current.onClearStream(sessionId);
+      }
       await Promise.all([
         loadSession(sessionId, false, true),
         loadTree(sessionId, false, true),
         loadSessions(false, true),
         loadContextUsage(sessionId, true),
       ]);
-      if (result.compacted) {
+      if (status === 'APPLIED') {
         const savedPct = compactionSavedPercent(result.tokensBefore, result.tokensAfter);
         const tokenDelta = `${formatTokensCompact(result.tokensBefore)} → ${formatTokensCompact(result.tokensAfter)} tokens`;
         const pctLabel = savedPct > 0 ? `（节省 ${savedPct}%）` : '';
@@ -403,20 +508,32 @@ export function useSessionCatalog(options: CatalogOptions) {
           title: '上下文已压缩',
           description: `${tokenDelta}${pctLabel}${msgCounts}`,
         });
-      } else {
+        return { ok: true, status: 'APPLIED', result };
+      }
+      if (status === 'SKIPPED') {
         const skip = compactionSkipMessage(result.skipReason, result.reason);
         pushToast({
           variant: 'info',
           title: skip.title,
           description: skip.description,
         });
+        return { ok: false, status: 'SKIPPED', message: skip.description, result };
       }
-      return result.compacted;
+      if (status === 'CANCELLED') {
+        const msg = result.reason?.trim() || '本次压缩在完成前已取消，输入内容已保留';
+        pushToast({ variant: 'info', title: '上下文压缩已取消', description: msg });
+        return { ok: false, status: 'CANCELLED', message: msg, result };
+      }
+      const failMsg = result.reason?.trim() || '摘要生成失败，输入内容已保留，请稍后重试';
+      pushToast({ variant: 'error', title: '上下文压缩失败', description: failMsg });
+      return { ok: false, status: 'FAILED', message: failMsg, result };
     } catch (error) {
+      const msg = errorMessage(error);
       notifyError(error);
-      return false;
+      return { ok: false, status: 'FAILED', message: msg };
     } finally {
       delete compactingRef.current[sessionId];
+      releaseSessionMutation(sessionId);
       if (mountedRef.current) {
         setCompactingBySessionId((current) => {
           if (!(sessionId in current)) return current;
@@ -441,7 +558,11 @@ export function useSessionCatalog(options: CatalogOptions) {
     void loadContextUsage(selectedSessionId, false);
   }, [selectedSessionId]);
 
-  useEffect(() => storageSet('ja-studio-session', selectedSessionId ?? ''), [selectedSessionId]);
+  useEffect(() => {
+    // Do not persist ephemeral internal child-session IDs across hard reloads.
+    if (openedChildSessionRef.current?.childSessionId === selectedSessionId) return;
+    storageSet('ja-studio-session', selectedSessionId ?? '');
+  }, [selectedSessionId]);
 
   return {
     sessions,
@@ -452,6 +573,10 @@ export function useSessionCatalog(options: CatalogOptions) {
     selectedSessionId,
     selectedSessionIdRef,
     setSelectedSessionId,
+    openedChildSession,
+    openedChildSessionRef,
+    openChildSession,
+    returnToParentSession,
     details,
     detailsRef,
     setDetails,
@@ -462,6 +587,7 @@ export function useSessionCatalog(options: CatalogOptions) {
     treeLoading,
     contextUsageLoading,
     compactingBySessionId,
+    mutatingBySessionId,
     detailErrors,
     treeErrors,
     loadSessions,
@@ -474,6 +600,9 @@ export function useSessionCatalog(options: CatalogOptions) {
     deleteSession,
     branchTo,
     compactSession,
+    tryAcquireSessionMutation,
+    releaseSessionMutation,
+    getSessionMutationKind,
     invalidateCatalog,
   };
 }

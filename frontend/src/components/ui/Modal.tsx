@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { Button, IconButton } from './Button';
+import { useOverlay } from './useOverlay';
 
 interface ModalProps {
   open: boolean;
@@ -25,6 +26,8 @@ export function Modal({ open, onClose, title, description, children, footer, siz
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  useOverlay(open, () => onCloseRef.current(), { capture: true });
+
   useEffect(() => {
     if (!open) return;
     const previousFocus = document.activeElement as HTMLElement | null;
@@ -37,12 +40,6 @@ export function Modal({ open, onClose, title, description, children, footer, siz
     }, 0);
 
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        onCloseRef.current();
-        return;
-      }
       if (event.key !== 'Tab' || !panel) return;
       const focusable = Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector));
       if (!focusable.length) return;

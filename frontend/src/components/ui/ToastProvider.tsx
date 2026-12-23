@@ -56,7 +56,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={value}>
       {children}
       {createPortal(
-        <div className="pointer-events-none fixed inset-x-4 top-28 z-[100] mx-auto flex max-w-[390px] flex-col items-stretch gap-2 sm:top-20" aria-live="polite" aria-atomic="false">
+        <div className="pointer-events-none fixed inset-x-4 bottom-4 z-[100] mx-auto flex max-w-[380px] flex-col items-stretch gap-2 sm:inset-x-auto sm:bottom-5 sm:right-5 sm:mx-0 sm:w-[360px]" aria-live="polite" aria-atomic="false">
           {toasts.map((toast) => {
             const variant = toast.variant ?? 'default';
             const Icon = icons[variant];

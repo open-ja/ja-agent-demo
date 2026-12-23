@@ -275,18 +275,46 @@ final class DemoViewMapper {
             List<DemoRuntimeManager.UnknownOutcomeDetail> unknownOutcomes,
             List<AuditMiddleware.LoopGuardNotice> loopGuardNotices,
             ContextUsageView contextUsage) {
+        return runSnapshotWithProjections(
+                stored, streamEpoch, lastCursor, suspension, children, Map.of(),
+                childSummaries, unknownOutcomes, loopGuardNotices, contextUsage, null);
+    }
+
+    /** Maps an authoritative {@link StoredRun} with child projections and recorded output metadata. */
+    static RunSnapshotView runSnapshotWithProjections(
+            StoredRun stored,
+            String streamEpoch,
+            long lastCursor,
+            SuspensionBatch suspension,
+            List<StoredRun> children,
+            Map<String, DemoRuntimeManager.ChildProjection> childProjections,
+            Map<String, String> childSummaries,
+            List<DemoRuntimeManager.UnknownOutcomeDetail> unknownOutcomes,
+            List<AuditMiddleware.LoopGuardNotice> loopGuardNotices,
+            ContextUsageView contextUsage,
+            DemoRuntimeManager.StructuredOutputMeta outputMeta) {
         RunBudgetView budget = runBudget(stored.profile().budget(), stored.accounting());
         SuspensionBatchView suspensionView = suspensionBatch(suspension);
+        Map<String, DemoRuntimeManager.ChildProjection> projections =
+                childProjections == null ? Map.of() : childProjections;
         Map<String, String> summaries = childSummaries == null ? Map.of() : childSummaries;
         List<ChildRunView> childViews = children == null
                 ? List.of()
                 : children.stream()
-                        .map(child -> childRun(child, summaries.get(child.runId())))
+                        .map(child -> {
+                            DemoRuntimeManager.ChildProjection projection = projections.get(child.runId());
+                            if (projection != null) {
+                                return childRun(child, projection.title(), projection.summary());
+                            }
+                            return childRun(child, null, summaries.get(child.runId()));
+                        })
                         .toList();
         List<UnknownOutcomeView> outcomeViews = unknownOutcomes == null
                 ? List.of()
                 : unknownOutcomes.stream().map(DemoViewMapper::unknownOutcome).toList();
-        StructuredOutputView outputView = structuredOutput(stored);
+        StructuredOutputView outputView = outputMeta == null
+                ? structuredOutput(stored)
+                : structuredOutput(stored, outputMeta.strategyUsed(), outputMeta.correctionAttempts());
         List<LoopGuardNoticeView> notices = loopGuardNotices == null
                 ? List.of()
                 : loopGuardNotices.stream()
@@ -461,6 +489,13 @@ final class DemoViewMapper {
      * via {@link JsonCodec} and falling back to {@code fallbackSummary} for plain-text subtasks.
      */
     static ChildRunView childRun(StoredRun child, String fallbackSummary) {
+        return childRun(child, null, fallbackSummary);
+    }
+
+    /**
+     * Maps one {@link StoredRun} child row with an explicit task-derived or profile display title.
+     */
+    static ChildRunView childRun(StoredRun child, String title, String fallbackSummary) {
         String summary;
         if (child.terminalResultJson() != null && !child.terminalResultJson().fields().isEmpty()) {
             summary = clip(JSON_CODEC.toJson(child.terminalResultJson()), 2_000);
@@ -469,6 +504,9 @@ final class DemoViewMapper {
         } else {
             summary = null;
         }
+        String resolvedTitle = title != null && !title.isBlank()
+                ? title.strip()
+                : defaultProfileDisplayName(child.profile().profileId());
         long durationMillis = child.accounting().activeDuration().toMillis();
         return new ChildRunView(
                 child.sessionId(),
@@ -476,12 +514,25 @@ final class DemoViewMapper {
                 child.parentSessionId(),
                 child.parentRunId(),
                 child.profile().profileId(),
-                child.profile().profileId(),
+                resolvedTitle,
                 child.state().name(),
                 summary,
                 child.errorMessage(),
                 durationMillis,
                 child.createdAt());
+    }
+
+    /** Resolves a human-friendly fallback title when a child task summary is not available. */
+    private static String defaultProfileDisplayName(String profileId) {
+        if (profileId == null || profileId.isBlank()) {
+            return "子任务";
+        }
+        return switch (profileId) {
+            case DemoRuntimeManager.RISK_REVIEWER_PROFILE_ID -> "风险审核员";
+            case DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID -> "订单助手";
+            case DemoRuntimeManager.GENERAL_ASSISTANT_PROFILE_ID -> "通用助手";
+            default -> profileId;
+        };
     }
 
     /** Maps one {@link ChildOutcomeSummary} into {@link ChildOutcomeView}. */
@@ -520,8 +571,20 @@ final class DemoViewMapper {
                 detail.reconciliationHint());
     }
 
-    /** Extracts a {@link StructuredOutputView} from a {@link StoredRun} when structured output exists. */
+    /** Extracts a {@link StructuredOutputView} using registered contract metadata as fallback. */
     static StructuredOutputView structuredOutput(StoredRun stored) {
+        if (stored == null || stored.terminalResultJson() == null) {
+            return null;
+        }
+        DemoOutputContracts.Registration registration =
+                DemoOutputContracts.find(stored.outputContractId()).orElse(null);
+        String strategy = registration == null ? "AUTO" : registration.contract().strategy().name();
+        return structuredOutput(stored, strategy, 0);
+    }
+
+    /** Extracts a {@link StructuredOutputView} enriched with actual effective strategy and attempts. */
+    static StructuredOutputView structuredOutput(
+            StoredRun stored, String strategyUsed, int correctionAttempts) {
         if (stored == null || stored.terminalResultJson() == null) {
             return null;
         }
@@ -529,7 +592,9 @@ final class DemoViewMapper {
         DemoOutputContracts.Registration registration = DemoOutputContracts.find(contractId).orElse(null);
         String contractName = registration == null ? contractId : registration.name();
         Map<String, Object> schema = registration == null ? null : toMap(registration.contract().schema());
-        String strategy = registration == null ? "AUTO" : registration.contract().strategy().name();
+        String strategy = strategyUsed != null && !strategyUsed.isBlank()
+                ? strategyUsed
+                : registration == null ? "AUTO" : registration.contract().strategy().name();
         Map<String, Object> value = toMap(stored.terminalResultJson());
         String rawJson;
         try {
@@ -542,7 +607,7 @@ final class DemoViewMapper {
                 contractId,
                 contractName,
                 strategy,
-                0,
+                Math.max(0, correctionAttempts),
                 stored.errorCode() == null,
                 value,
                 schema,
@@ -662,6 +727,25 @@ final class DemoViewMapper {
             String streamEpoch,
             String eligibleParentRunId,
             boolean hasRuns) {
+        return detailWithProjections(
+                session, latestRun, suspension, children, Map.of(), childSummaries,
+                structuredOutputs, streamEpoch, eligibleParentRunId, hasRuns, null, null);
+    }
+
+    /** Maps one session detail view with child projections and unified delegation metadata. */
+    static SessionDetail detailWithProjections(
+            AgentSession session,
+            StoredRun latestRun,
+            SuspensionBatch suspension,
+            List<StoredRun> children,
+            Map<String, DemoRuntimeManager.ChildProjection> childProjections,
+            Map<String, String> childSummaries,
+            Map<String, StructuredOutputView> structuredOutputs,
+            String streamEpoch,
+            String eligibleParentRunId,
+            boolean hasRuns,
+            String defaultChildProfileId,
+            String childDelegationDisabledReason) {
         SessionTree tree = session.readTree();
         SessionSnapshot snapshot = tree.snapshot();
         String[] slots = projectRunSlots(snapshot, latestRun);
@@ -669,6 +753,8 @@ final class DemoViewMapper {
         String suspendedRunId = slots[1];
         String runState = latestRun == null ? "IDLE" : latestRun.state().name();
         Map<String, StructuredOutputView> outputs = structuredOutputs == null ? Map.of() : structuredOutputs;
+        Map<String, DemoRuntimeManager.ChildProjection> projections =
+                childProjections == null ? Map.of() : childProjections;
         Map<String, String> summaries = childSummaries == null ? Map.of() : childSummaries;
         return new SessionDetail(
                 snapshot.sessionId(),
@@ -685,12 +771,20 @@ final class DemoViewMapper {
                 children == null
                         ? List.of()
                         : children.stream()
-                                .map(child -> childRun(child, summaries.get(child.runId())))
+                                .map(child -> {
+                                    DemoRuntimeManager.ChildProjection projection = projections.get(child.runId());
+                                    if (projection != null) {
+                                        return childRun(child, projection.title(), projection.summary());
+                                    }
+                                    return childRun(child, null, summaries.get(child.runId()));
+                                })
                                 .toList(),
                 streamEpoch,
                 latestRun == null ? null : latestRun.runId(),
                 eligibleParentRunId,
-                hasRuns);
+                hasRuns,
+                defaultChildProfileId,
+                childDelegationDisabledReason);
     }
 
     /** Maps the complete session tree including inactive branches. */
@@ -706,7 +800,7 @@ final class DemoViewMapper {
         return new TreeResponse(sessionId, tree.snapshot().tipEntryId(), nodes);
     }
 
-    /** Maps a compaction outcome from Ja 1.0 {@link CompactionOutcome}. */
+    /** Maps a compaction outcome from Ja 1.0 {@link CompactionOutcome} with explicit four-state status. */
     static CompactResponse compactionOutcome(CompactionOutcome outcome, String trigger) {
         if (outcome.isApplied()) {
             CompactionPayload payload = outcome.payload();
@@ -714,6 +808,7 @@ final class DemoViewMapper {
             long saved = Math.max(0L, payload.tokensBefore() - payload.tokensAfter());
             return new CompactResponse(
                     true,
+                    CompactionStatus.APPLIED.name(),
                     payload.summary(),
                     payload.tokensBefore(),
                     payload.tokensAfter(),
@@ -729,15 +824,20 @@ final class DemoViewMapper {
                     saved,
                     outcome.duration().toMillis());
         }
+        CompactionStatus status = outcome.status();
+        String statusName = status.name();
+        String reason = outcome.reason() == null ? statusName : outcome.reason();
+        String skipReason = status == CompactionStatus.SKIPPED ? outcome.reason() : null;
         return new CompactResponse(
                 false,
+                statusName,
                 "",
                 0L,
                 0L,
                 null,
                 null,
-                outcome.reason() == null ? outcome.status().name() : outcome.reason(),
-                outcome.reason(),
+                reason,
+                skipReason,
                 trigger,
                 null,
                 null,

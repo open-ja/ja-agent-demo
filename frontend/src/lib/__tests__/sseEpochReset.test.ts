@@ -25,6 +25,7 @@ test('P1-03: payload epoch mismatch returns before the same frame can overwrite 
 
   try {
     const outcome = await consumeRunEvents({
+      sessionId: 'sess-1',
       runId,
       afterSequence: 5,
       streamEpoch: 'epoch-old',

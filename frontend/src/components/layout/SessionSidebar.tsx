@@ -52,7 +52,7 @@ function sessionRunStatus(
     activeRunId: session.activeRunId,
     suspendedRunId: session.suspendedRunId,
     runState: session.runState,
-    pendingApprovalCount: session.pendingApprovalCount,
+    pendingApprovalCount: session.pendingSuspensionCount ?? session.pendingApprovalCount,
     hasSession: true,
   });
 }

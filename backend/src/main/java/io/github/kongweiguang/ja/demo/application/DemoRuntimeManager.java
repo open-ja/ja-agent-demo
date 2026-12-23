@@ -33,6 +33,7 @@ import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.middleware.GuardrailDecision;
 import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
+import io.github.kongweiguang.ja.agent.output.OutputStrategyMode;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RuntimeDescription;
 import io.github.kongweiguang.ja.agent.profile.ValidationReport;
@@ -72,6 +73,8 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionKind;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.media.AttachmentReader;
@@ -104,14 +107,20 @@ import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaToolBeanScanner;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -150,6 +159,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoRuntimeManager.class);
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
     private static final int SESSION_LIST_PAGE_SIZE = 200;
+    private static final int MAX_COMMAND_IDEMPOTENCY_ENTRIES = 2_048;
+    private static final int MAX_OUTPUT_STRATEGY_ENTRIES = 512;
+    private static final int MAX_CHILD_TITLE_CODE_POINTS = 48;
     private static final Duration DRAIN_TIMEOUT = Duration.ofSeconds(5);
     private static final BigDecimal ONE_MILLION = new BigDecimal("1000000");
     private static final BigDecimal CACHE_READ_WEIGHT = new BigDecimal("0.25");
@@ -221,6 +233,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final AtomicReference<Generation> currentGeneration = new AtomicReference<>();
     private final AtomicInteger inFlightStarts = new AtomicInteger();
     private final Set<SessionKey> inFlightDrillArms = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<SessionKey, Object> sessionCommandLocks = new ConcurrentHashMap<>();
+    private final Map<CommandIdempotencyKey, CommandIdempotencyEntry> commandIdempotencyCache =
+            boundedLruMap(MAX_COMMAND_IDEMPOTENCY_ENTRIES);
+    private final Map<RunKey, String> effectiveOutputStrategies =
+            boundedLruMap(MAX_OUTPUT_STRATEGY_ENTRIES);
 
     private volatile boolean closed;
 
@@ -404,6 +421,34 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .orElseThrow(() -> new DemoNotFoundException("MCP server not found: " + id));
     }
 
+    /** Counts actively running, suspended, unknown-outcome runs and total cost in one store pass. */
+    public RunStateCounts runStateCounts() {
+        ensureOpen();
+        int active = 0;
+        int waiting = 0;
+        int unknown = 0;
+        BigDecimal totalCost = BigDecimal.ZERO;
+        for (SessionSnapshot session : listAllSessionsUnbounded()) {
+            for (StoredRun run : store.listRuns(session.key())) {
+                RunState state = run.state();
+                if (state == RunState.ACCEPTED
+                        || state == RunState.RUNNING
+                        || state == RunState.CANCEL_REQUESTED) {
+                    active++;
+                } else if (state == RunState.SUSPENDED) {
+                    waiting++;
+                } else if (state == RunState.OUTCOME_UNKNOWN) {
+                    unknown++;
+                }
+                MoneyAmount cost = run.accounting().estimatedCost();
+                if (cost != null && cost.amount() != null) {
+                    totalCost = totalCost.add(cost.amount());
+                }
+            }
+        }
+        return new RunStateCounts(active, waiting, unknown, totalCost);
+    }
+
     /** Counts actively running executions across all durable sessions. */
     public int activeRunCount() {
         ensureOpen();
@@ -585,6 +630,13 @@ public final class DemoRuntimeManager implements AutoCloseable {
             currentRuntime().deleteSession(key);
             backendTools.clearSessionDrills(key);
             auditMiddleware.clearSession(key);
+            sessionCommandLocks.remove(key);
+            synchronized (commandIdempotencyCache) {
+                commandIdempotencyCache.keySet().removeIf(entryKey -> key.equals(entryKey.sessionKey()));
+            }
+            synchronized (effectiveOutputStrategies) {
+                effectiveOutputStrategies.keySet().removeIf(runKey -> key.equals(runKey.sessionKey()));
+            }
         }
     }
 
@@ -623,6 +675,42 @@ public final class DemoRuntimeManager implements AutoCloseable {
             ThinkingLevel thinkingLevel,
             boolean drillOutcomeUnknown,
             DemoOperatorContext operator) {
+        return startOrEnqueueRun(
+                sessionId,
+                text,
+                attachments,
+                profileId,
+                outputContractId,
+                operationKey,
+                mode,
+                temperature,
+                maxTokens,
+                thinkingLevel,
+                drillOutcomeUnknown,
+                null,
+                null,
+                operator);
+    }
+
+    /**
+     * Starts a run with explicit {@code outputMode} ({@code PROFILE_DEFAULT}, {@code NONE}, or
+     * {@code CONTRACT}) and optional {@code outputStrategy} override.
+     */
+    public RunSubmissionResult startOrEnqueueRun(
+            String sessionId,
+            String text,
+            List<AttachmentContent> attachments,
+            String profileId,
+            String outputContractId,
+            String operationKey,
+            String mode,
+            Double temperature,
+            Integer maxTokens,
+            ThinkingLevel thinkingLevel,
+            boolean drillOutcomeUnknown,
+            String outputMode,
+            String outputStrategy,
+            DemoOperatorContext operator) {
         Objects.requireNonNull(operator, "operator");
         String id = requireId(sessionId, "sessionId");
         String normalizedMode = mode == null || mode.isBlank()
@@ -655,23 +743,18 @@ public final class DemoRuntimeManager implements AutoCloseable {
         // admission outside lifecycleLock so hot-swaps and shutdown can never deadlock on permits.
         Generation generation = acquireStartGeneration();
         try {
+            if (drillOutcomeUnknown && !generation.snapshot().config().isDemo()) {
+                throw JaException.invalidArgument(
+                        "drillOutcomeUnknown is only allowed in DEMO mode");
+            }
             AgentRuntime runtime = generation.runtime();
             String resolvedProfileId = profileId == null || profileId.isBlank()
                     ? runtime.defaultProfileId()
                     : profileId.trim();
-            if (runtime.findProfile(resolvedProfileId).isEmpty()) {
-                throw JaException.invalidArgument("Unknown profileId: " + resolvedProfileId);
-            }
-            String explicitContractId = outputContractId == null || outputContractId.isBlank()
-                    ? null
-                    : outputContractId.trim();
-            OutputContract<?> contract = null;
-            if (explicitContractId != null) {
-                contract = DemoOutputContracts.find(explicitContractId)
-                        .orElseThrow(() -> JaException.invalidArgument(
-                                "Unsupported outputContractId: " + explicitContractId))
-                        .contract();
-            }
+            RunProfile profile = runtime.findProfile(resolvedProfileId)
+                    .orElseThrow(() -> JaException.invalidArgument("Unknown profileId: " + resolvedProfileId));
+            ResolvedOutputPolicy outputPolicy = resolveOutputPolicy(
+                    profile, outputContractId, outputMode, outputStrategy);
 
             AttachmentPolicy policy = runtime.attachmentPolicy();
             List<ContentBlock> blocks = new ArrayList<>(incoming.size() + 1);
@@ -697,16 +780,116 @@ public final class DemoRuntimeManager implements AutoCloseable {
                     .maxTokens(maxTokens)
                     .thinkingLevel(thinkingLevel)
                     .build();
+            RunSubmissionResult submission;
             if (drillOutcomeUnknown) {
                 // Arm only when no active run exists; resolved right after start using actual RunKey.
-                return startRunWithDrill(session, message, resolvedProfileId, options, contract, opKey);
+                submission = startRunWithDrill(
+                        session, message, resolvedProfileId, options,
+                        outputPolicy.contract(), outputPolicy.useProfileDefaults(), opKey);
+            } else {
+                AgentRun<?> run = startTypedRun(
+                        session, message, resolvedProfileId, options,
+                        outputPolicy.contract(), outputPolicy.useProfileDefaults(), opKey);
+                StoredRun stored = store.findRun(run.runKey())
+                        .orElseThrow(() -> new IllegalStateException("Started run missing from store"));
+                submission = new RunSubmissionResult(stored, run.state().name(), opKey);
             }
-            AgentRun<?> run = startTypedRun(session, message, resolvedProfileId, options, contract, opKey);
-            StoredRun stored = store.findRun(run.runKey())
-                    .orElseThrow(() -> new IllegalStateException("Started run missing from store"));
-            return new RunSubmissionResult(stored, run.state().name(), opKey);
+            if (outputPolicy.effectiveStrategyName() != null) {
+                effectiveOutputStrategies.put(
+                        submission.run().key(), outputPolicy.effectiveStrategyName());
+            }
+            return submission;
         } finally {
             inFlightStarts.decrementAndGet();
+        }
+    }
+
+    /**
+     * Resolves explicit {@code outputMode} ({@code PROFILE_DEFAULT}, {@code NONE}, {@code CONTRACT})
+     * and optional {@code outputStrategy} without conflating omitted contract with free text.
+     */
+    private static ResolvedOutputPolicy resolveOutputPolicy(
+            RunProfile profile,
+            String outputContractId,
+            String outputMode,
+            String outputStrategy) {
+        String explicitContractId = outputContractId == null || outputContractId.isBlank()
+                ? null
+                : outputContractId.trim();
+        OutputStrategyMode requestedStrategy = parseOutputStrategy(outputStrategy);
+        String resolvedMode;
+        if (outputMode == null || outputMode.isBlank()) {
+            resolvedMode = explicitContractId != null ? "CONTRACT" : "PROFILE_DEFAULT";
+        } else {
+            resolvedMode = outputMode.trim().toUpperCase(Locale.ROOT);
+        }
+        return switch (resolvedMode) {
+            case "NONE" -> {
+                if (explicitContractId != null) {
+                    throw JaException.invalidArgument(
+                            "outputContractId cannot be specified when outputMode is NONE");
+                }
+                if (requestedStrategy != null) {
+                    throw JaException.invalidArgument(
+                            "outputStrategy cannot be specified when outputMode is NONE");
+                }
+                yield new ResolvedOutputPolicy(null, false, null);
+            }
+            case "CONTRACT" -> {
+                if (explicitContractId == null) {
+                    throw JaException.invalidArgument(
+                            "outputContractId is required when outputMode is CONTRACT");
+                }
+                OutputContract<?> base = DemoOutputContracts.find(explicitContractId)
+                        .orElseThrow(() -> JaException.invalidArgument(
+                                "Unsupported outputContractId: " + explicitContractId))
+                        .contract();
+                OutputContract<?> effective = requestedStrategy != null
+                        ? base.withStrategy(requestedStrategy)
+                        : base;
+                yield new ResolvedOutputPolicy(effective, false, effective.strategy().name());
+            }
+            case "PROFILE_DEFAULT" -> {
+                if (explicitContractId != null) {
+                    throw JaException.invalidArgument(
+                            "outputContractId cannot be specified when outputMode is PROFILE_DEFAULT");
+                }
+                String defaultContractId = profile.defaultOutputContractId();
+                if (requestedStrategy == null) {
+                    String effectiveStrategy = defaultContractId == null
+                            ? null
+                            : DemoOutputContracts.find(defaultContractId)
+                                    .map(reg -> reg.contract().strategy().name())
+                                    .orElse(null);
+                    yield new ResolvedOutputPolicy(null, true, effectiveStrategy);
+                }
+                if (defaultContractId == null) {
+                    throw JaException.invalidArgument(
+                            "outputStrategy requires an active output contract for profile: " + profile.id());
+                }
+                OutputContract<?> base = DemoOutputContracts.find(defaultContractId)
+                        .orElseThrow(() -> JaException.invalidArgument(
+                                "Default output contract is not registered: " + defaultContractId))
+                        .contract();
+                OutputContract<?> effective = base.withStrategy(requestedStrategy);
+                yield new ResolvedOutputPolicy(effective, false, effective.strategy().name());
+            }
+            default -> throw JaException.invalidArgument(
+                    "Invalid outputMode: " + outputMode + " (expected PROFILE_DEFAULT, NONE, or CONTRACT)");
+        };
+    }
+
+    /** Parses an optional {@link OutputStrategyMode}, rejecting unknown values loudly. */
+    private static OutputStrategyMode parseOutputStrategy(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return OutputStrategyMode.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw JaException.invalidArgument(
+                    "Invalid outputStrategy: " + raw
+                            + " (expected AUTO, NATIVE_JSON_SCHEMA, or TOOL_FALLBACK)");
         }
     }
 
@@ -738,12 +921,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String profileId,
             RunOptions options,
             OutputContract<?> contract,
+            boolean useProfileDefaults,
             String operationKey) {
         SessionKey sessionKey = session.key();
         // Do not arm a pending session drill while another run or drill start is active in this session.
         if (store.listRuns(sessionKey).stream().anyMatch(existing -> !existing.state().isTerminal())
                 || !inFlightDrillArms.add(sessionKey)) {
-            AgentRun<?> run = startTypedRun(session, message, profileId, options, contract, operationKey);
+            AgentRun<?> run = startTypedRun(
+                    session, message, profileId, options, contract, useProfileDefaults, operationKey);
             StoredRun stored = store.findRun(run.runKey())
                     .orElseThrow(() -> new IllegalStateException("Started run missing from store"));
             return new RunSubmissionResult(stored, run.state().name(), operationKey);
@@ -751,7 +936,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
         backendTools.armOutcomeUnknownDrillForSession(sessionKey);
         AgentRun<?> run;
         try {
-            run = startTypedRun(session, message, profileId, options, contract, operationKey);
+            run = startTypedRun(
+                    session, message, profileId, options, contract, useProfileDefaults, operationKey);
         } catch (Throwable error) {
             backendTools.clearOutcomeUnknownDrillForSession(sessionKey);
             throw error;
@@ -770,9 +956,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Starts a run using {@link AgentSession#startWithProfileDefaults(ProfileRunRequest)} when no
-     * explicit contract override is supplied, preserving the profile's default contract fingerprint
-     * without unsafe generic casts.
+     * Starts a run via {@link AgentSession#startWithProfileDefaults(ProfileRunRequest)} only when
+     * {@code useProfileDefaults} is true; explicit {@code NONE} free-text runs pass {@code output = null}
+     * directly to {@link AgentSession#start(RunRequest)} so they never inherit the profile contract.
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static AgentRun<?> startTypedRun(
@@ -781,8 +967,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String profileId,
             RunOptions options,
             OutputContract<?> contract,
+            boolean useProfileDefaults,
             String operationKey) {
-        if (contract == null) {
+        if (useProfileDefaults && contract == null) {
             ProfileRunRequest request = new ProfileRunRequest(message, operationKey, profileId, options);
             return session.startWithProfileDefaults(request);
         }
@@ -803,16 +990,23 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return store.highWatermark(runKey);
     }
 
-    /** Returns the currently open or ready suspension batch for an owned run. */
-    public Optional<SuspensionBatch> openSuspension(
-            String sessionId, String runId, DemoOperatorContext operator) {
-        StoredRun run = requireRun(sessionId, runId, operator);
+    /** Returns the currently open or ready suspension batch for an already-loaded run. */
+    public Optional<SuspensionBatch> openSuspension(StoredRun run) {
+        Objects.requireNonNull(run, "run");
         return store.findOpen(run.key());
     }
 
-    /** Finds the latest open suspension batch across all runs in a session, if any. */
-    public Optional<SuspensionBatch> openSuspensionForSession(SessionKey sessionKey) {
-        List<StoredRun> runs = store.listRuns(sessionKey);
+    /** Returns the currently open or ready suspension batch for an owned run. */
+    public Optional<SuspensionBatch> openSuspension(
+            String sessionId, String runId, DemoOperatorContext operator) {
+        return openSuspension(requireRun(sessionId, runId, operator));
+    }
+
+    /** Finds the latest open suspension batch across an already-loaded run list. */
+    public Optional<SuspensionBatch> openSuspensionForRuns(List<StoredRun> runs) {
+        if (runs == null || runs.isEmpty()) {
+            return Optional.empty();
+        }
         for (int index = runs.size() - 1; index >= 0; index--) {
             Optional<SuspensionBatch> open = store.findOpen(runs.get(index).key());
             if (open.isPresent()) {
@@ -820,6 +1014,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
             }
         }
         return Optional.empty();
+    }
+
+    /** Finds the latest open suspension batch across all runs in a session, if any. */
+    public Optional<SuspensionBatch> openSuspensionForSession(SessionKey sessionKey) {
+        return openSuspensionForRuns(store.listRuns(sessionKey));
     }
 
     /** Dispatches {@code STEER}, {@code FOLLOW_UP}, or {@code CANCEL} without an explicit operation key. */
@@ -853,29 +1052,57 @@ public final class DemoRuntimeManager implements AutoCloseable {
         AgentSession session = session(stored.sessionKey());
         String normalizedType = requireText(type, "type", 32).toUpperCase(Locale.ROOT);
         switch (normalizedType) {
-            case "STEER" -> {
-                session.steer(UserMessage.text(requireText(text, "text", 20_000)));
-                StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
-                return new RunCommandResult(
-                        refreshed.sessionId(),
-                        refreshed.runId(),
-                        normalizedType,
-                        true,
-                        refreshed.state().name(),
-                        null,
-                        null);
-            }
-            case "FOLLOW_UP" -> {
-                session.followUp(UserMessage.text(requireText(text, "text", 20_000)));
-                StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
-                return new RunCommandResult(
-                        refreshed.sessionId(),
-                        refreshed.runId(),
-                        normalizedType,
-                        true,
-                        refreshed.state().name(),
-                        null,
-                        null);
+            case "STEER", "FOLLOW_UP" -> {
+                String commandText = requireText(text, "text", 20_000);
+                String opKey = normalizeOperationKey(operationKey);
+                Object guard = sessionCommandLocks.computeIfAbsent(
+                        stored.sessionKey(), ignored -> new Object());
+                synchronized (guard) {
+                    CommandIdempotencyKey idempotencyKey = opKey == null
+                            ? null
+                            : new CommandIdempotencyKey(stored.sessionKey(), stored.runId(), normalizedType, opKey);
+                    String fingerprint = idempotencyKey == null ? null : sha256Hex(commandText);
+                    if (idempotencyKey != null) {
+                        CommandIdempotencyEntry existing = commandIdempotencyCache.get(idempotencyKey);
+                        if (existing != null) {
+                            if (!existing.textFingerprint().equals(fingerprint)) {
+                                throw new SessionConflictException(
+                                        stored.sessionId(),
+                                        "Operation key '" + opKey
+                                                + "' was already used with different " + normalizedType + " text");
+                            }
+                            return existing.result();
+                        }
+                    }
+                    StoredRun latest = store.findRun(stored.key()).orElse(stored);
+                    SessionSnapshot snapshot = store.find(stored.sessionKey())
+                            .orElseThrow(() -> new DemoNotFoundException("Session not found: " + stored.sessionId()));
+                    if (latest.state().isTerminal() || !stored.runId().equals(snapshot.activeRunId())) {
+                        throw new SessionConflictException(
+                                stored.sessionId(),
+                                "Run '" + stored.runId() + "' is no longer the active run for session '"
+                                        + stored.sessionId() + "'");
+                    }
+                    if ("STEER".equals(normalizedType)) {
+                        session.steer(UserMessage.text(commandText));
+                    } else {
+                        session.followUp(UserMessage.text(commandText));
+                    }
+                    StoredRun refreshed = store.findRun(stored.key()).orElse(latest);
+                    RunCommandResult result = new RunCommandResult(
+                            refreshed.sessionId(),
+                            refreshed.runId(),
+                            normalizedType,
+                            true,
+                            refreshed.state().name(),
+                            null,
+                            null);
+                    if (idempotencyKey != null) {
+                        commandIdempotencyCache.put(
+                                idempotencyKey, new CommandIdempotencyEntry(fingerprint, result));
+                    }
+                    return result;
+                }
             }
             case "CANCEL" -> {
                 String cancelReason = reason == null || reason.isBlank()
@@ -972,21 +1199,86 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return session.submitSuspension(runId, batch.batchId(), submission);
     }
 
+    /** Lists all child runs belonging to an already-loaded parent run. */
+    public List<StoredRun> listChildren(StoredRun parent) {
+        Objects.requireNonNull(parent, "parent");
+        return store.findChildren(parent.key());
+    }
+
     /** Lists all child runs belonging to an owned parent run. */
     public List<StoredRun> listChildren(
             String sessionId, String runId, DemoOperatorContext operator) {
-        StoredRun parent = requireRun(sessionId, runId, operator);
-        return store.findChildren(parent.key());
+        return listChildren(requireRun(sessionId, runId, operator));
+    }
+
+    /** Lists all child runs spawned under an already-loaded list of session runs. */
+    public List<StoredRun> listSessionChildren(List<StoredRun> sessionRuns) {
+        if (sessionRuns == null || sessionRuns.isEmpty()) {
+            return List.of();
+        }
+        List<StoredRun> children = new ArrayList<>();
+        for (StoredRun run : sessionRuns) {
+            children.addAll(store.findChildren(run.key()));
+        }
+        return List.copyOf(children);
     }
 
     /** Lists all child runs spawned under any run in an owned session. */
     public List<StoredRun> listSessionChildren(String sessionId, DemoOperatorContext operator) {
         AgentSession session = session(sessionId, operator);
-        List<StoredRun> children = new ArrayList<>();
-        for (StoredRun run : store.listRuns(session.key())) {
-            children.addAll(store.findChildren(run.key()));
+        return listSessionChildren(store.listRuns(session.key()));
+    }
+
+    /**
+     * Resolves both meaningful task-derived titles and fallback plain-text summaries for child runs
+     * while reading each child session tree at most once.
+     */
+    public Map<String, ChildProjection> childRunProjections(List<StoredRun> children) {
+        if (children == null || children.isEmpty()) {
+            return Map.of();
         }
-        return List.copyOf(children);
+        Map<String, ChildProjection> result = new LinkedHashMap<>();
+        for (StoredRun child : children) {
+            result.put(child.runId(), childRunProjection(child));
+        }
+        return result;
+    }
+
+    /** Resolves title and fallback summary for one child run from a single tree read. */
+    public ChildProjection childRunProjection(StoredRun child) {
+        if (child == null) {
+            return new ChildProjection(null, null);
+        }
+        boolean needsSummary = child.terminalResultJson() == null
+                || child.terminalResultJson().fields().isEmpty();
+        String finalEntryId = needsSummary ? child.finalEntryId() : null;
+        String title = null;
+        String summary = null;
+        try {
+            SessionTree tree = store.readTree(child.sessionKey());
+            for (io.github.kongweiguang.ja.agent.session.SessionEntry entry : tree.activePath()) {
+                if (isUserMessageEntry(entry)) {
+                    String raw = extractEntryText(entry);
+                    if (!raw.isBlank()) {
+                        title = normalizeChildTitle(raw);
+                        break;
+                    }
+                }
+            }
+            if (finalEntryId != null && !finalEntryId.isBlank()) {
+                summary = tree.findEntry(finalEntryId)
+                        .map(DemoRuntimeManager::extractEntryText)
+                        .filter(text -> !text.isBlank())
+                        .orElse(null);
+            }
+        } catch (RuntimeException error) {
+            LOGGER.debug("Unable to read child tree {} for run {}: {}",
+                    child.sessionId(), child.runId(), error.getClass().getSimpleName());
+        }
+        if (title == null || title.isBlank()) {
+            title = profileDisplayName(child.profile().profileId());
+        }
+        return new ChildProjection(title, summary);
     }
 
     /**
@@ -998,12 +1290,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
             return Map.of();
         }
         Map<String, String> summaries = new LinkedHashMap<>();
-        for (StoredRun child : children) {
-            String summary = childRunSummary(child);
-            if (summary != null) {
-                summaries.put(child.runId(), summary);
+        childRunProjections(children).forEach((runId, projection) -> {
+            if (projection.summary() != null) {
+                summaries.put(runId, projection.summary());
             }
-        }
+        });
         return summaries;
     }
 
@@ -1012,26 +1303,53 @@ public final class DemoRuntimeManager implements AutoCloseable {
      * finalEntryId} entry without failing projection when a child session is absent.
      */
     public String childRunSummary(StoredRun child) {
-        if (child == null) {
-            return null;
+        return childRunProjection(child).summary();
+    }
+
+    /** Resolves effective strategy and persisted checkpoint correction attempts for one run. */
+    public StructuredOutputMeta structuredOutputMetadata(StoredRun stored) {
+        if (stored == null || stored.outputContractId() == null) {
+            return new StructuredOutputMeta(null, 0);
         }
-        if (child.terminalResultJson() != null && !child.terminalResultJson().fields().isEmpty()) {
-            return null;
+        String recordedStrategy = effectiveOutputStrategies.get(stored.key());
+        String strategy = recordedStrategy != null
+                ? recordedStrategy
+                : DemoOutputContracts.find(stored.outputContractId())
+                        .map(reg -> reg.contract().strategy().name())
+                        .orElse("AUTO");
+        int correctionAttempts = store.findCheckpoint(stored.key())
+                .map(checkpoint -> checkpoint.output().correctionAttempts())
+                .orElse(0);
+        return new StructuredOutputMeta(strategy, correctionAttempts);
+    }
+
+    /** Returns the human-readable display name for a registered profile ID. */
+    private String profileDisplayName(String profileId) {
+        if (profileId == null || profileId.isBlank()) {
+            return "子任务";
         }
-        String finalEntryId = child.finalEntryId();
-        if (finalEntryId == null || finalEntryId.isBlank()) {
-            return null;
+        return currentRuntime().findProfile(profileId)
+                .map(RunProfile::displayName)
+                .orElse(profileId);
+    }
+
+    /** Returns whether a session entry represents a user prompt message. */
+    private static boolean isUserMessageEntry(
+            io.github.kongweiguang.ja.agent.session.SessionEntry entry) {
+        return entry != null
+                && entry.type() == EntryType.MESSAGE
+                && entry.payload() instanceof JsonObject payload
+                && ("user".equals(payload.getString("type"))
+                        || "user".equals(payload.getString("role")));
+    }
+
+    /** Collapses whitespace and bounds a child task prompt into a concise card title. */
+    private static String normalizeChildTitle(String raw) {
+        String singleLine = raw.replaceAll("\\s+", " ").strip();
+        if (singleLine.codePointCount(0, singleLine.length()) <= MAX_CHILD_TITLE_CODE_POINTS) {
+            return singleLine;
         }
-        try {
-            return store.readTree(child.sessionKey()).findEntry(finalEntryId)
-                    .map(DemoRuntimeManager::extractEntryText)
-                    .filter(text -> !text.isBlank())
-                    .orElse(null);
-        } catch (RuntimeException error) {
-            LOGGER.debug("Unable to read child finalEntryId {} for run {}: {}",
-                    finalEntryId, child.runId(), error.getClass().getSimpleName());
-            return null;
-        }
+        return singleLine.substring(0, singleLine.offsetByCodePoints(0, MAX_CHILD_TITLE_CODE_POINTS)) + "…";
     }
 
     /** Returns visible text stored inside a session message entry payload. */
@@ -1098,7 +1416,31 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return Optional.empty();
     }
 
-    /** Spawns one isolated child run with an optional registered role profile. */
+    /** Resolves the profile inherited when spawning a child without an explicit {@code profileId}. */
+    public String defaultChildProfileId(List<StoredRun> runs, String eligibleParentRunId) {
+        if (eligibleParentRunId != null && runs != null) {
+            for (StoredRun run : runs) {
+                if (eligibleParentRunId.equals(run.runId())) {
+                    return run.profile().profileId();
+                }
+            }
+        }
+        return currentRuntime().defaultProfileId();
+    }
+
+    /** Returns the user-facing reason child delegation is unavailable, or {@code null} if allowed. */
+    public String childDelegationDisabledReason(List<StoredRun> runs, String eligibleParentRunId) {
+        if (eligibleParentRunId != null) {
+            return null;
+        }
+        if (runs == null || runs.isEmpty()) {
+            return "当前会话尚未开始运行，请先发起一轮对话后再委派子任务";
+        }
+        return childSpawnEligibilityError(runs.getLast())
+                .orElse("当前没有可委派子任务的父运行");
+    }
+
+    /** Spawns one isolated child run, inheriting the parent run's profile when {@code profileId} is omitted. */
     public StoredRun spawnChild(
             String sessionId,
             String parentRunId,
@@ -1114,8 +1456,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
         });
         AgentSession session = session(parent.sessionKey());
         String resolvedProfile = profileId == null || profileId.isBlank()
-                ? RISK_REVIEWER_PROFILE_ID
+                ? parent.profile().profileId()
                 : profileId.trim();
+        if (currentRuntime().findProfile(resolvedProfile).isEmpty()) {
+            throw JaException.invalidArgument("Unknown profileId: " + resolvedProfile);
+        }
         OutputContract<?> contract = null;
         if (outputContractId != null && !outputContractId.isBlank()) {
             contract = DemoOutputContracts.find(outputContractId.trim())
@@ -1161,16 +1506,26 @@ public final class DemoRuntimeManager implements AutoCloseable {
         StoredRun parent = requireRun(sessionId, parentRunId, operator);
         AgentSession session = session(parent.sessionKey());
         List<StoredRun> knownChildren = store.findChildren(parent.key());
-        List<RunKey> targetKeys = new ArrayList<>();
+        Set<RunKey> targetKeys = new LinkedHashSet<>();
         if (childRunIds == null || childRunIds.isEmpty()) {
             knownChildren.forEach(child -> targetKeys.add(child.key()));
         } else {
+            Map<String, StoredRun> knownById = new LinkedHashMap<>();
+            for (StoredRun child : knownChildren) {
+                knownById.put(child.runId(), child);
+            }
             for (String childId : childRunIds) {
-                knownChildren.stream()
-                        .filter(child -> child.runId().equals(childId))
-                        .findFirst()
-                        .map(StoredRun::key)
-                        .ifPresent(targetKeys::add);
+                if (childId == null || childId.isBlank()) {
+                    throw JaException.invalidArgument("childRunId cannot be blank");
+                }
+                String normalizedChildId = childId.trim();
+                StoredRun match = knownById.get(normalizedChildId);
+                if (match == null) {
+                    throw JaException.invalidArgument(
+                            "Child run '" + normalizedChildId
+                                    + "' does not exist under parent run '" + parentRunId + "'");
+                }
+                targetKeys.add(match.key());
             }
         }
         int boundedSeconds = Math.max(1, Math.min(timeoutSeconds <= 0 ? 15 : timeoutSeconds, 120));
@@ -1178,7 +1533,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
             return new ChildWaitResult(List.of(), false);
         }
         return session.waitForChildren(
-                parentRunId, targetKeys, requireAll, Duration.ofSeconds(boundedSeconds));
+                parentRunId, List.copyOf(targetKeys), requireAll, Duration.ofSeconds(boundedSeconds));
     }
 
     /**
@@ -1230,10 +1585,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return RunState.CANCEL_REQUESTED;
     }
 
-    /** Lists all {@code OUTCOME_UNKNOWN} intents for an owned run paired with real ledger vouchers. */
-    public List<UnknownOutcomeDetail> listUnknownOutcomes(
-            String sessionId, String runId, DemoOperatorContext operator) {
-        StoredRun stored = requireRun(sessionId, runId, operator);
+    /** Lists all {@code OUTCOME_UNKNOWN} intents for an already-loaded run paired with ledger vouchers. */
+    public List<UnknownOutcomeDetail> listUnknownOutcomes(StoredRun stored) {
+        Objects.requireNonNull(stored, "stored");
         List<UnknownOutcomeDetail> details = new ArrayList<>();
         for (ToolIntent intent : store.findAllIntents(stored.key())) {
             if (intent.state() != ToolIntentState.OUTCOME_UNKNOWN) {
@@ -1249,6 +1603,12 @@ public final class DemoRuntimeManager implements AutoCloseable {
             details.add(new UnknownOutcomeDetail(intent, stored.revision(), ledgerRecord, hint));
         }
         return List.copyOf(details);
+    }
+
+    /** Lists all {@code OUTCOME_UNKNOWN} intents for an owned run paired with real ledger vouchers. */
+    public List<UnknownOutcomeDetail> listUnknownOutcomes(
+            String sessionId, String runId, DemoOperatorContext operator) {
+        return listUnknownOutcomes(requireRun(sessionId, runId, operator));
     }
 
     /**
@@ -1451,6 +1811,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 Map.of(),
                 Set.of("refund_order"));
         SubRunPolicy subRunPolicy = new SubRunPolicy(2, 4, false, Set.of());
+        ToolExecutionPolicy toolExecutionPolicy = toolExecutionPolicy(config);
 
         AgentRuntime.Builder builder = AgentRuntime.builder()
                 .model(primaryModel)
@@ -1476,9 +1837,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .costEstimator(DEMO_COST_ESTIMATOR)
                 .costPolicy(CostPolicy.REQUIRE_PRICING)
                 .autoRecovery(true)
-                .profile(orderAssistantProfile(primaryModel, config.thinkingLevel()))
-                .profile(riskReviewerProfile(primaryModel))
-                .profile(generalAssistantProfile(primaryModel, config.thinkingLevel()))
+                .profile(orderAssistantProfile(primaryModel, config.thinkingLevel(), toolExecutionPolicy))
+                .profile(riskReviewerProfile(primaryModel, toolExecutionPolicy))
+                .profile(generalAssistantProfile(primaryModel, config.thinkingLevel(), toolExecutionPolicy))
                 .defaultProfile(ORDER_ASSISTANT_PROFILE_ID);
 
         toolScanner.scan(applicationContext);
@@ -1523,8 +1884,18 @@ public final class DemoRuntimeManager implements AutoCloseable {
         });
     }
 
+    /** Builds the effective {@link ToolExecutionPolicy} honoring {@link RuntimeConfig#toolExecutionMode()}. */
+    private static ToolExecutionPolicy toolExecutionPolicy(RuntimeConfig config) {
+        ToolExecutionPolicy defaults = ToolExecutionPolicy.defaults();
+        ToolExecutionMode mode = config.toolExecutionMode();
+        int maxConcurrent = mode == ToolExecutionMode.SEQUENTIAL ? 1 : defaults.maxConcurrent();
+        return new ToolExecutionPolicy(
+                defaults.timeout(), mode, maxConcurrent, defaults.maxReplayAttempts());
+    }
+
     /** Builds the flagship {@code order-assistant} profile. */
-    private static RunProfile orderAssistantProfile(ModelRef defaultModel, ThinkingLevel thinkingLevel) {
+    private static RunProfile orderAssistantProfile(
+            ModelRef defaultModel, ThinkingLevel thinkingLevel, ToolExecutionPolicy toolExecutionPolicy) {
         return RunProfile.builder(ORDER_ASSISTANT_PROFILE_ID, defaultModel)
                 .displayName("订单助手")
                 .description("旗舰订单退款分析助手：支持查单、库存核验、交互补全、风险子任务审核与审批退款")
@@ -1538,6 +1909,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         .maxActiveDuration(Duration.ofMinutes(5))
                         .maxCost(new MoneyAmount(new BigDecimal("5.00"), "USD"))
                         .build())
+                .toolExecutionPolicy(toolExecutionPolicy)
                 .thinkingLevel(thinkingLevel)
                 .subRunPolicy(new SubRunPolicy(2, 4, false, RISK_REVIEWER_TOOLS))
                 .defaultOutputContractId(DemoOutputContracts.ORDER_ANALYSIS_ID)
@@ -1545,7 +1917,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /** Builds the read-only {@code risk-reviewer} child reviewer profile. */
-    private static RunProfile riskReviewerProfile(ModelRef defaultModel) {
+    private static RunProfile riskReviewerProfile(
+            ModelRef defaultModel, ToolExecutionPolicy toolExecutionPolicy) {
         return RunProfile.builder(RISK_REVIEWER_PROFILE_ID, defaultModel)
                 .displayName("风险审核员")
                 .description("只读子任务审核角色：仅允许查询订单、核验库存与安全计算")
@@ -1559,13 +1932,15 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         .maxActiveDuration(Duration.ofMinutes(2))
                         .maxCost(new MoneyAmount(new BigDecimal("1.00"), "USD"))
                         .build())
+                .toolExecutionPolicy(toolExecutionPolicy)
                 .thinkingLevel(ThinkingLevel.LOW)
                 .subRunPolicy(SubRunPolicy.disabled())
                 .build();
     }
 
     /** Builds the general-purpose {@code general-assistant} profile. */
-    private static RunProfile generalAssistantProfile(ModelRef defaultModel, ThinkingLevel thinkingLevel) {
+    private static RunProfile generalAssistantProfile(
+            ModelRef defaultModel, ThinkingLevel thinkingLevel, ToolExecutionPolicy toolExecutionPolicy) {
         return RunProfile.builder(GENERAL_ASSISTANT_PROFILE_ID, defaultModel)
                 .displayName("通用助手")
                 .description("通用 Java 21 后端助手：支持计算、知识检索、诊断长任务、技能加载与交互提问")
@@ -1579,6 +1954,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         .maxActiveDuration(Duration.ofMinutes(5))
                         .maxCost(new MoneyAmount(new BigDecimal("5.00"), "USD"))
                         .build())
+                .toolExecutionPolicy(toolExecutionPolicy)
                 .thinkingLevel(thinkingLevel)
                 .subRunPolicy(new SubRunPolicy(2, 4, false, Set.of()))
                 .build();
@@ -1743,6 +2119,53 @@ public final class DemoRuntimeManager implements AutoCloseable {
             RuntimeConfig config,
             int activeMessageCount,
             int compactedMessageCount) {
+    }
+
+    /** Returns a bounded access-ordered LRU map wrapped for thread-safe lookups and updates. */
+    private static <K, V> Map<K, V> boundedLruMap(int maxEntries) {
+        return Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+                return size() > maxEntries;
+            }
+        });
+    }
+
+    /** Computes a deterministic SHA-256 hex digest for command payload fingerprinting. */
+    private static String sha256Hex(String value) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 is unavailable", error);
+        }
+    }
+
+    /** Single-pass aggregate of run states and estimated monetary cost across all stored runs. */
+    public record RunStateCounts(
+            int activeRuns, int waitingRuns, int unknownOutcomeRuns, BigDecimal totalEstimatedCost) {
+    }
+
+    /** Combined child title and fallback plain-text summary read from one child tree lookup. */
+    public record ChildProjection(String title, String summary) {
+    }
+
+    /** Effective structured-output strategy and checkpoint-persisted correction attempt count. */
+    public record StructuredOutputMeta(String strategyUsed, int correctionAttempts) {
+    }
+
+    /** Resolved contract/profile-defaults/free-text execution policy for one run admission. */
+    private record ResolvedOutputPolicy(
+            OutputContract<?> contract, boolean useProfileDefaults, String effectiveStrategyName) {
+    }
+
+    /** Idempotency key scoping {@code STEER} and {@code FOLLOW_UP} retries cleanly. */
+    private record CommandIdempotencyKey(
+            SessionKey sessionKey, String runId, String commandType, String operationKey) {
+    }
+
+    /** Cached response bound to the exact SHA-256 fingerprint of the original command text. */
+    private record CommandIdempotencyEntry(String textFingerprint, RunCommandResult result) {
     }
 
     /** Immutable generation pairing config snapshot and live runtime. */

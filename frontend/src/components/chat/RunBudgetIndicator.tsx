@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { Gauge, TriangleAlert, X } from 'lucide-react';
 import type { RunBudgetView } from '../../types';
 import {
@@ -11,6 +11,7 @@ import {
   runBudgetTone,
 } from '../../lib/runBudget';
 import { cn } from '../../lib/utils';
+import { Popover } from '../ui/Popover';
 
 export interface RunBudgetIndicatorProps {
   budget: RunBudgetView | null;
@@ -79,29 +80,8 @@ function BudgetRow({ label, usedText, limitText, remainingText, ratio, barClass 
  */
 export function RunBudgetIndicator({ budget, placement = 'header', className }: RunBudgetIndicatorProps) {
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelId = useId();
-
-  useEffect(() => {
-    if (!open) return;
-    const handleOutside = (event: Event): void => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      setOpen(false);
-      triggerRef.current?.focus();
-    };
-    document.addEventListener('pointerdown', handleOutside, true);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', handleOutside, true);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
 
   if (!budget) return null;
 
@@ -115,12 +95,8 @@ export function RunBudgetIndicator({ budget, placement = 'header', className }: 
   const remainSeconds = remainingBudget(budget.elapsedMillis / 1_000, budget.maxWallTimeSeconds);
   const remainCost = remainingBudget(budget.estimatedCostAmount, budget.maxCostAmount);
 
-  const popoverPosition = placement === 'header'
-    ? 'top-full right-0 mt-2'
-    : 'bottom-full right-0 mb-2';
-
   return (
-    <div ref={rootRef} className={cn('relative inline-flex shrink-0', className)}>
+    <div className={cn('relative inline-flex shrink-0', className)}>
       <button
         ref={triggerRef}
         type="button"
@@ -139,17 +115,18 @@ export function RunBudgetIndicator({ budget, placement = 'header', className }: 
         <span className="truncate">{summary}</span>
       </button>
 
-      {open && (
-        <div
-          id={panelId}
-          role="dialog"
-          aria-label="运行预算详情"
-          className={cn(
-            'absolute z-50 w-[min(320px,calc(100vw-2rem))] animate-fade-slide rounded-2xl border border-line bg-surface p-4 shadow-float',
-            popoverPosition,
-          )}
-        >
-          <div className="flex items-start justify-between gap-2">
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        id={panelId}
+        role="dialog"
+        ariaLabel="运行预算详情"
+        preferredPlacement={placement === 'header' ? 'bottom' : 'top'}
+        align="end"
+        widthPx={320}
+      >
+        <div className="flex items-start justify-between gap-2">
             <div>
               <div className="flex items-center gap-1.5">
                 <h3 className="text-xs font-semibold text-ink">运行预算</h3>
@@ -232,13 +209,12 @@ export function RunBudgetIndicator({ budget, placement = 'header', className }: 
           </div>
 
           {budget.unknownUsagePresent && (
-            <div className="mt-2.5 flex items-start gap-1.5 rounded-xl bg-warning/[0.08] px-2.5 py-2 text-[10px] leading-4 text-warning">
+            <div className="mt-2.5 flex items-start gap-1.5 rounded-xl bg-warning/[0.08] px-2.5 py-2 text-[11px] leading-4 text-warning">
               <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
               <span>部分模型调用未返回真实计量，总 Token 与费用为下界估算。</span>
             </div>
           )}
-        </div>
-      )}
+      </Popover>
     </div>
   );
 }

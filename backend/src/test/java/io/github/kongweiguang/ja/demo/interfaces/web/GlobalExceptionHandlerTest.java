@@ -8,10 +8,12 @@ import java.time.Duration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 /**
  * Focused contract tests for provider-error HTTP mapping and ProblemDetail metadata.
@@ -84,5 +86,21 @@ class GlobalExceptionHandlerTest {
                 .containsEntry("errorCode", "C0409")
                 .containsEntry("retryable", false)
                 .containsEntry("requestId", "admission-unknown-1");
+    }
+
+    /** Verifies checked NoResourceFoundException maps cleanly to HTTP 404 ProblemDetail. */
+    @Test
+    void noResourceFoundExceptionMapsTo404ProblemDetail() {
+        MDC.put(RequestCorrelationFilter.MDC_KEY, "missing-resource-1");
+        ResponseEntity<ProblemDetail> response = handler.notFound(
+                new NoResourceFoundException(HttpMethod.GET, "/api/v1/does-not-exist"));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(response.getBody().getTitle()).isEqualTo("Not found");
+        assertThat(response.getBody().getProperties())
+                .containsEntry("code", "A0404")
+                .containsEntry("errorCode", "A0404")
+                .containsEntry("retryable", false)
+                .containsEntry("requestId", "missing-resource-1");
     }
 }

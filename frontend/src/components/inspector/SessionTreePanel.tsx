@@ -122,7 +122,7 @@ export function SessionTreePanel() {
    * branch switching and manual compaction are both blocked while a run is executing OR
    * suspended waiting for approval (SUSPENDED).
    */
-  const actionsBlocked = isRunning || isWaitingApproval;
+  const actionsBlocked = isRunning || isWaitingApproval || isCompacting;
 
   async function handleSelect(entryId: string): Promise<void> {
     if (entryId === tipEntryId) return;
@@ -151,7 +151,15 @@ export function SessionTreePanel() {
         <Button variant="soft" size="sm" className="mt-3 w-full" onClick={() => void handleCompact()} loading={isCompacting} disabled={!selectedSessionId || actionsBlocked || isCompacting}>
           {!isCompacting && <Archive className="h-3.5 w-3.5" />} {isCompacting ? '正在压缩…' : '手动压缩上下文'}
         </Button>
-        {actionsBlocked && <p className="mt-2 text-center text-[10px] text-warning">{isWaitingApproval ? '等待审批决策完成后可切换分支或压缩' : '运行结束后可切换分支或压缩'}</p>}
+        {actionsBlocked && (
+          <p className="mt-2 text-center text-[11px] text-warning">
+            {isCompacting
+              ? '上下文压缩中，完成后可切换分支'
+              : isWaitingApproval
+                ? '等待审批决策完成后可切换分支或压缩'
+                : '运行结束后可切换分支或压缩'}
+          </p>
+        )}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">

@@ -8,6 +8,8 @@ import { Modal } from '../ui/Modal';
 interface SpawnChildDialogProps {
   open: boolean;
   profiles?: ProfileSummary[];
+  /** Effective default child profile ID provided by the backend (if available). */
+  defaultProfileId?: string | null;
   onClose: () => void;
   /**
    * Creates the child run. Return `false` to signal a recoverable failure and keep the dialog
@@ -24,7 +26,7 @@ interface SpawnChildDialogProps {
 const textareaClass = 'w-full resize-y rounded-xl border border-line bg-surface px-3 py-2.5 text-[13px] leading-6 text-ink outline-none transition placeholder:text-faint focus:border-accent/45 focus:ring-2 focus:ring-accent/10 disabled:cursor-not-allowed disabled:opacity-60';
 
 /** Modal form for spawning a child run with role profile, prompt, optional summary, and context inheritance. */
-export function SpawnChildDialog({ open, profiles = [], onClose, onSubmit }: SpawnChildDialogProps) {
+export function SpawnChildDialog({ open, profiles = [], defaultProfileId, onClose, onSubmit }: SpawnChildDialogProps) {
   const [task, setTask] = useState('');
   const [summary, setSummary] = useState('');
   const [profileId, setProfileId] = useState<string>('');
@@ -55,6 +57,9 @@ export function SpawnChildDialog({ open, profiles = [], onClose, onSubmit }: Spa
   }, [open]);
 
   const trimmedTask = task.trim();
+  const defaultProfile = defaultProfileId
+    ? profiles.find((profile) => profile.id === defaultProfileId) ?? null
+    : null;
 
   function handleClose(): void {
     if (submitting) return;
@@ -131,7 +136,11 @@ export function SpawnChildDialog({ open, profiles = [], onClose, onSubmit }: Spa
               disabled={submitting}
               className="h-9 w-full rounded-xl border border-line bg-surface px-3 text-xs text-ink outline-none focus:border-accent/45 focus:ring-2 focus:ring-accent/15 disabled:opacity-60"
             >
-              <option value="">默认继承父配置</option>
+              <option value="">
+                {defaultProfile
+                  ? `默认：${defaultProfile.displayName}`
+                  : '默认（跟随当前父运行角色）'}
+              </option>
               {profiles.map((profile) => (
                 <option key={profile.id} value={profile.id}>
                   {profile.displayName}{profile.description ? ` — ${profile.description}` : ''}

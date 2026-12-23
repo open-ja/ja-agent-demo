@@ -199,7 +199,7 @@ public final class DemoApiModels {
             Instant updatedAt) {
     }
 
-    /** Active-path session detail with unified suspension and child projections. */
+    /** Active-path session detail with unified suspension, child, and delegation projections. */
     public record SessionDetail(
             String sessionId,
             String title,
@@ -214,7 +214,43 @@ public final class DemoApiModels {
             String streamEpoch,
             String latestRunId,
             String eligibleParentRunId,
-            boolean hasRuns) {
+            boolean hasRuns,
+            String defaultChildProfileId,
+            String childDelegationDisabledReason) {
+        /** Backward-compatible constructor omitting delegation metadata fields. */
+        public SessionDetail(
+                String sessionId,
+                String title,
+                long version,
+                String tipEntryId,
+                String activeRunId,
+                String suspendedRunId,
+                String runState,
+                SuspensionBatchView suspension,
+                List<MessageView> messages,
+                List<ChildRunView> children,
+                String streamEpoch,
+                String latestRunId,
+                String eligibleParentRunId,
+                boolean hasRuns) {
+            this(
+                    sessionId,
+                    title,
+                    version,
+                    tipEntryId,
+                    activeRunId,
+                    suspendedRunId,
+                    runState,
+                    suspension,
+                    messages,
+                    children,
+                    streamEpoch,
+                    latestRunId,
+                    eligibleParentRunId,
+                    hasRuns,
+                    null,
+                    null);
+        }
     }
 
     /** Durable operation-key lookup response. */
@@ -293,7 +329,34 @@ public final class DemoApiModels {
             Double temperature,
             @Min(1) Integer maxTokens,
             @Size(max = 32) String thinkingLevel,
-            Boolean drillOutcomeUnknown) {
+            Boolean drillOutcomeUnknown,
+            @Size(max = 32) String outputMode,
+            @Size(max = 32) String outputStrategy) {
+        /** Backward-compatible constructor defaulting outputMode and outputStrategy to null. */
+        public StartRunRequest(
+                String text,
+                String profileId,
+                String outputContractId,
+                String operationKey,
+                String mode,
+                Double temperature,
+                Integer maxTokens,
+                String thinkingLevel,
+                Boolean drillOutcomeUnknown) {
+            this(
+                    text,
+                    profileId,
+                    outputContractId,
+                    operationKey,
+                    mode,
+                    temperature,
+                    maxTokens,
+                    thinkingLevel,
+                    drillOutcomeUnknown,
+                    null,
+                    null);
+        }
+
         /** Returns whether non-blank prompt text is present. */
         public boolean hasText() {
             return text != null && !text.isBlank();
@@ -416,9 +479,10 @@ public final class DemoApiModels {
             @Size(max = 256) String operationKey) {
     }
 
-    /** Manual compaction outcome view. */
+    /** Manual compaction outcome view with explicit four-state {@code status}. */
     public record CompactResponse(
             boolean compacted,
+            String status,
             String summary,
             long tokensBefore,
             long tokensAfter,

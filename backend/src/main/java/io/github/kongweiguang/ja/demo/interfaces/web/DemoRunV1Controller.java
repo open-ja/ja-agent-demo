@@ -224,9 +224,15 @@ public class DemoRunV1Controller {
             HttpServletRequest request) {
         DemoOperatorContext operator = principalResolver.resolve(request);
         List<StoredRun> children = manager.listChildren(sid, rid, operator);
-        var summaries = manager.childRunSummaries(children);
+        var projections = manager.childRunProjections(children);
         return children.stream()
-                .map(child -> DemoViewMapper.childRun(child, summaries.get(child.runId())))
+                .map(child -> {
+                    var projection = projections.get(child.runId());
+                    return DemoViewMapper.childRun(
+                            child,
+                            projection == null ? null : projection.title(),
+                            projection == null ? null : projection.summary());
+                })
                 .toList();
     }
 
@@ -247,8 +253,9 @@ public class DemoRunV1Controller {
                 Boolean.TRUE.equals(request.inheritContext()),
                 request.outputContractId(),
                 operator);
+        var projection = manager.childRunProjection(child);
         return ResponseEntity.status(HttpStatus.ACCEPTED)
-                .body(DemoViewMapper.childRun(child, manager.childRunSummary(child)));
+                .body(DemoViewMapper.childRun(child, projection.title(), projection.summary()));
     }
 
     /** Performs a bounded wait across selected or all child runs of an owned parent run. */
@@ -335,7 +342,9 @@ public class DemoRunV1Controller {
             HttpServletRequest request) {
         DemoOperatorContext operator = principalResolver.resolve(request);
         StoredRun stored = manager.requireRun(sid, rid, operator);
-        StructuredOutputView view = DemoViewMapper.structuredOutput(stored);
+        DemoRuntimeManager.StructuredOutputMeta meta = manager.structuredOutputMetadata(stored);
+        StructuredOutputView view = DemoViewMapper.structuredOutput(
+                stored, meta.strategyUsed(), meta.correctionAttempts());
         if (view == null) {
             return ResponseEntity.noContent().build();
         }
@@ -366,6 +375,8 @@ public class DemoRunV1Controller {
                 request.maxTokens(),
                 thinkingLevel,
                 Boolean.TRUE.equals(request.drillOutcomeUnknown()),
+                request.outputMode(),
+                request.outputStrategy(),
                 operator);
         StoredRun run = result.run();
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(new RunAcceptedResponse(
@@ -380,27 +391,31 @@ public class DemoRunV1Controller {
 
     private RunSnapshotView buildSnapshot(
             String sessionId, String runId, StoredRun stored, DemoOperatorContext operator) {
-        SuspensionBatch suspension = manager.openSuspension(sessionId, runId, operator).orElse(null);
-        List<StoredRun> children = manager.listChildren(sessionId, runId, operator);
-        var childSummaries = manager.childRunSummaries(children);
+        SuspensionBatch suspension = manager.openSuspension(stored).orElse(null);
+        List<StoredRun> children = manager.listChildren(stored);
+        var childProjections = manager.childRunProjections(children);
         List<DemoRuntimeManager.UnknownOutcomeDetail> outcomes =
-                manager.listUnknownOutcomes(sessionId, runId, operator);
+                manager.listUnknownOutcomes(stored);
+        DemoRuntimeManager.StructuredOutputMeta outputMeta =
+                manager.structuredOutputMetadata(stored);
         DemoRuntimeManager.ContextUsageSnapshot usageSnapshot =
                 manager.contextUsageSnapshot(sessionId, operator);
-        return DemoViewMapper.runSnapshot(
+        return DemoViewMapper.runSnapshotWithProjections(
                 stored,
                 epochResolver.epochFor(runId),
                 manager.lastCursor(stored.key()),
                 suspension,
                 children,
-                childSummaries,
+                childProjections,
+                null,
                 outcomes,
                 manager.loopGuardNotices(stored.key()),
                 DemoViewMapper.contextUsage(
                         usageSnapshot.usage(),
                         usageSnapshot.config(),
                         usageSnapshot.activeMessageCount(),
-                        usageSnapshot.compactedMessageCount()));
+                        usageSnapshot.compactedMessageCount()),
+                outputMeta);
     }
 
     private static DeliveryCursor resolveCursor(String lastEventId, String afterCursor) {

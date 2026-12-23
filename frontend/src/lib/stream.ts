@@ -397,7 +397,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
   }
 
   if (normalizedName === 'message.end') {
-    const role = event.messageType;
+    const role = typeof event.messageType === 'string' ? event.messageType.trim().toLowerCase() : '';
     if (role === 'user') {
       return {
         ...state,
@@ -406,10 +406,24 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
           : message),
       };
     }
+    if (role === 'tool') {
+      // Tool-role message.end frames must NEVER overwrite the assistant's streaming text (P2 #22).
+      if (!event.toolCallId) return state;
+      return upsertTool(state, {
+        id: event.toolCallId,
+        name: event.toolName ?? 'tool',
+        ...(event.text !== undefined ? { result: event.text } : {}),
+        ...(event.isError !== undefined ? { isError: event.isError, status: event.isError ? 'error' : 'success' } : {}),
+        ...(event.durationMillis !== undefined ? { durationMillis: event.durationMillis } : {}),
+      }, sequence);
+    }
+    if (role && role !== 'assistant') {
+      return state;
+    }
     const id = state.currentMessageId;
     return {
       ...state,
-      messages: state.messages.map((message) => message.entryId === id
+      messages: state.messages.map((message) => message.entryId === id && message.role === 'assistant'
         ? { ...message, text: event.text ?? message.text, streaming: false, pending: false }
         : message),
     };
@@ -700,6 +714,7 @@ export function reduceStreamEvent(state: StreamState, eventName: string, event: 
     return {
       ...next,
       lastCursor: incomingCursor,
+      transportCursor: incomingCursor,
       lastSequence: nextSeq,
     };
   }
@@ -744,7 +759,7 @@ function mergeCompactionMessage(existing: ChatMessage, incoming: ChatMessage): C
   };
 }
 
-/** Merge authoritative history with ephemeral output and collapse standalone tool results into their cards. */
+/** Merge authoritative history with ephemeral output and collapse standalone tool results into their cards (O(n) indexed). */
 export function mergeMessages(persisted: ChatMessage[], drafts: ChatMessage[], streamed: ChatMessage[]): ChatMessage[] {
   const isSameUserContent = (a: ChatMessage, b: ChatMessage): boolean =>
     a.role === 'user'
@@ -752,14 +767,35 @@ export function mergeMessages(persisted: ChatMessage[], drafts: ChatMessage[], s
     && a.text === b.text
     && (a.attachments?.length ?? 0) === (b.attachments?.length ?? 0);
   const lastPersisted = persisted.at(-1);
-  const lastPersistedUser = [...persisted].reverse().find((item) => !item.pending && item.role === 'user');
+  let lastPersistedUser: ChatMessage | undefined;
+  for (let i = persisted.length - 1; i >= 0; i -= 1) {
+    if (!persisted[i].pending && persisted[i].role === 'user') {
+      lastPersistedUser = persisted[i];
+      break;
+    }
+  }
   const streamHasNonUser = streamed.some((item) => item.role !== 'user');
   const isOptimisticPendingUser = (message: ChatMessage): boolean =>
     Boolean(message.pending)
     && message.role === 'user'
     && (message.entryId.startsWith('local-') || message.entryId.startsWith('stream-'));
 
+  const compactionBoundaryKey = (message: ChatMessage): string | null => {
+    const c = message.compaction;
+    if (!c || !c.firstKeptEntryId) return null;
+    return `${c.firstKeptEntryId}|${c.tokensBefore}|${c.tokensAfter}`;
+  };
+
   const combined: ChatMessage[] = [];
+  const indexByEntryId = new Map<string, number>();
+  const indexByCompactionKey = new Map<string, number>();
+
+  const registerIndices = (message: ChatMessage, idx: number): void => {
+    indexByEntryId.set(message.entryId, idx);
+    const cKey = compactionBoundaryKey(message);
+    if (cKey) indexByCompactionKey.set(cKey, idx);
+  };
+
   const pushMessage = (message: ChatMessage, source: 'persisted' | 'draft' | 'stream'): void => {
     if (source === 'draft' && isOptimisticPendingUser(message)) {
       // Only suppress a pre-202 draft when the persisted tail is already this exact prompt so
@@ -771,15 +807,29 @@ export function mergeMessages(persisted: ChatMessage[], drafts: ChatMessage[], s
       if (matchesTail || matchesRunTurn) return;
     }
     if (message.compaction) {
-      const matchedCompactionIndex = combined.findIndex((item) => isMatchingCompaction(item, message));
-      if (matchedCompactionIndex >= 0) {
-        combined[matchedCompactionIndex] = mergeCompactionMessage(combined[matchedCompactionIndex], message);
+      const byEntry = indexByEntryId.get(message.entryId);
+      const cKey = compactionBoundaryKey(message);
+      const byBoundary = cKey !== null ? indexByCompactionKey.get(cKey) : undefined;
+      const matchedCompactionIndex = byEntry !== undefined && combined[byEntry]?.compaction
+        ? byEntry
+        : (byBoundary !== undefined && isMatchingCompaction(combined[byBoundary], message) ? byBoundary : undefined);
+      if (matchedCompactionIndex !== undefined) {
+        const merged = mergeCompactionMessage(combined[matchedCompactionIndex], message);
+        combined[matchedCompactionIndex] = merged;
+        registerIndices(merged, matchedCompactionIndex);
         return;
       }
     }
-    const existingIndex = combined.findIndex((item) => item.entryId === message.entryId);
-    if (existingIndex >= 0) combined[existingIndex] = { ...combined[existingIndex], ...message };
-    else combined.push(message);
+    const existingIndex = indexByEntryId.get(message.entryId);
+    if (existingIndex !== undefined) {
+      const merged = { ...combined[existingIndex], ...message };
+      combined[existingIndex] = merged;
+      registerIndices(merged, existingIndex);
+    } else {
+      const nextIdx = combined.length;
+      combined.push(message);
+      registerIndices(message, nextIdx);
+    }
   };
 
   for (const message of persisted) pushMessage(message, 'persisted');
@@ -787,31 +837,41 @@ export function mergeMessages(persisted: ChatMessage[], drafts: ChatMessage[], s
   for (const message of streamed) pushMessage(message, 'stream');
 
   const results = new Map<string, ChatMessage>();
+  const toolCallIds = new Set<string>();
   for (const message of combined) {
     if (message.toolCallId && (message.role === 'tool' || message.type === 'tool')) {
       results.set(message.toolCallId, message);
     }
+    if (message.toolCalls?.length) {
+      for (const call of message.toolCalls) {
+        toolCallIds.add(call.id);
+      }
+    }
   }
-  const hasCall = (id: string): boolean => combined.some((message) => message.toolCalls?.some((call) => call.id === id));
 
   return combined
-    .filter((message) => !(message.toolCallId && results.has(message.toolCallId) && hasCall(message.toolCallId) && (message.role === 'tool' || message.type === 'tool')))
+    .filter((message) => !(
+      message.toolCallId
+      && results.has(message.toolCallId)
+      && toolCallIds.has(message.toolCallId)
+      && (message.role === 'tool' || message.type === 'tool')
+    ))
     .map((message) => {
       if (!message.toolCalls?.length) return message;
-      return {
-        ...message,
-        toolCalls: message.toolCalls.map((call) => {
-          const result = results.get(call.id);
-          if (!result || call.result !== undefined) return call;
-          return {
-            ...call,
-            result: result.text,
-            isError: result.isError,
-            durationMillis: result.durationMillis,
-            status: result.isError ? 'error' : 'success',
-          };
-        }),
-      };
+      let changed = false;
+      const toolCalls = message.toolCalls.map((call): ToolCall => {
+        const result = results.get(call.id);
+        if (!result || call.result !== undefined) return call;
+        changed = true;
+        return {
+          ...call,
+          result: result.text,
+          isError: result.isError,
+          durationMillis: result.durationMillis,
+          status: result.isError ? 'error' : 'success',
+        };
+      });
+      return changed ? { ...message, toolCalls } : message;
     });
 }
 
@@ -824,8 +884,10 @@ export function emptyStream(sessionId: string, runId: string, connection: Connec
     connection,
     error: null,
     terminal: false,
+    transportExhausted: false,
     streamEpoch: null,
     lastCursor: null,
+    transportCursor: null,
     streamGap: false,
     suspended: false,
     pendingApproval: null,

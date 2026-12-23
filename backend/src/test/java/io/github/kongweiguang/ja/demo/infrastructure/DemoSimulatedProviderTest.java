@@ -126,7 +126,7 @@ class DemoSimulatedProviderTest {
                 t4.toolCalls().getFirst().id(),
                 "wait_subtasks",
                 "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\","
-                        + "\"summaryText\":\"订单金额 128.00，库存充足，低风险可通过\"}]}"));
+                        + "\"summaryText\":\"VERDICT: PASS\\n订单金额 128.00，库存充足，低风险可通过\"}]}"));
 
         AssistantMessage t5 = complete(provider, request("run-flagship", 4, messages, tools, format));
         assertThat(t5.toolCalls()).extracting(ToolCall::name).containsExactly("refund_order");
@@ -217,7 +217,7 @@ class DemoSimulatedProviderTest {
                     ToolResultMessage.text("a-1", "ask_user", invalidAskResults.get(index)),
                     ToolResultMessage.text("d-1", "delegate_subtask", "{\"childSessionId\":\"c-1\",\"childRunId\":\"cr-1\"}"),
                     ToolResultMessage.text("w-1", "wait_subtasks",
-                            "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\",\"summaryText\":\"low risk\"}]}"));
+                            "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\",\"summaryText\":\"VERDICT: PASS\\nlow risk\"}]}"));
 
             AssistantMessage blocked = complete(
                     provider, request("run-ask-invalid-" + index, 4, messages, tools, format));
@@ -675,6 +675,158 @@ class DemoSimulatedProviderTest {
         assertThat(reply.stopReason()).isEqualTo(StopReason.STOP);
         JsonObject parsed = new JacksonJsonCodec().parseObject(reply.text());
         assertThat(parsed.getString("orderId")).isEqualTo("ORD-20261221-1024");
+    }
+
+    /** Verifies batch refund structured output preserves ORD-1024 128.00 and quoted ORD-1025 68.00 with mixed outcomes. */
+    @Test
+    void batchRefundStructuredOutputPreservesExactStringAmountsAndMixedOutcomes() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        ResponseFormat format = new ResponseFormat(
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                DemoOutputContracts.ORDER_ANALYSIS.contract().schema(),
+                true);
+        ToolCall c1 = ToolCall.of("tc-1", "refund_order", JsonObject.builder()
+                .put("orderId", "ORD-1024").put("amount", "128.00").put("reason", "破损").build());
+        ToolCall c2 = ToolCall.of("tc-2", "refund_order", JsonObject.builder()
+                .put("orderId", "ORD-1025").put("amount", "68.00").put("reason", "重复下单").build());
+        AssistantMessage callsMsg = new AssistantMessage(
+                List.of(c1, c2), "demo", "demo-sim", "demo-1", null,
+                io.github.kongweiguang.ja.ai.model.Usage.ZERO, StopReason.TOOL_USE,
+                null, java.time.Instant.now(), java.time.Duration.ZERO);
+
+        // Both approved (quoted decimal string amount "68.00").
+        List<Message> bothApproved = List.of(
+                UserMessage.text("批量处理两笔退款"),
+                callsMsg,
+                ToolResultMessage.text("tc-1", "refund_order",
+                        "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-1024\",\"amount\":\"128.00\"}"),
+                ToolResultMessage.text("tc-2", "refund_order",
+                        "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-1025\",\"amount\":\"68.00\"}"));
+        AssistantMessage approvedReply = complete(provider, request(
+                "run-batch-exact-approved", 1, bothApproved, List.of(), format));
+        JsonObject approvedJson = CODEC.parseObject(approvedReply.text());
+        assertThat(approvedJson.getString("orderId")).isEqualTo("ORD-1024, ORD-1025");
+        assertThat(approvedJson.getString("status")).isEqualTo("REFUND_APPROVED");
+        assertThat(((io.github.kongweiguang.ja.ai.json.JsonNumber) approvedJson.get("amount")).value())
+                .isEqualByComparingTo("196.00");
+        assertThat(approvedJson.get("risks").toString())
+                .contains("ORD-1024")
+                .contains("128.00")
+                .contains("ORD-1025")
+                .contains("68.00");
+
+        // Mixed approval: ORD-1024 approved, ORD-1025 denied (no amount in error message).
+        List<Message> mixed = List.of(
+                UserMessage.text("批量处理两笔退款"),
+                callsMsg,
+                ToolResultMessage.text("tc-1", "refund_order",
+                        "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-1024\",\"amount\":\"128.00\"}"),
+                ToolResultMessage.error("tc-2", "refund_order", "Denied by operator"));
+        AssistantMessage mixedReply = complete(provider, request(
+                "run-batch-exact-mixed", 1, mixed, List.of(), format));
+        JsonObject mixedJson = CODEC.parseObject(mixedReply.text());
+        assertThat(mixedJson.getString("status")).isEqualTo("PARTIALLY_REFUNDED");
+        assertThat(((io.github.kongweiguang.ja.ai.json.JsonNumber) mixedJson.get("amount")).value())
+                .isEqualByComparingTo("128.00");
+        assertThat(mixedJson.get("risks").toString())
+                .contains("ORD-1024")
+                .contains("128.00")
+                .contains("ORD-1025")
+                .contains("68.00")
+                .contains("退款未执行");
+
+        // Single refund with quoted string amount "68.00" must never fall back to 128.00.
+        List<Message> single68 = List.of(
+                UserMessage.text("退款审批 ORD-1025"),
+                ToolResultMessage.text("tc-s", "refund_order",
+                        "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-1025\",\"amount\":\"68.00\"}"));
+        AssistantMessage single68Reply = complete(provider, request(
+                "run-single-68", 1, single68, List.of(), format));
+        JsonObject single68Json = CODEC.parseObject(single68Reply.text());
+        assertThat(single68Json.getString("orderId")).isEqualTo("ORD-1025");
+        assertThat(((io.github.kongweiguang.ja.ai.json.JsonNumber) single68Json.get("amount")).value())
+                .isEqualByComparingTo("68.00");
+    }
+
+    /** Verifies SUBRUN ("独立子任务协作") keeps child delegation even with order-analysis contract active. */
+    @Test
+    void subrunShortcutUnderOrderAssistantTriggersDelegation() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        ResponseFormat orderFormat = new ResponseFormat(
+                DemoOutputContracts.ORDER_ANALYSIS_ID,
+                DemoOutputContracts.ORDER_ANALYSIS.contract().schema(),
+                true);
+        List<ToolDefinition> tools = List.of(
+                definition("delegate_subtask"), definition("get_subtask_result"));
+        CompletionRequest req = CompletionRequest.builder()
+                .model(model(FULL_CAPABILITIES))
+                .messages(List.of(UserMessage.text("独立子任务协作：分析数据库索引风险")))
+                .tools(tools)
+                .responseFormat(orderFormat)
+                .metadata("runId", "run-subrun-default-profile")
+                .metadata("turnIndex", 0)
+                .metadata("profileId", "order-assistant")
+                .build();
+
+        AssistantMessage first = complete(provider, req);
+        assertThat(first.stopReason()).isEqualTo(StopReason.TOOL_USE);
+        assertThat(first.toolCalls()).extracting(ToolCall::name).containsExactly("delegate_subtask");
+    }
+
+    /** Verifies strict VERDICT parsing blocks REJECT, REVIEW_REQUIRED, missing, and conflicting verdicts. */
+    @Test
+    void validateRiskReviewBlocksNonPassAndEmitsExplicitVerdictFromChild() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+        ToolResultMessage delegate = ToolResultMessage.text(
+                "d-1", "delegate_subtask", "{\"childSessionId\":\"c-1\",\"childRunId\":\"cr-1\"}");
+
+        ToolResultMessage pass = ToolResultMessage.text("w-1", "wait_subtasks",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\","
+                        + "\"summaryText\":\"VERDICT: PASS\\n库存充足\"}]}");
+        assertThat(provider.validateRiskReview(delegate, pass).passed()).isTrue();
+
+        ToolResultMessage reviewRequired = ToolResultMessage.text("w-1", "wait_subtasks",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\","
+                        + "\"summaryText\":\"VERDICT: REVIEW_REQUIRED\\n库存紧张需复核\"}]}");
+        var rrResult = provider.validateRiskReview(delegate, reviewRequired);
+        assertThat(rrResult.passed()).isFalse();
+        assertThat(rrResult.verdict()).isEqualTo(DemoSimulatedProvider.RiskReviewVerdict.REVIEW_REQUIRED);
+        assertThat(rrResult.blockReason()).contains("REVIEW_REQUIRED");
+
+        ToolResultMessage reject = ToolResultMessage.text("w-1", "wait_subtasks",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\","
+                        + "\"summaryText\":\"VERDICT: REJECT\\n高风险欺诈订单\"}]}");
+        var rejectResult = provider.validateRiskReview(delegate, reject);
+        assertThat(rejectResult.passed()).isFalse();
+        assertThat(rejectResult.verdict()).isEqualTo(DemoSimulatedProvider.RiskReviewVerdict.REJECT);
+        assertThat(rejectResult.blockReason()).contains("REJECT");
+
+        ToolResultMessage missing = ToolResultMessage.text("w-1", "wait_subtasks",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\","
+                        + "\"summaryText\":\"looks high risk, please check\"}]}");
+        var missingResult = provider.validateRiskReview(delegate, missing);
+        assertThat(missingResult.passed()).isFalse();
+        assertThat(missingResult.blockReason()).contains("VERDICT");
+
+        ToolResultMessage conflicting = ToolResultMessage.text("w-1", "wait_subtasks",
+                "{\"timedOut\":false,\"outcomes\":[{\"childRunId\":\"cr-1\",\"state\":\"COMPLETED\","
+                        + "\"summaryText\":\"VERDICT: PASS\\nVERDICT: REJECT\"}]}");
+        assertThat(provider.validateRiskReview(delegate, conflicting).passed()).isFalse();
+
+        // Simulated risk-reviewer child emits explicit VERDICT: REJECT when order evidence is high risk.
+        CompletionRequest childReq = CompletionRequest.builder()
+                .model(model(FULL_CAPABILITIES))
+                .messages(List.of(
+                        UserMessage.text("核验订单 ORD-9999 的退款风险"),
+                        ToolResultMessage.text("q-1", "query_order",
+                                "{\"orderId\":\"ORD-9999\",\"riskLevel\":\"HIGH\"}")))
+                .tools(List.of(definition("query_order"), definition("check_inventory")))
+                .metadata("runId", "child-risk-1")
+                .metadata("turnIndex", 1)
+                .metadata("profileId", "risk-reviewer")
+                .build();
+        AssistantMessage childReply = complete(provider, childReq);
+        assertThat(childReply.text()).startsWith("VERDICT: REJECT");
     }
 
     /** Drains one provider stream to its terminal assistant message. */

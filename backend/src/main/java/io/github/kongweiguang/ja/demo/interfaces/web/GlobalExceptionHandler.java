@@ -42,7 +42,7 @@ public class GlobalExceptionHandler {
 
     /** Maps missing sessions, runs, Skills, entries, and static resources to 404. */
     @ExceptionHandler({SessionNotFoundException.class, DemoNotFoundException.class, NoResourceFoundException.class})
-    public ResponseEntity<ProblemDetail> notFound(RuntimeException error) {
+    public ResponseEntity<ProblemDetail> notFound(Exception error) {
         return problem(HttpStatus.NOT_FOUND, "Not found", safeMessage(error), "A0404", false);
     }
 

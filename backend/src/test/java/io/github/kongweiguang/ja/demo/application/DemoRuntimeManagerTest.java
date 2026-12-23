@@ -571,6 +571,193 @@ class DemoRuntimeManagerTest {
         }
     }
 
+    /** Verifies outputMode=NONE produces free text without inheriting order-assistant default contract. */
+    @Test
+    void outputModeNoneReturnsFreeTextWithoutInheritingProfileDefault() throws Exception {
+        TestProvider provider = new TestProvider(request -> {
+            assertThat(request.responseFormat()).isNull();
+            return new MockModelProvider().enqueueText("plain free text reply");
+        });
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("free-text", DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
+                    sessionId, "say hello", List.of(),
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID, null, "free-text-op-1",
+                    "start", null, null, null, false, "NONE", null, DEFAULT_OP).run();
+            StoredRun completed = awaitTerminal(manager, sessionId, started.runId(), DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(completed.outputContractId()).isNull();
+            assertThat(completed.terminalResultJson()).isNull();
+        }
+    }
+
+    /** Verifies outputStrategy override is honored and recorded in structured output metadata. */
+    @Test
+    void outputStrategyOverrideIsRecordedAndHonored() throws Exception {
+        String json = "{\"orderId\":\"ORD-1\",\"status\":\"OK\",\"amount\":10.00,\"risks\":[]}";
+        AtomicReference<CompletionRequest> captured = new AtomicReference<>();
+        TestProvider provider = new TestProvider(request -> {
+            captured.set(request);
+            return new MockModelProvider().enqueueToolCall(
+                    "syn-1", "ja_submit_output",
+                    new JacksonJsonCodec().parseObject(json));
+        });
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("strategy-override", DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
+                    sessionId, "order analysis", List.of(),
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID,
+                    DemoOutputContracts.ORDER_ANALYSIS_ID,
+                    "strategy-op-1", "start", null, null, null, false,
+                    "CONTRACT", "TOOL_FALLBACK", DEFAULT_OP).run();
+            StoredRun completed = awaitTerminal(manager, sessionId, started.runId(), DEFAULT_OP);
+            assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
+            assertThat(captured.get().responseFormat()).isNull();
+            assertThat(captured.get().tools()).extracting(ToolDefinition::name)
+                    .contains("ja_submit_output");
+            var meta = manager.structuredOutputMetadata(completed);
+            assertThat(meta.strategyUsed()).isEqualTo("TOOL_FALLBACK");
+        }
+    }
+
+    /** Verifies STEER/FOLLOW_UP reject stale or finished runs with 409 and deduplicate operationKey retries. */
+    @Test
+    void sendCommandSteerAndFollowUpRejectStaleRunAndDeduplicateOperationKey() throws Exception {
+        TestProvider provider = new TestProvider(request -> new MockModelProvider()
+                .enqueueDelay(Duration.ofSeconds(5))
+                .enqueueText("done"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("steer-guard", DEFAULT_OP).sessionId();
+            StoredRun active = manager.startOrEnqueueRun(
+                    sessionId, "slow run", List.of(), "general-assistant", null, "steer-start-1",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+
+            var first = manager.sendCommand(
+                    sessionId, active.runId(), "STEER", "focus on timeouts", null, "steer-key-1", DEFAULT_OP);
+            var replay = manager.sendCommand(
+                    sessionId, active.runId(), "STEER", "focus on timeouts", null, "steer-key-1", DEFAULT_OP);
+            assertThat(first.accepted()).isTrue();
+            assertThat(replay).isEqualTo(first);
+
+            // Different text under the same operationKey fails with 409 SessionConflictException.
+            assertThatThrownBy(() -> manager.sendCommand(
+                    sessionId, active.runId(), "STEER", "different instruction", null, "steer-key-1", DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+
+            // Cancel and await terminal, then stale STEER/FOLLOW_UP must fail with 409.
+            manager.sendCommand(sessionId, active.runId(), "CANCEL", null, "stop", "steer-cancel", DEFAULT_OP);
+            awaitTerminal(manager, sessionId, active.runId(), DEFAULT_OP);
+            assertThatThrownBy(() -> manager.sendCommand(
+                    sessionId, active.runId(), "STEER", "too late", null, "steer-key-2", DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+            assertThatThrownBy(() -> manager.sendCommand(
+                    sessionId, active.runId(), "FOLLOW_UP", "too late", null, "followup-key-1", DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+        }
+    }
+
+    /** Verifies waitChildren rejects unknown or wrong-parent childRunId instead of silently dropping it. */
+    @Test
+    void waitChildrenRejectsUnknownAndWrongParentChildRunId() throws Exception {
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("ok"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("wait-guard", DEFAULT_OP).sessionId();
+            StoredRun parentA = manager.startOrEnqueueRun(
+                    sessionId, "parent A", List.of(), "general-assistant", null, "parent-a",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            awaitTerminal(manager, sessionId, parentA.runId(), DEFAULT_OP);
+            StoredRun parentB = manager.startOrEnqueueRun(
+                    sessionId, "parent B", List.of(), "general-assistant", null, "parent-b",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            awaitTerminal(manager, sessionId, parentB.runId(), DEFAULT_OP);
+
+            StoredRun childOfB = manager.spawnChild(
+                    sessionId, parentB.runId(), "child B task", null, null, false, null, DEFAULT_OP);
+
+            assertThatThrownBy(() -> manager.waitChildren(
+                    sessionId, parentA.runId(), List.of("missing-child"), true, 5, DEFAULT_OP))
+                    .isInstanceOf(JaException.class)
+                    .extracting(error -> ((JaException) error).errorCode())
+                    .isEqualTo(JaErrorCode.INVALID_ARGUMENT);
+            assertThatThrownBy(() -> manager.waitChildren(
+                    sessionId, parentA.runId(), List.of(childOfB.runId()), true, 5, DEFAULT_OP))
+                    .isInstanceOf(JaException.class)
+                    .extracting(error -> ((JaException) error).errorCode())
+                    .isEqualTo(JaErrorCode.INVALID_ARGUMENT);
+        }
+    }
+
+    /** Verifies spawnChild inherits the parent profile when omitted and derives a meaningful title. */
+    @Test
+    void spawnChildInheritsParentProfileAndDerivesTaskTitle() throws Exception {
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("child ok"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("inherit-profile", DEFAULT_OP).sessionId();
+            StoredRun parent = manager.startOrEnqueueRun(
+                    sessionId, "parent", List.of(),
+                    DemoRuntimeManager.GENERAL_ASSISTANT_PROFILE_ID, null, "inherit-parent",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            awaitTerminal(manager, sessionId, parent.runId(), DEFAULT_OP);
+
+            StoredRun child = manager.spawnChild(
+                    sessionId, parent.runId(), "核查数据库连接池超时根因", null, null, false, null, DEFAULT_OP);
+            assertThat(child.profile().profileId())
+                    .isEqualTo(DemoRuntimeManager.GENERAL_ASSISTANT_PROFILE_ID);
+            var projection = manager.childRunProjection(child);
+            assertThat(projection.title()).contains("核查数据库连接池超时根因");
+            assertThat(projection.title()).isNotEqualTo(child.profile().profileId());
+        }
+    }
+
+    /** Verifies SEQUENTIAL toolExecutionMode is wired into every built RunProfile. */
+    @Test
+    void toolExecutionModeSequentialConfiguresBuiltProfiles() throws Exception {
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("ok"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            RuntimeConfigUpdate sequential = new RuntimeConfigUpdate(
+                    RuntimeConfig.DEMO_MODE,
+                    "demo",
+                    DemoSimulatedProvider.API,
+                    "demo-1",
+                    null,
+                    ThinkingLevel.MEDIUM,
+                    null,
+                    ToolExecutionMode.SEQUENTIAL,
+                    12,
+                    null,
+                    null);
+            manager.updateConfig(sequential);
+            for (RunProfile profile : manager.profiles()) {
+                assertThat(profile.toolExecutionPolicy().mode()).isEqualTo(ToolExecutionMode.SEQUENTIAL);
+                assertThat(profile.toolExecutionPolicy().maxConcurrent()).isEqualTo(1);
+            }
+        }
+    }
+
+    /** Verifies drillOutcomeUnknown=true is rejected when effective mode is LIVE. */
+    @Test
+    void drillOutcomeUnknownRejectedInLiveMode() throws Exception {
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("ok"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            manager.updateConfig(switchRouteUpdate());
+            String sessionId = manager.createSession("live-drill", DEFAULT_OP).sessionId();
+            assertThatThrownBy(() -> manager.startOrEnqueueRun(
+                    sessionId, "订单退款分析", List.of(),
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID, null, "live-drill-op",
+                    "start", null, null, null, true, DEFAULT_OP))
+                    .isInstanceOf(JaException.class)
+                    .extracting(error -> ((JaException) error).errorCode())
+                    .isEqualTo(JaErrorCode.INVALID_ARGUMENT);
+        }
+    }
+
     /** Creates an approval-gated tool so isolated tests do not rely on demo scenario scripts. */
     private static AgentTool refundTool(AtomicInteger executions) {
         return new AgentTool() {

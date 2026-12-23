@@ -17,15 +17,18 @@ import io.github.kongweiguang.ja.ai.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.Message;
 import io.github.kongweiguang.ja.ai.model.TextContent;
+import io.github.kongweiguang.ja.ai.model.ToolCall;
 import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -46,7 +49,7 @@ final class DemoStructuredPayloads {
     static final String CORRECTION_MARKER = "OUTPUT_SCHEMA_VIOLATION";
     private static final Pattern ORDER_ID = Pattern.compile("ORD-[A-Za-z0-9-]+");
     private static final Pattern AMOUNT_FIELD =
-            Pattern.compile("\"amount\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)");
+            Pattern.compile("\"amount\"\\s*:\\s*\"?(-?\\d+(?:\\.\\d+)?)\"?");
     private static final JsonCodec CODEC = new JacksonJsonCodec();
 
     /** Prevents instantiation of this static helper. */
@@ -139,6 +142,18 @@ final class DemoStructuredPayloads {
             }
         }
         return results;
+    }
+
+    /** Returns all current-run results matching {@code toolName} in exact execution order. */
+    static List<ToolResultMessage> currentToolResultsByName(
+            CompletionRequest request, String toolName) {
+        List<ToolResultMessage> matches = new ArrayList<>();
+        for (ToolResultMessage result : currentToolResults(request)) {
+            if (toolName.equals(result.toolName())) {
+                matches.add(result);
+            }
+        }
+        return matches;
     }
 
     /** Returns the latest current-run result for one tool name, or {@code null}. */
@@ -257,8 +272,10 @@ final class DemoStructuredPayloads {
     static JsonObject blockedOrderAnalysisPayload(
             CompletionRequest request, String status, String blockReason, String refundMethod) {
         ToolResultMessage inventory = lastCurrentToolResult(request, "check_inventory");
+        ToolResultMessage order = lastCurrentToolResult(request, "query_order");
         String prompt = latestUserText(request.messages());
-        String orderId = firstOrderId(null, inventory, prompt, "ORD-20261221-1024");
+        String orderId = firstOrderId(order, inventory, prompt, "ORD-20261221-1024");
+        BigDecimal amount = amountOf(order, BigDecimal.ZERO);
         List<String> risks = new ArrayList<>();
         risks.add(blockReason);
         if (refundMethod != null && !refundMethod.isBlank()) {
@@ -268,32 +285,82 @@ final class DemoStructuredPayloads {
         return JsonObject.builder()
                 .put("orderId", orderId)
                 .put("status", status)
-                .put("amount", JsonNumber.of(new BigDecimal("128.00")))
+                .put("amount", JsonNumber.of(amount))
                 .put("risks", strings(risks))
                 .build();
     }
 
-    /** Builds an order analysis payload from actual current-run tool results and attachments. */
+    /**
+     * Builds an order analysis payload from actual current-run tool results and attachments.
+     *
+     * <p>Never fabricates a hard-coded monetary amount when real refund evidence exists, and
+     * summarizes every refund call individually so batch scenarios preserve exact amounts and mixed
+     * approval outcomes.
+     */
     private static JsonObject orderAnalysisPayload(CompletionRequest request) {
-        ToolResultMessage refund = lastCurrentToolResult(request, "refund_order");
+        List<ToolResultMessage> refunds = currentToolResultsByName(request, "refund_order");
         ToolResultMessage inventory = lastCurrentToolResult(request, "check_inventory");
+        ToolResultMessage order = lastCurrentToolResult(request, "query_order");
         ToolResultMessage ask = lastCurrentToolResult(request, "ask_user");
         String prompt = latestUserText(request.messages());
-        String orderId = firstOrderId(refund, inventory, prompt, "ORD-20261221-1024");
-        BigDecimal amount = amountOf(refund, new BigDecimal("128.00"));
+
         List<String> risks = new ArrayList<>();
         String status;
-        if (refund == null) {
+        String orderId;
+        BigDecimal amount;
+        ToolResultMessage lastRefund = refunds.isEmpty() ? null : refunds.getLast();
+
+        if (refunds.isEmpty()) {
+            orderId = firstOrderId(order, inventory, prompt, "ORD-20261221-1024");
+            amount = amountOf(order, BigDecimal.ZERO);
             status = "PENDING_REVIEW";
             risks.add("尚未收到退款审批执行结果，需人工复核订单与凭证");
-        } else if (refund.isError()) {
-            status = "REFUND_NOT_EXECUTED";
-            risks.add("退款未执行：" + clip(toolText(refund), 120));
+        } else if (refunds.size() == 1) {
+            ToolResultMessage refund = refunds.getFirst();
+            JsonObject callArgs = findToolCallArguments(request, refund.toolCallId());
+            orderId = resolveRefundOrderId(refund, callArgs, inventory, prompt, "ORD-20261221-1024");
+            BigDecimal parsedAmount = resolveRefundAmount(refund, callArgs);
+            amount = parsedAmount != null ? parsedAmount : BigDecimal.ZERO;
+            if (refund.isError()) {
+                status = "REFUND_NOT_EXECUTED";
+                risks.add(formatRefundOutcome(orderId, parsedAmount, false, toolText(refund)));
+            } else {
+                status = "REFUND_APPROVED";
+                risks.add(formatRefundOutcome(orderId, parsedAmount, true, toolText(refund)));
+            }
         } else {
-            status = "REFUND_APPROVED";
-            risks.add("退款已按真实审批结果执行并写入账本");
+            Set<String> orderIds = new LinkedHashSet<>();
+            BigDecimal approvedTotal = BigDecimal.ZERO;
+            int approvedCount = 0;
+            int failedCount = 0;
+            for (ToolResultMessage refund : refunds) {
+                JsonObject callArgs = findToolCallArguments(request, refund.toolCallId());
+                String itemOrderId = resolveRefundOrderId(refund, callArgs, null, null, "UNKNOWN");
+                orderIds.add(itemOrderId);
+                BigDecimal itemAmount = resolveRefundAmount(refund, callArgs);
+                boolean approved = !refund.isError();
+                if (approved) {
+                    approvedCount++;
+                    if (itemAmount != null) {
+                        approvedTotal = approvedTotal.add(itemAmount);
+                    }
+                } else {
+                    failedCount++;
+                }
+                risks.add(formatRefundOutcome(itemOrderId, itemAmount, approved, toolText(refund)));
+            }
+            orderId = String.join(", ", orderIds);
+            amount = approvedCount > 0 ? approvedTotal : BigDecimal.ZERO;
+            if (failedCount == 0) {
+                status = "REFUND_APPROVED";
+            } else if (approvedCount == 0) {
+                status = "REFUND_NOT_EXECUTED";
+            } else {
+                status = "PARTIALLY_REFUNDED";
+            }
         }
-        String refundMethod = refundMethodOf(refund, ask);
+
+        String refundMethod = refundMethodOf(lastRefund, ask);
         if (refundMethod != null && !refundMethod.isBlank()) {
             risks.add("退款方式：" + refundMethod);
         }
@@ -311,6 +378,68 @@ final class DemoStructuredPayloads {
                 .put("amount", JsonNumber.of(amount))
                 .put("risks", strings(risks))
                 .build();
+    }
+
+    /** Formats one refund item outcome with exact CNY decimal precision when known. */
+    private static String formatRefundOutcome(
+            String orderId, BigDecimal amount, boolean approved, String rawText) {
+        if (approved) {
+            return amount != null
+                    ? orderId + "：已批准并执行退款 ¥" + amount.toPlainString()
+                    : orderId + "：退款已按真实审批结果执行并写入账本";
+        }
+        String amountNote = amount != null ? "（申请金额 ¥" + amount.toPlainString() + "）" : "";
+        return orderId + "：退款未执行" + amountNote + "：" + clip(rawText, 120);
+    }
+
+    /** Resolves an order identifier from refund result JSON, original call args, inventory, or prompt. */
+    private static String resolveRefundOrderId(
+            ToolResultMessage refund,
+            JsonObject callArgs,
+            ToolResultMessage inventory,
+            String prompt,
+            String fallback) {
+        if (refund != null) {
+            String fromResult = jsonString(toolText(refund), "orderId");
+            if (fromResult != null && !fromResult.isBlank()) {
+                return fromResult;
+            }
+        }
+        String fromArgs = callArgs == null ? null : callArgs.getString("orderId");
+        if (fromArgs != null && !fromArgs.isBlank()) {
+            return fromArgs;
+        }
+        return firstOrderId(refund, inventory, prompt, fallback);
+    }
+
+    /** Resolves the exact positive refund amount from result JSON first, then original call args. */
+    private static BigDecimal resolveRefundAmount(ToolResultMessage refund, JsonObject callArgs) {
+        BigDecimal fromResult = parseExactAmount(refund);
+        if (fromResult != null) {
+            return fromResult;
+        }
+        if (callArgs != null) {
+            return parseAmountValue(callArgs.get("amount"));
+        }
+        return null;
+    }
+
+    /** Finds the originating {@link ToolCall} arguments matching {@code toolCallId}, if present. */
+    private static JsonObject findToolCallArguments(CompletionRequest request, String toolCallId) {
+        if (toolCallId == null || toolCallId.isBlank()) {
+            return null;
+        }
+        List<Message> messages = request.messages();
+        for (int index = messages.size() - 1; index >= 0; index--) {
+            if (messages.get(index) instanceof AssistantMessage assistant) {
+                for (ToolCall call : assistant.toolCalls()) {
+                    if (toolCallId.equals(call.id())) {
+                        return call.arguments();
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /** Appends real inventory and fulfillment status observations to an order analysis risk list. */
@@ -430,30 +559,57 @@ final class DemoStructuredPayloads {
         return fallback;
     }
 
-    /** Extracts a positive refund amount from the real result JSON, falling back safely. */
-    private static BigDecimal amountOf(ToolResultMessage refund, BigDecimal fallback) {
-        if (refund != null) {
-            String text = toolText(refund);
-            JsonObject parsed = parseObject(text);
-            if (parsed != null) {
-                JsonValue value = parsed.get("amount");
-                if (value instanceof JsonNumber number && number.value().signum() > 0) {
-                    return number.value();
-                }
-            }
-            Matcher matcher = AMOUNT_FIELD.matcher(text);
-            if (matcher.find()) {
-                try {
-                    BigDecimal value = new BigDecimal(matcher.group(1));
-                    if (value.signum() > 0) {
-                        return value;
-                    }
-                } catch (NumberFormatException ignored) {
-                    // Fall through to the deterministic fallback amount.
-                }
+    /** Extracts a positive refund amount from real result JSON (number or quoted decimal string). */
+    static BigDecimal amountOf(ToolResultMessage refund, BigDecimal fallback) {
+        BigDecimal parsed = parseExactAmount(refund);
+        return parsed != null ? parsed : fallback;
+    }
+
+    /**
+     * Parses a positive decimal amount from either a JSON number or a quoted JSON string inside a
+     * tool result, returning {@code null} when no valid positive amount is present.
+     */
+    static BigDecimal parseExactAmount(ToolResultMessage refund) {
+        if (refund == null) {
+            return null;
+        }
+        String text = toolText(refund);
+        JsonObject parsed = parseObject(text);
+        if (parsed != null) {
+            BigDecimal fromField = parseAmountValue(parsed.get("amount"));
+            if (fromField != null) {
+                return fromField;
             }
         }
-        return fallback;
+        Matcher matcher = AMOUNT_FIELD.matcher(text);
+        if (matcher.find()) {
+            return parsePositiveDecimal(matcher.group(1));
+        }
+        return null;
+    }
+
+    /** Parses a positive exact {@link BigDecimal} from either {@link JsonNumber} or {@link JsonString}. */
+    private static BigDecimal parseAmountValue(JsonValue value) {
+        if (value instanceof JsonNumber number && number.value().signum() > 0) {
+            return number.value();
+        }
+        if (value instanceof JsonString string) {
+            return parsePositiveDecimal(string.value());
+        }
+        return null;
+    }
+
+    /** Parses a trimmed decimal string and returns it only when strictly positive. */
+    private static BigDecimal parsePositiveDecimal(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            BigDecimal parsed = new BigDecimal(raw.strip());
+            return parsed.signum() > 0 ? parsed : null;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     /** Reads one string field from a JSON tool-result text without throwing on errors. */

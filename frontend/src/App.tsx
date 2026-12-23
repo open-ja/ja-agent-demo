@@ -5,11 +5,13 @@ import { ChatWorkspace } from './components/chat/ChatWorkspace';
 import { InspectorPanel } from './components/inspector/InspectorPanel';
 import type { InspectorTab } from './types';
 import { cn, storageGet, storageSet } from './lib/utils';
+import { useOverlay } from './components/ui/useOverlay';
 
 /** Application shell coordinates responsive drawers without coupling them to server state. */
 function StudioShell() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => storageGet('ja-studio-sidebar-collapsed') === 'true');
   const [desktopSidebar, setDesktopSidebar] = useState(() => window.innerWidth >= 1024);
+  const [desktopInspector, setDesktopInspector] = useState(() => window.innerWidth >= 1280);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(() => window.innerWidth >= 1280);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('tree');
@@ -24,9 +26,10 @@ function StudioShell() {
   }, []);
 
   useEffect(() => {
-    const media = window.matchMedia('(max-width: 1279px)');
+    const media = window.matchMedia('(min-width: 1280px)');
     const onChange = (): void => {
-      if (media.matches) {
+      setDesktopInspector(media.matches);
+      if (!media.matches) {
         setMobileSidebarOpen(false);
         setInspectorOpen(false);
       }
@@ -35,18 +38,10 @@ function StudioShell() {
     return () => media.removeEventListener('change', onChange);
   }, []);
 
-  // Escape closes the mobile sidebar drawer unless a modal already consumed the key.
-  useEffect(() => {
-    if (!mobileSidebarOpen) return;
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
-      event.preventDefault();
-      setMobileSidebarOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileSidebarOpen]);
+  // Register floating mobile drawers on the shared LIFO overlay stack so Escape always
+  // dismisses only the topmost drawer and never falls through to cancel an active run.
+  useOverlay(mobileSidebarOpen && !desktopSidebar, () => setMobileSidebarOpen(false));
+  useOverlay(inspectorOpen && !desktopInspector, () => setInspectorOpen(false));
 
   function openInspector(tab: InspectorTab): void {
     if (inspectorOpen && inspectorTab === tab) setInspectorOpen(false);

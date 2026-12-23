@@ -34,6 +34,14 @@ import type {
   WaitChildrenResponse,
 } from '../types';
 import { isAdmissionOutcomeUnknownError, isOutcomeUnknownError, isRetryableError } from './errorCodes.ts';
+import {
+  normalizeChildRun,
+  normalizeCompactionResult,
+  normalizeRunSnapshot,
+  normalizeSessionDetail,
+  normalizeSessionSummary,
+  normalizeWaitChildrenResponse,
+} from './wireNormalizers.ts';
 
 const API_BASE = '/api/v1';
 
@@ -164,6 +172,7 @@ function startRunRequest(sessionId: string, payload: StartRunPayload): Promise<R
   if (payload.profileId !== undefined && payload.profileId.trim()) request.profileId = payload.profileId.trim();
   if (payload.operationKey !== undefined) request.operationKey = payload.operationKey;
   if (payload.mode !== undefined) request.mode = payload.mode;
+  if (payload.outputMode !== undefined) request.outputMode = payload.outputMode;
   if (payload.outputContractId !== undefined) request.outputContractId = payload.outputContractId;
   if (payload.outputStrategy !== undefined) request.outputStrategy = payload.outputStrategy;
   if (payload.temperature !== undefined) request.temperature = payload.temperature;
@@ -200,34 +209,37 @@ export const api = {
   refreshMcpServer: (serverId: string) =>
     apiFetch<McpServerCapability>(`/mcp/servers/${segment(serverId)}/refresh`, { method: 'POST' }),
   getSkill: (name: string) => apiFetch<SkillDetail>(`/skills/${segment(name)}`),
-  getSessions: () => apiFetch<SessionSummary[]>('/sessions'),
-  createSession: (title?: string) => apiFetch<SessionSummary>('/sessions', {
+  getSessions: async () => {
+    const result = await apiFetch<SessionSummary[]>('/sessions');
+    return (Array.isArray(result) ? result : []).map(normalizeSessionSummary);
+  },
+  createSession: async (title?: string) => normalizeSessionSummary(await apiFetch<SessionSummary>('/sessions', {
     method: 'POST',
     body: jsonBody(title ? { title } : {}),
-  }),
-  renameSession: (sessionId: string, title: string) => apiFetch<SessionSummary>(`/sessions/${segment(sessionId)}`, {
+  })),
+  renameSession: async (sessionId: string, title: string) => normalizeSessionSummary(await apiFetch<SessionSummary>(`/sessions/${segment(sessionId)}`, {
     method: 'PATCH',
     body: jsonBody({ title }),
-  }),
+  })),
   deleteSession: (sessionId: string) => apiFetch<void>(`/sessions/${segment(sessionId)}`, { method: 'DELETE' }),
-  getSession: (sessionId: string) => apiFetch<SessionDetail>(`/sessions/${segment(sessionId)}`),
+  getSession: async (sessionId: string) => normalizeSessionDetail(await apiFetch<SessionDetail>(`/sessions/${segment(sessionId)}`)),
   getTree: (sessionId: string) => apiFetch<SessionTree>(`/sessions/${segment(sessionId)}/tree`),
   getSessionContext: (sessionId: string) => apiFetch<SessionContextUsage>(`/sessions/${segment(sessionId)}/context`),
-  branchSession: (sessionId: string, targetEntryId: string) => apiFetch<SessionDetail>(`/sessions/${segment(sessionId)}/branch`, {
+  branchSession: async (sessionId: string, targetEntryId: string) => normalizeSessionDetail(await apiFetch<SessionDetail>(`/sessions/${segment(sessionId)}/branch`, {
     method: 'POST',
     body: jsonBody({ targetEntryId }),
-  }),
-  compactSession: (sessionId: string, request?: CompactRequest) => apiFetch<CompactionResult>(`/sessions/${segment(sessionId)}/compact`, {
+  })),
+  compactSession: async (sessionId: string, request?: CompactRequest) => normalizeCompactionResult(await apiFetch<CompactionResult>(`/sessions/${segment(sessionId)}/compact`, {
     method: 'POST',
     ...(request && (request.customInstructions !== undefined || request.operationKey !== undefined)
       ? { body: jsonBody(request) }
       : {}),
-  }),
+  })),
   createRun: (sessionId: string, text: string, operationKey: string) =>
     startRunRequest(sessionId, { text, operationKey }),
   startRun: (sessionId: string, payload: StartRunPayload) => startRunRequest(sessionId, payload),
-  getRun: (sessionId: string, runId: string) =>
-    apiFetch<RunSnapshot>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}`),
+  getRun: async (sessionId: string, runId: string) =>
+    normalizeRunSnapshot(await apiFetch<RunSnapshot>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}`)),
   sendRunCommand: (sessionId: string, runId: string, command: RunCommandRequest) =>
     apiFetch<RunCommandResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/commands`, {
       method: 'POST',
@@ -247,30 +259,44 @@ export const api = {
     ),
   getUnknownOutcomes: (sessionId: string, runId: string) =>
     apiFetch<UnknownOutcome[]>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/outcomes`),
-  resolveUnknownOutcome: (
+  resolveUnknownOutcome: async (
     sessionId: string,
     runId: string,
     intentId: string,
     body: OutcomeDispositionRequest,
   ) =>
-    apiFetch<RunSnapshot>(
+    normalizeRunSnapshot(await apiFetch<RunSnapshot>(
       `/sessions/${segment(sessionId)}/runs/${segment(runId)}/outcomes/${segment(intentId)}`,
       { method: 'POST', body: jsonBody(body) },
-    ),
+    )),
   getRunOutput: (sessionId: string, runId: string) =>
     apiFetch<StructuredOutputResult | null>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/output`),
-  listRunChildren: (sessionId: string, runId: string) =>
-    apiFetch<ChildRun[]>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children`),
-  spawnRunChild: (sessionId: string, runId: string, body: SpawnChildRequest) =>
-    apiFetch<ChildRun>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children`, {
+  listRunChildren: async (sessionId: string, runId: string) => {
+    const result = await apiFetch<ChildRun[]>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children`);
+    return (Array.isArray(result) ? result : []).map(normalizeChildRun);
+  },
+  spawnRunChild: async (sessionId: string, runId: string, body: SpawnChildRequest) =>
+    normalizeChildRun(await apiFetch<ChildRun>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children`, {
       method: 'POST',
       body: jsonBody(body),
-    }),
-  waitRunChildren: (sessionId: string, runId: string, timeoutSeconds = 30, requireAll = true) =>
-    apiFetch<WaitChildrenResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children/wait`, {
-      method: 'POST',
-      body: jsonBody({ timeoutSeconds, requireAll }),
-    }),
+    })),
+  waitRunChildren: async (
+    sessionId: string,
+    runId: string,
+    timeoutSeconds = 30,
+    requireAll = true,
+    childRunIds?: string[],
+  ) =>
+    normalizeWaitChildrenResponse(
+      await apiFetch<WaitChildrenResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/children/wait`, {
+        method: 'POST',
+        body: jsonBody({
+          timeoutSeconds,
+          requireAll,
+          ...(Array.isArray(childRunIds) && childRunIds.length > 0 ? { childRunIds } : {}),
+        }),
+      }),
+    ),
   cancelRunChild: (sessionId: string, runId: string, childRunId: string) =>
     apiFetch<CancelChildResponse>(
       `/sessions/${segment(sessionId)}/runs/${segment(runId)}/children/${segment(childRunId)}/cancel`,

@@ -10,10 +10,12 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
+import type { OutputMode } from '../../types';
 import { cn } from '../../lib/utils';
 import { BrandMark } from '../ui/BrandMark';
 
 export interface WelcomePromptOptions {
+  outputMode?: OutputMode;
   outputContractId?: string | null;
   outputStrategy?: string;
   files?: File[];
@@ -119,6 +121,7 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
       if (staged.length > 0) {
         onPrompt(card.prompt, {
           files: staged.map((item) => item.file),
+          outputMode: 'NONE',
           outputContractId: null,
           source: 'shortcut',
         });
@@ -129,13 +132,16 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
     }
     if (card.id === 'structured') {
       onPrompt(card.prompt, {
+        outputMode: 'CONTRACT',
         outputContractId: structuredContractId,
         outputStrategy: 'AUTO',
         source: 'shortcut',
       });
       return;
     }
-    onPrompt(card.prompt, { outputContractId: null, source: 'shortcut' });
+    // Explicitly opt out of the active profile's default structured contract so approval, batch,
+    // and sub-run delegation scenarios always execute their advertised multi-step workflow.
+    onPrompt(card.prompt, { outputMode: 'NONE', outputContractId: null, source: 'shortcut' });
   }
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>): void {

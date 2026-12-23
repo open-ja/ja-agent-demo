@@ -8,6 +8,7 @@ import {
 } from '../../lib/contextBudget';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/Button';
+import { Popover } from '../ui/Popover';
 
 const RING_RADIUS = 7;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
@@ -62,7 +63,6 @@ export function ContextBudgetMeter() {
   } = useStudio();
   const [open, setOpen] = useState(false);
   const [focusInstructions, setFocusInstructions] = useState('');
-  const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelId = useId();
@@ -71,26 +71,6 @@ export function ContextBudgetMeter() {
     setOpen(false);
     setFocusInstructions('');
   }, [selectedSessionId]);
-
-  useEffect(() => {
-    if (!open) return;
-    const handleOutside = (event: Event): void => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      setOpen(false);
-      triggerRef.current?.focus();
-    };
-    document.addEventListener('pointerdown', handleOutside, true);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', handleOutside, true);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
 
   const effectiveTokens = contextUsage?.effectiveInputTokens ?? 0;
   const inputLimit = contextUsage?.inputLimitTokens || contextUsage?.contextWindowTokens || 0;
@@ -151,15 +131,16 @@ export function ContextBudgetMeter() {
   async function handleCompactClick(): Promise<void> {
     if (compactDisabled) return;
     const trimmed = focusInstructions.trim();
-    const compacted = await compactSession(trimmed || undefined);
-    if (compacted) {
+    const outcome = await compactSession(trimmed || undefined);
+    // CompactOutcome is an object (always truthy); clear instructions only when APPLIED.
+    if (outcome.status === 'APPLIED') {
       setFocusInstructions('');
       closePopover(true);
     }
   }
 
   return (
-    <div ref={rootRef} className="relative inline-flex shrink-0">
+    <div className="relative inline-flex shrink-0">
       <button
         ref={triggerRef}
         type="button"
@@ -208,14 +189,18 @@ export function ContextBudgetMeter() {
         </span>
       </button>
 
-      {open && (
-        <div
-          id={panelId}
-          role="dialog"
-          aria-label="上下文占用详情"
-          className="absolute bottom-full right-0 z-50 mb-2 w-[min(320px,calc(100vw-2rem))] max-w-[320px] animate-fade-slide rounded-2xl border border-line bg-surface p-4 shadow-float"
-        >
-          <div className="flex items-start justify-between gap-2">
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        id={panelId}
+        role="dialog"
+        ariaLabel="上下文占用详情"
+        preferredPlacement="top"
+        align="end"
+        widthPx={320}
+      >
+        <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h3 className="text-xs font-semibold text-ink">上下文占用</h3>
@@ -344,12 +329,11 @@ export function ContextBudgetMeter() {
               {!isCompacting && <Archive className="h-3.5 w-3.5" />}
               {isCompacting ? '正在压缩…' : '立即压缩'}
             </Button>
-            {compactBlockedReason && (
-              <p className="mt-1.5 text-center text-[10px] text-faint">{compactBlockedReason}</p>
-            )}
-          </div>
+          {compactBlockedReason && (
+            <p className="mt-1.5 text-center text-[11px] text-faint">{compactBlockedReason}</p>
+          )}
         </div>
-      )}
+      </Popover>
     </div>
   );
 }

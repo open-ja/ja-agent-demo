@@ -45,6 +45,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,6 +66,10 @@ public final class DemoSimulatedProvider implements ModelProvider {
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoSimulatedProvider.class);
     private static final int MAX_REMEMBERED_RUNS = 256;
     private static final int TEXT_CHUNK_CODE_POINTS = 32;
+    private static final String RISK_REVIEWER_PROFILE_ID = "risk-reviewer";
+    private static final Pattern ORDER_ID_PATTERN = Pattern.compile("ORD-[A-Za-z0-9-]+");
+    private static final Pattern VERDICT_DIRECTIVE =
+            Pattern.compile("(?im)^\\s*VERDICT\\s*:\\s*(PASS|REVIEW_REQUIRED|REJECT)\\b");
     private static final ModelCapabilities FULL_CAPABILITIES = new ModelCapabilities(
             true,
             true,
@@ -150,6 +156,10 @@ public final class DemoSimulatedProvider implements ModelProvider {
             cancellation.throwIfCancelled();
             accumulator.start();
             RequestScript script = script(request, scriptKey);
+            if (isRiskReviewer(request)) {
+                emitRiskReview(accumulator, stream, request, script, cancellation);
+                return;
+            }
             DemoScenario scenario = effectiveScenario(request, script.scenario());
             emitScenario(accumulator, stream, request, script, scenario, cancellation);
         } catch (Throwable error) {
@@ -710,7 +720,14 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 existing);
     }
 
-    /** Resolves the effective scenario from real request shape before prompt-only fallback. */
+    /**
+     * Resolves the effective scenario from real request shape and behavioral intent before applying
+     * the generic structured-output retry fallback.
+     *
+     * <p>Behavioral scenarios such as {@link DemoScenario#SUBRUN}, {@link DemoScenario#LONG},
+     * {@link DemoScenario#INCIDENT}, and {@link DemoScenario#CALC} must keep their tool workflows
+     * even when the default profile attaches an output contract like {@code order-analysis}.
+     */
     private static DemoScenario effectiveScenario(CompletionRequest request, DemoScenario stored) {
         boolean structured = DemoStructuredPayloads.isStructured(request);
         boolean hasAttachments = !DemoStructuredPayloads.attachments(request).isEmpty();
@@ -722,12 +739,14 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 && DemoStructuredPayloads.mentionsOrderOrRefund(prompt)) {
             return DemoScenario.COMBINED;
         }
-        if (stored == DemoScenario.ORDER_REFUND_FLAGSHIP) {
-            return DemoScenario.ORDER_REFUND_FLAGSHIP;
-        }
-        if (stored == DemoScenario.APPROVAL_SINGLE
+        if (stored == DemoScenario.ORDER_REFUND_FLAGSHIP
+                || stored == DemoScenario.APPROVAL_SINGLE
                 || stored == DemoScenario.APPROVAL_BATCH
-                || stored == DemoScenario.APPROVAL_EXPIRY) {
+                || stored == DemoScenario.APPROVAL_EXPIRY
+                || stored == DemoScenario.SUBRUN
+                || stored == DemoScenario.LONG
+                || stored == DemoScenario.INCIDENT
+                || stored == DemoScenario.CALC) {
             return stored;
         }
         if (structured) {
@@ -743,6 +762,125 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     : DemoScenario.GENERAL;
         }
         return stored;
+    }
+
+    /** Returns whether the request is executing under the read-only {@code risk-reviewer} profile. */
+    private static boolean isRiskReviewer(CompletionRequest request) {
+        Object profileId = request.metadata().get("profileId");
+        return profileId != null && RISK_REVIEWER_PROFILE_ID.equals(profileId.toString().strip());
+    }
+
+    /**
+     * Executes the simulated {@code risk-reviewer} child workflow and always emits an explicit
+     * {@code VERDICT: PASS | REVIEW_REQUIRED | REJECT} header backed by real tool evidence.
+     */
+    private void emitRiskReview(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        String prompt = script.originalPrompt() == null ? script.latestUserText() : script.originalPrompt();
+        Matcher matcher = ORDER_ID_PATTERN.matcher(prompt == null ? "" : prompt);
+        String orderId = matcher.find() ? matcher.group() : null;
+        if (orderId != null
+                && hasTool(request, "query_order")
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "query_order") == null) {
+            emitThinking(accumulator,
+                    "正在执行只读风险审核：查询订单 " + orderId + " 与库存状态以生成结构化审核结论。",
+                    cancellation);
+            emitToolCall(accumulator, script, "query_order",
+                    JsonObject.builder().put("orderId", orderId).build(), cancellation);
+            if (hasTool(request, "check_inventory")) {
+                emitToolCall(accumulator, script, "check_inventory",
+                        JsonObject.builder().put("orderId", orderId).build(), cancellation);
+            }
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        if (DemoStructuredPayloads.isStructured(request)) {
+            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            emitStructuredPayload(accumulator, stream, request, script, payload,
+                    "已完成只读风险审核，按请求合同输出结构化结论。",
+                    cancellation);
+            return;
+        }
+        ToolResultMessage orderResult = DemoStructuredPayloads.lastCurrentToolResult(request, "query_order");
+        ToolResultMessage inventoryResult = DemoStructuredPayloads.lastCurrentToolResult(request, "check_inventory");
+        RiskReviewVerdict verdict = evaluateRiskVerdict(orderResult, inventoryResult);
+        List<String> evidence = new ArrayList<>();
+        if (orderId != null) {
+            evidence.add("目标订单：" + orderId);
+        }
+        if (orderResult != null) {
+            evidence.add("query_order：" + (orderResult.isError() ? "ERROR " : "")
+                    + clipText(textOf(orderResult.content()), 180));
+        }
+        if (inventoryResult != null) {
+            evidence.add("check_inventory：" + (inventoryResult.isError() ? "ERROR " : "")
+                    + clipText(textOf(inventoryResult.content()), 180));
+        }
+        if (evidence.isEmpty()) {
+            evidence.add("已完成只读分析任务：" + clipText(prompt, 120));
+        }
+        StringBuilder report = new StringBuilder()
+                .append("VERDICT: ").append(verdict.name()).append('\n')
+                .append("风险审核结论：").append(verdictLabel(verdict)).append('\n')
+                .append("审核依据：\n");
+        for (String line : evidence) {
+            report.append("- ").append(line).append('\n');
+        }
+        String text = report.toString().strip();
+        emitThinking(accumulator, "已核验只读工具证据，输出明确风险审核结论 VERDICT: " + verdict.name() + "。", cancellation);
+        emitText(accumulator, text, cancellation);
+        complete(accumulator, stream, request, script, StopReason.STOP, text);
+    }
+
+    /** Derives the typed risk verdict from real read-only tool results without fabricating PASS. */
+    private static RiskReviewVerdict evaluateRiskVerdict(
+            ToolResultMessage orderResult, ToolResultMessage inventoryResult) {
+        if ((orderResult != null && orderResult.isError())
+                || (inventoryResult != null && inventoryResult.isError())) {
+            return RiskReviewVerdict.REVIEW_REQUIRED;
+        }
+        String combined = ((orderResult == null ? "" : textOf(orderResult.content()))
+                + " "
+                + (inventoryResult == null ? "" : textOf(inventoryResult.content())))
+                .toUpperCase(Locale.ROOT);
+        if (combined.contains("HIGH_RISK")
+                || combined.contains("\"RISKLEVEL\":\"HIGH\"")
+                || combined.contains("\"RISKLEVEL\": \"HIGH\"")
+                || combined.contains("FRAUD")
+                || combined.contains("REJECTED")
+                || combined.contains("BLOCKED")) {
+            return RiskReviewVerdict.REJECT;
+        }
+        if (combined.contains("REVIEW_REQUIRED")
+                || combined.contains("MEDIUM_RISK")
+                || combined.contains("\"RISKLEVEL\":\"MEDIUM\"")
+                || combined.contains("\"RISKLEVEL\": \"MEDIUM\"")
+                || combined.contains("OUT_OF_STOCK")) {
+            return RiskReviewVerdict.REVIEW_REQUIRED;
+        }
+        return RiskReviewVerdict.PASS;
+    }
+
+    /** Returns the operator-facing label matching a {@link RiskReviewVerdict}. */
+    private static String verdictLabel(RiskReviewVerdict verdict) {
+        return switch (verdict) {
+            case PASS -> "低风险，允许继续进入人工退款审批";
+            case REVIEW_REQUIRED -> "存在待核验风险，需人工复核后才能发起退款";
+            case REJECT -> "高风险，拒绝自动发起退款";
+        };
+    }
+
+    /** Clips plain evidence strings cleanly by code point. */
+    private static String clipText(String value, int maximum) {
+        String safe = value == null ? "" : value.replaceAll("\\s+", " ").strip();
+        if (safe.codePointCount(0, safe.length()) <= maximum) {
+            return safe;
+        }
+        return safe.substring(0, safe.offsetByCodePoints(0, maximum)) + "…";
     }
 
     /** Returns a stable run key, or an isolated local key for direct provider use. */
@@ -857,37 +995,54 @@ public final class DemoSimulatedProvider implements ModelProvider {
     }
 
     /**
-     * Validates that the {@code risk-reviewer} subtask completed with a non-empty summary and no
-     * timeout before allowing the flagship workflow to initiate {@code refund_order}.
+     * Validates that the {@code risk-reviewer} subtask completed without timeout and emitted an
+     * explicit, unambiguous {@link RiskReviewVerdict#PASS} before allowing {@code refund_order}.
+     *
+     * <p>A completed child carrying {@code REVIEW_REQUIRED}, {@code REJECT}, conflicting directives,
+     * or no explicit verdict is strictly blocked so misleading "passed" messages are never emitted.
      */
-    private RiskReviewResult validateRiskReview(
+    RiskReviewResult validateRiskReview(
             ToolResultMessage delegate, ToolResultMessage waitResult) {
         if (delegate == null || delegate.isError()) {
-            return RiskReviewResult.blocked("风险审核子任务派生失败，已阻止发起退款并转为人工复核。");
+            return RiskReviewResult.blocked(
+                    RiskReviewVerdict.REVIEW_REQUIRED,
+                    "风险审核子任务派生失败，已阻止发起退款并转为人工复核。");
         }
         String expectedChildRunId = extractChildRunId(delegate);
         if (expectedChildRunId == null || expectedChildRunId.isBlank()) {
-            return RiskReviewResult.blocked("缺少风险审核子任务句柄（childRunId），已阻止发起退款。");
+            return RiskReviewResult.blocked(
+                    RiskReviewVerdict.REVIEW_REQUIRED,
+                    "缺少风险审核子任务句柄（childRunId），已阻止发起退款。");
         }
         if (waitResult == null || waitResult.isError()) {
-            return RiskReviewResult.blocked("风险审核子任务等待失败或未返回结果，已阻止发起退款。");
+            return RiskReviewResult.blocked(
+                    RiskReviewVerdict.REVIEW_REQUIRED,
+                    "风险审核子任务等待失败或未返回结果，已阻止发起退款。");
         }
         String raw = textOf(waitResult.content());
         if (raw == null || !raw.stripLeading().startsWith("{")) {
-            return RiskReviewResult.blocked("wait_subtasks 返回非 JSON 结果，无法核验风险审核结论，已阻止发起退款。");
+            return RiskReviewResult.blocked(
+                    RiskReviewVerdict.REVIEW_REQUIRED,
+                    "wait_subtasks 返回非 JSON 结果，无法核验风险审核结论，已阻止发起退款。");
         }
         JsonObject parsed;
         try {
             parsed = codec.parseObject(raw);
         } catch (RuntimeException error) {
-            return RiskReviewResult.blocked("wait_subtasks 结果 JSON 解析失败，无法核验风险审核结论，已阻止发起退款。");
+            return RiskReviewResult.blocked(
+                    RiskReviewVerdict.REVIEW_REQUIRED,
+                    "wait_subtasks 结果 JSON 解析失败，无法核验风险审核结论，已阻止发起退款。");
         }
         if (!(parsed.get("timedOut") instanceof JsonBoolean timedOut) || timedOut.value()) {
-            return RiskReviewResult.blocked("风险审核子任务（" + expectedChildRunId + "）等待超时，已阻止发起退款。");
+            return RiskReviewResult.blocked(
+                    RiskReviewVerdict.REVIEW_REQUIRED,
+                    "风险审核子任务（" + expectedChildRunId + "）等待超时，已阻止发起退款。");
         }
         JsonArray outcomes = parsed.getArray("outcomes");
         if (outcomes == null || outcomes.size() == 0) {
-            return RiskReviewResult.blocked("风险审核子任务（" + expectedChildRunId + "）未返回任何审核结果，已阻止发起退款。");
+            return RiskReviewResult.blocked(
+                    RiskReviewVerdict.REVIEW_REQUIRED,
+                    "风险审核子任务（" + expectedChildRunId + "）未返回任何审核结果，已阻止发起退款。");
         }
         for (JsonValue item : outcomes.values()) {
             if (!(item instanceof JsonObject outcome)) {
@@ -901,6 +1056,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 String error = stringValue(outcome, "errorMessage");
                 String detail = error == null || error.isBlank() ? "" : "：" + error.strip();
                 return RiskReviewResult.blocked(
+                        RiskReviewVerdict.REVIEW_REQUIRED,
                         "风险审核子任务（" + expectedChildRunId + "）未完成，当前状态="
                                 + (state == null ? "UNKNOWN" : state) + detail + "，已阻止发起退款。");
             }
@@ -910,12 +1066,76 @@ public final class DemoSimulatedProvider implements ModelProvider {
             }
             if (summary == null || summary.isBlank()) {
                 return RiskReviewResult.blocked(
+                        RiskReviewVerdict.REVIEW_REQUIRED,
                         "风险审核子任务（" + expectedChildRunId + "）缺少审核意见摘要，已阻止发起退款。");
             }
-            return RiskReviewResult.passed(summary.strip());
+            String normalizedSummary = summary.strip();
+            RiskReviewVerdict verdict = parseRiskReviewVerdict(normalizedSummary);
+            if (verdict == null) {
+                return RiskReviewResult.blocked(
+                        RiskReviewVerdict.REVIEW_REQUIRED,
+                        "风险审核子任务（" + expectedChildRunId
+                                + "）缺少明确或无冲突的 VERDICT（需为 PASS / REVIEW_REQUIRED / REJECT），"
+                                + "已阻止发起退款并转为人工复核。摘要：" + clipText(normalizedSummary, 240));
+            }
+            return switch (verdict) {
+                case PASS -> RiskReviewResult.passed(normalizedSummary);
+                case REVIEW_REQUIRED -> RiskReviewResult.blocked(
+                        RiskReviewVerdict.REVIEW_REQUIRED,
+                        "风险审核结论为 REVIEW_REQUIRED（需人工复核），未自动发起退款。证据："
+                                + clipText(normalizedSummary, 300));
+                case REJECT -> RiskReviewResult.blocked(
+                        RiskReviewVerdict.REJECT,
+                        "风险审核结论为 REJECT（拒绝），已阻止发起退款。证据："
+                                + clipText(normalizedSummary, 300));
+            };
         }
         return RiskReviewResult.blocked(
+                RiskReviewVerdict.REVIEW_REQUIRED,
                 "wait_subtasks 结果中未找到目标风险审核子任务（" + expectedChildRunId + "），已阻止发起退款。");
+    }
+
+    /** Strictly parses {@code PASS}, {@code REVIEW_REQUIRED}, or {@code REJECT} from child summary. */
+    private RiskReviewVerdict parseRiskReviewVerdict(String summary) {
+        if (summary == null || summary.isBlank()) {
+            return null;
+        }
+        String trimmed = summary.strip();
+        if (trimmed.startsWith("{")) {
+            try {
+                JsonObject parsed = codec.parseObject(trimmed);
+                String rawVerdict = stringValue(parsed, "verdict");
+                return parseVerdictToken(rawVerdict);
+            } catch (RuntimeException ignored) {
+                // Fall through to directive parsing.
+            }
+        }
+        Matcher matcher = VERDICT_DIRECTIVE.matcher(trimmed);
+        RiskReviewVerdict found = null;
+        while (matcher.find()) {
+            RiskReviewVerdict candidate = parseVerdictToken(matcher.group(1));
+            if (candidate == null) {
+                return null;
+            }
+            if (found != null && found != candidate) {
+                return null;
+            }
+            found = candidate;
+        }
+        return found;
+    }
+
+    /** Maps an exact verdict token without accepting fuzzy substrings. */
+    private static RiskReviewVerdict parseVerdictToken(String token) {
+        if (token == null || token.isBlank()) {
+            return null;
+        }
+        return switch (token.strip().toUpperCase(Locale.ROOT)) {
+            case "PASS" -> RiskReviewVerdict.PASS;
+            case "REVIEW_REQUIRED" -> RiskReviewVerdict.REVIEW_REQUIRED;
+            case "REJECT" -> RiskReviewVerdict.REJECT;
+            default -> null;
+        };
     }
 
     /** Emits an explicit escalation response when user input or risk review blocks refunding. */
@@ -959,14 +1179,25 @@ public final class DemoSimulatedProvider implements ModelProvider {
     private record RefundInput(String reason, String method, String error) {
     }
 
+    /** Explicit risk-review verdict emitted by {@code risk-reviewer} and enforced by the flagship loop. */
+    enum RiskReviewVerdict {
+        PASS,
+        REVIEW_REQUIRED,
+        REJECT
+    }
+
     /** Outcome of validating {@code risk-reviewer} subtask execution before refunding. */
-    private record RiskReviewResult(boolean passed, String summary, String blockReason) {
-        private static RiskReviewResult passed(String summary) {
-            return new RiskReviewResult(true, summary, null);
+    record RiskReviewResult(RiskReviewVerdict verdict, String summary, String blockReason) {
+        boolean passed() {
+            return verdict == RiskReviewVerdict.PASS;
         }
 
-        private static RiskReviewResult blocked(String reason) {
-            return new RiskReviewResult(false, null, reason);
+        private static RiskReviewResult passed(String summary) {
+            return new RiskReviewResult(RiskReviewVerdict.PASS, summary, null);
+        }
+
+        private static RiskReviewResult blocked(RiskReviewVerdict verdict, String reason) {
+            return new RiskReviewResult(verdict, null, reason);
         }
     }
 

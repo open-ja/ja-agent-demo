@@ -226,9 +226,8 @@ class DemoObservabilityServiceTest {
         Gauge.builder(MicrometerAgentMetrics.RUN_WAITING, waiting, AtomicLong::doubleValue)
                 .register(registry);
         DemoRuntimeManager manager = mock(DemoRuntimeManager.class);
-        when(manager.activeRunCount()).thenReturn(0);
-        when(manager.unknownOutcomeRunCount()).thenReturn(2);
-        when(manager.totalEstimatedCost()).thenReturn(new BigDecimal("1.23"));
+        when(manager.runStateCounts()).thenReturn(
+                new DemoRuntimeManager.RunStateCounts(0, 0, 2, new BigDecimal("1.23")));
 
         ObservabilitySummary summary = new DemoObservabilityService(
                 registry, manager, (ObservabilityMiddleware) null, new DemoLatencyRecorder()).summary();

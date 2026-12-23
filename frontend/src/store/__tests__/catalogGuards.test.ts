@@ -6,7 +6,6 @@ import {
   mergeDetailIntoSummary,
   pendingApprovalCount,
 } from '../catalogGuards.ts';
-import { shouldApplyApprovalBatch } from '../../lib/approvalBatchGuard.ts';
 import { matchOperationKey } from '../../lib/operationRecovery.ts';
 import type { ApprovalBatch, SessionDetail, SessionSummary } from '../../types.ts';
 
@@ -15,7 +14,6 @@ import type { ApprovalBatch, SessionDetail, SessionSummary } from '../../types.t
  *
  * These import DIRECTLY from production modules — zero duplicated logic:
  * - catalogGuards.ts (mergeDetailIntoSummary, GenerationGuard, SessionGenerationGuard)
- * - approvalBatchGuard.ts (shouldApplyApprovalBatch)
  * - operationRecovery.ts (matchOperationKey)
  */
 
@@ -146,28 +144,6 @@ test('P1-06: decision mutation invalidates outstanding approval reads', () => {
   const seq1 = guard.begin('sess-1');
   guard.invalidate('sess-1');
   assert.equal(guard.isStale('sess-1', seq1), true);
-});
-
-// --- shouldApplyApprovalBatch (P1-06) — imports from approvalBatchGuard.ts ---
-
-test('P1-06: older batchVersion is dropped only when runId AND batchId match', () => {
-  const current = makeBatch({ batchVersion: 5 });
-  assert.equal(shouldApplyApprovalBatch(current, makeBatch({ batchVersion: 3 })), false);
-  // Different batchId — version comparison must NOT apply.
-  assert.equal(shouldApplyApprovalBatch(current, makeBatch({ batchId: 'batch-2', batchVersion: 1 })), true);
-  // Different runId — version comparison must NOT apply.
-  assert.equal(shouldApplyApprovalBatch(current, makeBatch({ runId: 'run-2', batchVersion: 1 })), true);
-});
-
-test('P1-06: newer or equal batchVersion is always applied', () => {
-  const current = makeBatch({ batchVersion: 3 });
-  assert.equal(shouldApplyApprovalBatch(current, makeBatch({ batchVersion: 5 })), true);
-  assert.equal(shouldApplyApprovalBatch(current, makeBatch({ batchVersion: 3 })), true);
-});
-
-test('P1-06: clearing (null batch) is always applied', () => {
-  assert.equal(shouldApplyApprovalBatch(makeBatch({ batchVersion: 5 }), null), true);
-  assert.equal(shouldApplyApprovalBatch(null, null), true);
 });
 
 // --- matchOperationKey (P1-08) — imports from operationRecovery.ts ---

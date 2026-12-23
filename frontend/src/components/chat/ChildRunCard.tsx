@@ -16,6 +16,7 @@ import { Button } from '../ui/Button';
 interface ChildRunCardProps {
   child: ChildRun;
   onOpenSession?: (childSessionId: string) => void;
+  onOpenChildSession?: (child: ChildRun) => void;
   onCancel?: (childRunId: string) => Promise<boolean> | void;
   defaultExpanded?: boolean;
   className?: string;
@@ -69,7 +70,7 @@ function formatDuration(millis: number): string {
 }
 
 /** Collapsible child-run card with live status, result summary and independent-session actions. */
-export function ChildRunCard({ child, onOpenSession, onCancel, defaultExpanded = false, className }: ChildRunCardProps) {
+export function ChildRunCard({ child, onOpenSession, onOpenChildSession, onCancel, defaultExpanded = false, className }: ChildRunCardProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const [cancelling, setCancelling] = useState(false);
@@ -222,8 +223,11 @@ export function ChildRunCard({ child, onOpenSession, onCancel, defaultExpanded =
                 type="button"
                 size="sm"
                 variant="soft"
-                onClick={() => onOpenSession?.(child.childSessionId)}
-                disabled={!onOpenSession}
+                onClick={() => {
+                  if (onOpenChildSession) onOpenChildSession(child);
+                  else onOpenSession?.(child.childSessionId);
+                }}
+                disabled={!onOpenChildSession && !onOpenSession}
                 className="h-7 px-2.5 text-[11px]"
               >
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />

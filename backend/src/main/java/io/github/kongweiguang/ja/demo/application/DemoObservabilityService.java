@@ -96,12 +96,11 @@ public class DemoObservabilityService {
             return unavailable(capturedAt);
         }
         try {
-            long activeRuns = gauge(
-                    MicrometerAgentMetrics.RUN_ACTIVE, runtimeManager::activeRunCount);
-            long waitingRuns = gauge(
-                    MicrometerAgentMetrics.RUN_WAITING, runtimeManager::waitingRunCount);
-            long unknownOutcomeRuns = runtimeManager.unknownOutcomeRunCount();
-            BigDecimal totalEstimatedCost = runtimeManager.totalEstimatedCost();
+            DemoRuntimeManager.RunStateCounts counts = runtimeManager.runStateCounts();
+            long activeRuns = gauge(MicrometerAgentMetrics.RUN_ACTIVE, counts::activeRuns);
+            long waitingRuns = gauge(MicrometerAgentMetrics.RUN_WAITING, counts::waitingRuns);
+            long unknownOutcomeRuns = counts.unknownOutcomeRuns();
+            BigDecimal totalEstimatedCost = counts.totalEstimatedCost();
             long completedRuns = Math.round(
                     counterSum(MicrometerAgentMetrics.RUN, "outcome", "success"));
             long failedRuns = Math.round(
