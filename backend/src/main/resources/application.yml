@@ -31,7 +31,7 @@ ja:
       provider: ${JA_LLM_PROVIDER:magpie}
       name: ${JA_LLM_MODEL:auto/deepseek-v4.1-flash}
       api: ${JA_LLM_API:openai-completions}
-      endpoint: ${JA_LLM_BASE_URL:http://127.0.0.1:3425/v1}
+      base-url: ${JA_LLM_BASE_URL:http://127.0.0.1:3425/v1}
       credential-id: ${JA_LLM_CREDENTIAL_ID:}
       thinking-level: ${JA_LLM_THINKING_LEVEL:HIGH}
     system-prompt: ${JA_DEMO_SYSTEM_PROMPT:You are Ja, a reliable Java 21 backend agent assistant.}

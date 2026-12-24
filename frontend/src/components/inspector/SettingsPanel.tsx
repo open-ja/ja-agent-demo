@@ -51,12 +51,13 @@ interface Preset {
   endpoint: string;
 }
 
+// Quick-fill presets only populate provider/protocol/model/base URL; they never add protocol types.
 const presets: Preset[] = [
-  { id: 'magpie', label: 'Magpie (本地 DeepSeek)', provider: 'magpie', api: 'openai-completions', model: 'auto/deepseek-v4.1-flash', endpoint: '' },
-  { id: 'openai', label: 'OpenAI Responses', provider: 'openai', api: 'openai-responses', model: 'gpt-4.1-mini', endpoint: 'https://api.openai.com/v1' },
-  { id: 'anthropic', label: 'Anthropic Claude', provider: 'anthropic', api: 'anthropic-messages', model: 'claude-sonnet-4-5', endpoint: 'https://api.anthropic.com' },
-  { id: 'gemini', label: 'Google Gemini', provider: 'google', api: 'google-gemini', model: 'gemini-2.5-flash', endpoint: 'https://generativelanguage.googleapis.com' },
-  { id: 'deepseek', label: 'DeepSeek Official', provider: 'deepseek', api: 'openai-completions', model: 'deepseek-chat', endpoint: 'https://api.deepseek.com' },
+  { id: 'magpie', label: 'Magpie 预设（本地 DeepSeek）', provider: 'magpie', api: 'openai-completions', model: 'auto/deepseek-v4.1-flash', endpoint: '' },
+  { id: 'openai', label: 'OpenAI 预设（Responses）', provider: 'openai', api: 'openai-responses', model: 'gpt-4.1-mini', endpoint: 'https://api.openai.com/v1' },
+  { id: 'anthropic', label: 'Anthropic 预设（Messages）', provider: 'anthropic', api: 'anthropic-messages', model: 'claude-sonnet-4-5', endpoint: 'https://api.anthropic.com' },
+  { id: 'gemini', label: 'Gemini 预设', provider: 'google', api: 'google-gemini', model: 'gemini-2.5-flash', endpoint: 'https://generativelanguage.googleapis.com' },
+  { id: 'deepseek', label: 'DeepSeek 预设（OpenAI 兼容）', provider: 'deepseek', api: 'openai-completions', model: 'deepseek-chat', endpoint: 'https://api.deepseek.com' },
 ];
 
 const inputClass = 'h-10 w-full rounded-xl border border-line bg-surface px-3 text-xs text-ink outline-none transition placeholder:text-faint focus:border-accent/45 focus:ring-2 focus:ring-accent/10';
@@ -286,10 +287,11 @@ export function SettingsPanel() {
         </section>
 
         <section>
-          <div className="mb-2 flex items-center justify-between">
+          <div className="mb-1 flex items-center justify-between">
             <h3 className="text-[11px] font-medium text-muted">快捷预设</h3>
             <span className="text-[9px] text-faint">填入表单，保存后生效</span>
           </div>
+          <p className="mb-2 text-[10px] leading-4 text-faint">预设只是 4 种协议（API）下的常用模型与地址组合，不会新增协议类型。</p>
           <div className="flex flex-wrap gap-1.5">
             {presets.map((preset) => (
               <button key={preset.id} type="button" onClick={() => applyPreset(preset)} className={cn('rounded-full border px-2.5 py-1.5 text-[10px] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent', form.provider === preset.provider && form.model === preset.model ? 'border-accent/30 bg-accent/[0.08] text-accent' : 'border-line bg-surface/60 text-muted hover:border-accent/20 hover:text-ink')}>
@@ -306,13 +308,13 @@ export function SettingsPanel() {
               <input value={form.provider} onChange={(event) => update('provider', event.target.value)} className={cn(inputClass, 'font-mono')} autoCapitalize="none" spellCheck={false} />
             </label>
             <label>
-              <span className={labelClass}>API</span>
+              <span className={labelClass}>协议（API）</span>
               <select value={form.api} onChange={(event) => update('api', event.target.value as ConfigApi)} className={inputClass}>
-                <option value="openai-completions">openai-completions</option>
-                <option value="openai-responses">openai-responses</option>
-                <option value="anthropic-messages">anthropic-messages</option>
-                <option value="google-gemini">google-gemini (Gemini)</option>
-                <option value="demo-sim">demo-sim</option>
+                <option value="openai-completions">openai-completions（OpenAI Chat Completions）</option>
+                <option value="openai-responses">openai-responses（OpenAI Responses）</option>
+                <option value="anthropic-messages">anthropic-messages（Anthropic Messages）</option>
+                <option value="google-gemini">google-gemini（Google Gemini）</option>
+                <option value="demo-sim">demo-sim（本地模拟）</option>
               </select>
             </label>
           </div>
@@ -321,9 +323,9 @@ export function SettingsPanel() {
             <input value={form.model} onChange={(event) => update('model', event.target.value)} className={cn(inputClass, 'font-mono')} placeholder="auto/deepseek-v4.1-flash" autoCapitalize="none" spellCheck={false} />
           </label>
           <label className="block">
-            <span className={labelClass}>Endpoint</span>
+            <span className={labelClass}>Base URL / Endpoint</span>
             <input type="url" value={form.endpoint} onChange={(event) => update('endpoint', event.target.value)} className={cn(inputClass, 'font-mono text-[11px]')} placeholder="留空使用服务端内置 Magpie 接入" autoCapitalize="none" spellCheck={false} />
-            <span className="mt-1.5 block text-[10px] leading-4 text-faint">Magpie 预设留空以使用服务端本机接入；独立网关请填写完整地址。</span>
+            <span className="mt-1.5 block text-[10px] leading-4 text-faint">可填写服务根地址、版本化 Base URL 或完整协议端点，服务端会按所选协议自动补全；Magpie 预设留空以使用服务端本机接入。</span>
           </label>
 
           <div>

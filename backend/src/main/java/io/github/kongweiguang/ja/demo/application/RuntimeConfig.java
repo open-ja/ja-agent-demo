@@ -226,9 +226,9 @@ public record RuntimeConfig(
         String name = model.getName() == null || model.getName().isBlank()
                 ? defaultModel(provider, api)
                 : model.getName();
-        String endpoint = model.getEndpoint() == null
+        String endpoint = model.getBaseUrl() == null
                 ? defaultEndpoint(provider, api)
-                : model.getEndpoint().toString();
+                : model.getBaseUrl();
         String prompt = properties.getSystemPrompt() == null || properties.getSystemPrompt().isBlank()
                 ? DEFAULT_PROMPT
                 : properties.getSystemPrompt();
@@ -310,24 +310,24 @@ public record RuntimeConfig(
         return "gpt-4.1-mini";
     }
 
-    /** Returns the conventional complete protocol endpoint used when no URL was supplied. */
+    /** Returns the conventional protocol base URL used when no URL was supplied. */
     public static String defaultEndpoint(String provider, String api) {
         if ("magpie".equalsIgnoreCase(provider)) {
             return DEFAULT_MAGPIE_ENDPOINT;
         }
         if (ModelApi.ANTHROPIC_MESSAGES.equals(api)) {
-            return "https://api.anthropic.com/v1/messages";
+            return "https://api.anthropic.com/v1";
         }
         if (ModelApi.GOOGLE_GEMINI.equals(api)) {
             return "https://generativelanguage.googleapis.com/v1beta";
         }
         if (ModelApi.OPENAI_RESPONSES.equals(api)) {
-            return "https://api.openai.com/v1/responses";
+            return "https://api.openai.com/v1";
         }
         if ("deepseek".equalsIgnoreCase(provider)) {
-            return "https://api.deepseek.com/chat/completions";
+            return "https://api.deepseek.com";
         }
-        return "https://api.openai.com/v1/chat/completions";
+        return "https://api.openai.com/v1";
     }
 
     /** Normalizes the two public mode values without accepting silent typos. */

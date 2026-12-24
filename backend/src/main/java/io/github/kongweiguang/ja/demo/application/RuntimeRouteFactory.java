@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
+import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
 import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
+import io.github.kongweiguang.ja.ai.model.ModelRouteSupport;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
@@ -88,11 +90,15 @@ final class RuntimeRouteFactory {
         URI endpoint = endpoint(config);
         CompatibilityProfile compatibility = switch (api) {
             case ModelApi.OPENAI_COMPLETIONS -> "deepseek".equals(provider)
-                    ? CompatibilityProfile.deepSeek()
+                    ? CompatibilityProfile.builder()
+                            .supportsStreamUsage(true)
+                            .supportsReasoningEffort(false)
+                            .reasoningContentField("reasoning_content")
+                            .build()
                     : CompatibilityProfile.standard();
             case ModelApi.OPENAI_RESPONSES, ModelApi.ANTHROPIC_MESSAGES, ModelApi.GOOGLE_GEMINI ->
                     CompatibilityProfile.standard();
-            default -> CompatibilityProfile.openAiCompatible();
+            default -> CompatibilityProfile.conservative();
         };
         ModelCapabilities capabilities = resolveCapabilities(config, endpoint, demoProperties);
         return new ModelRef(
@@ -445,7 +451,7 @@ final class RuntimeRouteFactory {
     private static URI endpoint(RuntimeConfig config) {
         String configured = config.endpoint();
         if (configured == null || configured.isBlank()) {
-            return URI.create(RuntimeConfig.defaultEndpoint(config.provider(), config.api()));
+            configured = RuntimeConfig.defaultEndpoint(config.provider(), config.api());
         }
         try {
             String normalizedConfigured = configured.trim().replaceAll("/+$", "");
@@ -459,23 +465,9 @@ final class RuntimeRouteFactory {
                 throw new IllegalArgumentException(
                         "endpoint must be an HTTP(S) URL without credentials, query, or fragment");
             }
-            String path = uri.getPath() == null ? "" : uri.getPath();
-            if (path.endsWith("/chat/completions")
-                    || path.endsWith("/responses")
-                    || path.endsWith("/messages")
-                    || ModelApi.GOOGLE_GEMINI.equals(config.api())) {
-                return uri;
-            }
-            String suffix = switch (config.api()) {
-                case ModelApi.OPENAI_COMPLETIONS -> path.isEmpty() && !"deepseek".equalsIgnoreCase(config.provider())
-                        ? "/v1/chat/completions"
-                        : "/chat/completions";
-                case ModelApi.OPENAI_RESPONSES -> path.isEmpty() ? "/v1/responses" : "/responses";
-                case ModelApi.ANTHROPIC_MESSAGES -> path.isEmpty() ? "/v1/messages" : "/messages";
-                default -> "";
-            };
-            return URI.create(normalizedConfigured + suffix);
-        } catch (IllegalArgumentException error) {
+            return ModelRouteSupport.resolveEndpoint(
+                    config.api(), config.model(), normalizedConfigured);
+        } catch (IllegalArgumentException | JaException error) {
             throw new IllegalArgumentException("Invalid model endpoint", error);
         }
     }

@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.demo.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.MediaModality;
@@ -499,6 +500,92 @@ class RuntimeRouteFactoryTest {
                 "https://api.anthropic.com/v1/responses")).capabilities();
         assertThat(anthropicOnOpenAiApi.supportsModality(MediaModality.IMAGE)).isFalse();
         assertThat(anthropicOnOpenAiApi.namedToolChoice()).isFalse();
+    }
+
+    /**
+     * DeepSeek retains explicit streaming usage and reasoning-content compatibility without the
+     * removed provider-specific preset.
+     */
+    @Test
+    void deepSeekCompatibilityProfileIsExplicitAndConservativeOnReasoningEffort() {
+        ModelRef deepseek = RuntimeRouteFactory.modelRef(live(
+                "deepseek",
+                ModelApi.OPENAI_COMPLETIONS,
+                "deepseek-chat",
+                "https://api.deepseek.com"));
+
+        assertThat(deepseek.compatibility().supportsStreamUsage()).isTrue();
+        assertThat(deepseek.compatibility().supportsReasoningEffort()).isFalse();
+        assertThat(deepseek.compatibility().reasoningContentField()).isEqualTo("reasoning_content");
+    }
+
+    /**
+     * Endpoint expansion delegates to protocol-first routing so bare origins, versioned bases, and
+     * complete endpoints are idempotent across all four real protocols.
+     */
+    @Test
+    void endpointExpansionDelegatesToProtocolRouteSupport() {
+        assertThat(RuntimeRouteFactory.modelRef(live(
+                "deepseek", ModelApi.OPENAI_COMPLETIONS, "deepseek-chat", "https://api.deepseek.com"))
+                .endpoint().toString())
+                .isEqualTo("https://api.deepseek.com/v1/chat/completions");
+        assertThat(RuntimeRouteFactory.modelRef(live(
+                "deepseek", ModelApi.ANTHROPIC_MESSAGES, "deepseek-chat",
+                "https://api.deepseek.com/anthropic"))
+                .endpoint().toString())
+                .isEqualTo("https://api.deepseek.com/anthropic/v1/messages");
+        assertThat(RuntimeRouteFactory.modelRef(live(
+                "magpie", ModelApi.OPENAI_COMPLETIONS, "auto/deepseek-v4.1-flash",
+                "http://127.0.0.1:3425/v1/"))
+                .endpoint().toString())
+                .isEqualTo("http://127.0.0.1:3425/v1/chat/completions");
+        assertThat(RuntimeRouteFactory.modelRef(live(
+                "openai", ModelApi.OPENAI_RESPONSES, "gpt-4.1-mini", "https://api.openai.com/v1"))
+                .endpoint().toString())
+                .isEqualTo("https://api.openai.com/v1/responses");
+        assertThat(RuntimeRouteFactory.modelRef(live(
+                "anthropic", ModelApi.ANTHROPIC_MESSAGES, "claude-sonnet-4-5",
+                "https://api.anthropic.com"))
+                .endpoint().toString())
+                .isEqualTo("https://api.anthropic.com/v1/messages");
+        assertThat(RuntimeRouteFactory.modelRef(live(
+                "google", ModelApi.GOOGLE_GEMINI, "gemini-2.5-flash",
+                "https://generativelanguage.googleapis.com/v1beta"))
+                .endpoint().toString())
+                .isEqualTo("https://generativelanguage.googleapis.com/v1beta/models/"
+                        + "gemini-2.5-flash:streamGenerateContent?alt=sse");
+
+        assertThat(RuntimeConfig.defaultEndpoint("deepseek", ModelApi.OPENAI_COMPLETIONS))
+                .isEqualTo("https://api.deepseek.com");
+        assertThat(RuntimeRouteFactory.modelRef(live(
+                "deepseek", ModelApi.OPENAI_COMPLETIONS, "deepseek-chat", ""))
+                .endpoint().toString())
+                .isEqualTo("https://api.deepseek.com/v1/chat/completions");
+    }
+
+    /** Demo's strict URL validation still rejects credentials, queries, fragments, and conflicts. */
+    @Test
+    void endpointValidationRemainsStrictBeforeDelegation() {
+        assertThatThrownBy(() -> RuntimeRouteFactory.modelRef(live(
+                "openai", ModelApi.OPENAI_COMPLETIONS, "gpt-4.1-mini",
+                "https://user:pass@api.openai.com/v1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid model endpoint");
+        assertThatThrownBy(() -> RuntimeRouteFactory.modelRef(live(
+                "openai", ModelApi.OPENAI_COMPLETIONS, "gpt-4.1-mini",
+                "https://api.openai.com/v1?key=1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid model endpoint");
+        assertThatThrownBy(() -> RuntimeRouteFactory.modelRef(live(
+                "openai", ModelApi.OPENAI_COMPLETIONS, "gpt-4.1-mini",
+                "https://api.openai.com/v1#fragment")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid model endpoint");
+        assertThatThrownBy(() -> RuntimeRouteFactory.modelRef(live(
+                "openai", ModelApi.OPENAI_COMPLETIONS, "gpt-4.1-mini",
+                "https://api.openai.com/v1/messages")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid model endpoint");
     }
 
     /** Builds one live runtime config bound to the supplied route. */

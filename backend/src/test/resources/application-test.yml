@@ -12,7 +12,7 @@ ja:
       provider: demo
       name: ja-demo-sim
       api: demo-sim
-      endpoint: http://localhost/demo-sim
+      base-url: http://localhost/demo-sim
       credential-id: DEMO_API_KEY
       thinking-level: MEDIUM
     retry:
