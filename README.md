@@ -1,6 +1,14 @@
+<!-- @author kongweiguang -->
+
 # Ja Agent Demo
 
-`ja-agent-demo` 是 `io.github.kongweiguang:ja-agent-*` 的独立参考应用：后端使用 Java 21、Spring Boot 3.5 和真实 Ja Agent Runtime，前端使用 Vite。兼容协议 API 包括 OpenAI Completions / Responses、Anthropic Messages、DeepSeek（OpenAI-compatible）和 Google Gemini。
+[![OpenJa](https://img.shields.io/badge/Community-OpenJa-06D6E8.svg)](https://github.com/open-ja)
+[![Ja Core](https://img.shields.io/badge/Framework-Ja%201.0-111316.svg)](https://github.com/open-ja/ja)
+[![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://open-ja.github.io/ja-docs/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#快速启动本机-magpie-零配置)
+
+`ja-agent-demo` 是 **[OpenJa](https://github.com/open-ja)** 社区下 `io.github.kongweiguang:ja-agent-*` 的独立参考应用：后端使用 Java 21、Spring Boot 3.5 和真实 [Ja Agent Runtime](https://github.com/open-ja/ja)（[官方文档](https://open-ja.github.io/ja-docs/)），前端使用 Vite。兼容协议 API 包括 OpenAI Completions / Responses、Anthropic Messages、DeepSeek（OpenAI-compatible）和 Google Gemini。
 
 - Maven 后端：`backend/`，独立 Maven 工程，根包 `io.github.kongweiguang.ja.demo`
 - 前端：`frontend/`，独立前端工程；后端不修改该目录
