@@ -81,11 +81,56 @@ test('P1-02C: normalizeOriginForScope resolves URL origin for non-empty endpoint
   );
 });
 
-test('P1-02C: normalizeOriginForScope uses canonical builtin key for empty endpoint', () => {
-  const magpie = normalizeOriginForScope('', 'magpie', 'openai-completions');
+test('P1-02C: normalizeOriginForScope resolves empty endpoint to effective default origin', () => {
+  const magpieBlank = normalizeOriginForScope('', 'magpie', 'openai-completions');
+  const magpieExplicit = normalizeOriginForScope(
+    'http://127.0.0.1:3425/v1',
+    'magpie',
+    'openai-completions',
+  );
+  assert.equal(magpieBlank, magpieExplicit);
+  assert.equal(magpieBlank, 'http://127.0.0.1:3425');
+
   const deepseek = normalizeOriginForScope('', 'deepseek', 'openai-completions');
-  assert.notEqual(magpie, deepseek);
-  assert.match(magpie, /^builtin:/);
+  assert.notEqual(magpieBlank, deepseek);
+  assert.equal(deepseek, 'https://api.deepseek.com');
+});
+
+test('P1-04: blank endpoint equals its effective canonical default origin', () => {
+  assert.equal(
+    normalizeOriginForScope('', 'anthropic', 'anthropic-messages'),
+    normalizeOriginForScope('https://api.anthropic.com/v1', 'anthropic', 'anthropic-messages'),
+  );
+  assert.equal(
+    normalizeOriginForScope('', 'anthropic', 'anthropic-messages'),
+    'https://api.anthropic.com',
+  );
+  assert.equal(
+    normalizeOriginForScope('', 'openai', 'openai-responses'),
+    normalizeOriginForScope('https://api.openai.com/v1', 'openai', 'openai-responses'),
+  );
+  assert.equal(
+    normalizeOriginForScope('', 'google', 'google-gemini'),
+    normalizeOriginForScope(
+      'https://generativelanguage.googleapis.com/v1beta',
+      'google',
+      'google-gemini',
+    ),
+  );
+  assert.equal(
+    shouldClearUnsavedApiKey(
+      { provider: 'anthropic', api: 'anthropic-messages', endpoint: '' },
+      { provider: 'anthropic', api: 'anthropic-messages', endpoint: 'https://api.anthropic.com/v1' },
+    ),
+    false,
+  );
+});
+
+test('P1-04: unknown custom provider with blank endpoint falls back to canonical key', () => {
+  assert.match(
+    normalizeOriginForScope('', 'custom-provider', 'openai-completions'),
+    /^builtin:custom-provider:openai-completions$/,
+  );
 });
 
 test('P1-02C: normalizeOriginForScope falls back to raw string for invalid URLs', () => {

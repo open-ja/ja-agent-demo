@@ -7,6 +7,8 @@
  * edits (model, maxTurns, toolExecutionMode, temperature, …) preserve the unsaved key.
  */
 
+import { defaultEndpoint } from './endpointPreview.ts';
+
 export interface CredentialScopeDraft {
   provider: string;
   api: string;
@@ -16,10 +18,9 @@ export interface CredentialScopeDraft {
 /**
  * Resolves the effective normalized origin used for credential-scope comparison.
  *
- * When `endpoint` is non-empty, its URL origin (protocol + host + port) is the scope identity.
- * When `endpoint` is empty, the provider/api pair forms a canonical key — so switching provider
- * with an empty endpoint (e.g. magpie → openai) DOES change the scope even though both
- * endpoints are blank.
+ * A blank endpoint resolves through the same protocol/provider defaults as the backend, so a
+ * blank endpoint and its effective default URL normalize to the exact same origin. Unknown
+ * custom providers without a default keep a canonical fallback key so scope changes still clear.
  */
 export function normalizeOriginForScope(endpoint: string, provider: string, api: string): string {
   const trimmed = endpoint.trim();
@@ -30,8 +31,18 @@ export function normalizeOriginForScope(endpoint: string, provider: string, api:
       return trimmed;
     }
   }
-  // Empty endpoint: the backend resolves the destination from provider/api. Use a canonical
-  // key so a provider or api change is detected even when both endpoints are blank.
+  try {
+    const effective = defaultEndpoint(provider, api);
+    if (effective) {
+      try {
+        return new URL(effective).origin;
+      } catch {
+        return effective;
+      }
+    }
+  } catch {
+    // Custom provider with blank endpoint: fall through to a canonical scope key.
+  }
   return `builtin:${provider.trim().toLowerCase()}:${api.trim().toLowerCase()}`;
 }
 

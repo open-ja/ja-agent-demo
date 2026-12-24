@@ -301,8 +301,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
         ProviderRegistry initialRegistry = buildProviderRegistry(initialCredentials);
         AgentRuntime initialRuntime = buildRuntime(initial, initialCredentials, initialRegistry);
         credentialResolver.commit(initialCredentials);
-        currentGeneration.set(new Generation(
-                new RuntimeSnapshot(initial, initialCredentials, initialRegistry), initialRuntime));
+        RuntimeSnapshot initialSnapshot = new RuntimeSnapshot(
+                initial, initialCredentials, initialRegistry, initialRuntime.model().capabilities());
+        currentGeneration.set(new Generation(initialSnapshot, initialRuntime));
     }
 
     /** Returns the shared Ja 1.0 {@link AgentStore} across all runtime generations. */
@@ -335,9 +336,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return currentSnapshot().config();
     }
 
-    /** Returns the active model's truthful capabilities. */
+    /** Returns the active model's truthful capabilities from the same atomic snapshot. */
     public ModelCapabilities currentModelCapabilities() {
-        return currentRuntime().model().capabilities();
+        return currentSnapshot().modelCapabilities();
     }
 
     /** Returns the registered immutable {@link RunProfile} list in stable presentation order. */
@@ -496,9 +497,22 @@ public final class DemoRuntimeManager implements AutoCloseable {
      * child admission from entering between the check and publication.
      */
     public RuntimeConfig updateConfig(RuntimeConfigUpdate update) {
+        return applyConfigUpdate(update).config();
+    }
+
+    /**
+     * Applies a validated partial configuration change and returns the exact committed snapshot
+     * (config + route-scoped credentials + capabilities) so REST responses stay atomic.
+     */
+    public RuntimeSnapshot updateConfigSnapshot(RuntimeConfigUpdate update) {
+        return applyConfigUpdate(update);
+    }
+
+    /** Shared hot-swap implementation returning the newly published immutable snapshot. */
+    private RuntimeSnapshot applyConfigUpdate(RuntimeConfigUpdate update) {
         Objects.requireNonNull(update, "update");
         Generation previous;
-        RuntimeConfig nextConfig;
+        RuntimeSnapshot nextSnapshot;
         synchronized (lifecycleLock) {
             ensureOpen();
             previous = currentGeneration.get();
@@ -509,14 +523,16 @@ public final class DemoRuntimeManager implements AutoCloseable {
                     throw new SessionConflictException(
                             "runtime", "Cannot update configuration while runs are active or suspended");
                 }
-                nextConfig = RuntimeRouteFactory.mergedConfig(previous.snapshot().config(), update);
+                RuntimeConfig nextConfig = RuntimeRouteFactory.mergedConfig(
+                        previous.snapshot().config(), update);
                 DemoCredentialResolver.RouteScopedCredentials nextCredentials = credentialResolver.prepare(
                         nextConfig, update.apiKey(), Boolean.TRUE.equals(update.clearApiKey()));
                 ProviderRegistry nextRegistry = buildProviderRegistry(nextCredentials);
                 AgentRuntime nextRuntime = buildRuntime(nextConfig, nextCredentials, nextRegistry);
                 credentialResolver.commit(nextCredentials);
-                currentGeneration.set(new Generation(
-                        new RuntimeSnapshot(nextConfig, nextCredentials, nextRegistry), nextRuntime));
+                nextSnapshot = new RuntimeSnapshot(
+                        nextConfig, nextCredentials, nextRegistry, nextRuntime.model().capabilities());
+                currentGeneration.set(new Generation(nextSnapshot, nextRuntime));
                 published = true;
             } finally {
                 if (!published) {
@@ -525,7 +541,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
             }
         }
         drainAndCloseRuntime(previous.runtime(), "hot-swap");
-        return nextConfig;
+        return nextSnapshot;
     }
 
     /** Scans each stored run once while the generation switch gate blocks new execution reservations. */
@@ -2051,9 +2067,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .costEstimator(DEMO_COST_ESTIMATOR)
                 .costPolicy(CostPolicy.REQUIRE_PRICING)
                 .autoRecovery(true)
-                .profile(orderAssistantProfile(primaryModel, config.thinkingLevel(), toolExecutionPolicy))
-                .profile(riskReviewerProfile(primaryModel, toolExecutionPolicy))
-                .profile(generalAssistantProfile(primaryModel, config.thinkingLevel(), toolExecutionPolicy))
+                .profile(orderAssistantProfile(
+                        primaryModel, config.thinkingLevel(), toolExecutionPolicy, config.systemPrompt()))
+                .profile(riskReviewerProfile(primaryModel, toolExecutionPolicy, config.systemPrompt()))
+                .profile(generalAssistantProfile(
+                        primaryModel, config.thinkingLevel(), toolExecutionPolicy, config.systemPrompt()))
                 .defaultProfile(ORDER_ASSISTANT_PROFILE_ID);
 
         toolScanner.scan(applicationContext);
@@ -2107,13 +2125,27 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 defaults.timeout(), mode, maxConcurrent, defaults.maxReplayAttempts());
     }
 
+    /**
+     * Composes the saved user System Prompt with a role instruction so Settings changes take
+     * effect across every registered profile while preserving each role's guardrails.
+     */
+    private static String composeProfileSystemPrompt(String roleInstruction, String savedSystemPrompt) {
+        String custom = savedSystemPrompt == null ? "" : savedSystemPrompt.trim();
+        return custom.isEmpty() ? roleInstruction : roleInstruction + "\n\n" + custom;
+    }
+
     /** Builds the flagship {@code order-assistant} profile. */
     private static RunProfile orderAssistantProfile(
-            ModelRef defaultModel, ThinkingLevel thinkingLevel, ToolExecutionPolicy toolExecutionPolicy) {
+            ModelRef defaultModel,
+            ThinkingLevel thinkingLevel,
+            ToolExecutionPolicy toolExecutionPolicy,
+            String savedSystemPrompt) {
         return RunProfile.builder(ORDER_ASSISTANT_PROFILE_ID, defaultModel)
                 .displayName("订单助手")
                 .description("旗舰订单退款分析助手：支持查单、库存核验、交互补全、风险子任务审核与审批退款")
-                .systemPrompt("你是订单退款分析助手。处理退款前应核验订单与库存，必要时使用 ask_user 补充退款原因，派生 risk-reviewer 子任务审核风险，最后通过 refund_order 发起人工审批退款。")
+                .systemPrompt(composeProfileSystemPrompt(
+                        "你是订单退款分析助手。处理退款前应核验订单与库存，必要时使用 ask_user 补充退款原因，派生 risk-reviewer 子任务审核风险，最后通过 refund_order 发起人工审批退款。",
+                        savedSystemPrompt))
                 .allowedTools(ORDER_ASSISTANT_TOOLS)
                 .mcpServerIds(Set.of())
                 .defaultBudget(RunBudget.builder()
@@ -2132,11 +2164,15 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     /** Builds the read-only {@code risk-reviewer} child reviewer profile. */
     private static RunProfile riskReviewerProfile(
-            ModelRef defaultModel, ToolExecutionPolicy toolExecutionPolicy) {
+            ModelRef defaultModel,
+            ToolExecutionPolicy toolExecutionPolicy,
+            String savedSystemPrompt) {
         return RunProfile.builder(RISK_REVIEWER_PROFILE_ID, defaultModel)
                 .displayName("风险审核员")
                 .description("只读子任务审核角色：仅允许查询订单、核验库存与安全计算")
-                .systemPrompt("你是只读风险审核员。仅使用 query_order、check_inventory 与 calculate 核验风险，严禁发起退款或修改状态。")
+                .systemPrompt(composeProfileSystemPrompt(
+                        "你是只读风险审核员。仅使用 query_order、check_inventory 与 calculate 核验风险，严禁发起退款或修改状态。",
+                        savedSystemPrompt))
                 .allowedTools(RISK_REVIEWER_TOOLS)
                 .mcpServerIds(Set.of())
                 .defaultBudget(RunBudget.builder()
@@ -2154,11 +2190,16 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     /** Builds the general-purpose {@code general-assistant} profile. */
     private static RunProfile generalAssistantProfile(
-            ModelRef defaultModel, ThinkingLevel thinkingLevel, ToolExecutionPolicy toolExecutionPolicy) {
+            ModelRef defaultModel,
+            ThinkingLevel thinkingLevel,
+            ToolExecutionPolicy toolExecutionPolicy,
+            String savedSystemPrompt) {
         return RunProfile.builder(GENERAL_ASSISTANT_PROFILE_ID, defaultModel)
                 .displayName("通用助手")
                 .description("通用 Java 21 后端助手：支持计算、知识检索、诊断长任务、技能加载与交互提问")
-                .systemPrompt("你是 Ja 1.0 通用后端助手，善于排查故障、计算分析、加载技能与协作提问。")
+                .systemPrompt(composeProfileSystemPrompt(
+                        "你是 Ja 1.0 通用后端助手，善于排查故障、计算分析、加载技能与协作提问。",
+                        savedSystemPrompt))
                 .allowedTools(GENERAL_ASSISTANT_TOOLS)
                 .mcpServerIds(Set.of())
                 .defaultBudget(RunBudget.builder()
@@ -2271,11 +2312,16 @@ public final class DemoRuntimeManager implements AutoCloseable {
         }
     }
 
-    /** Atomic snapshot of non-secret config, route-scoped credentials, and provider registry. */
+    /** Atomic snapshot of non-secret config, credentials, provider registry, and capabilities. */
     public record RuntimeSnapshot(
             RuntimeConfig config,
             DemoCredentialResolver.RouteScopedCredentials credentials,
-            ProviderRegistry providerRegistry) {
+            ProviderRegistry providerRegistry,
+            ModelCapabilities modelCapabilities) {
+        /** Convenience alias for the active model's truthful capabilities. */
+        public ModelCapabilities capabilities() {
+            return modelCapabilities;
+        }
     }
 
     /** Accepted or queued run submission outcome. */

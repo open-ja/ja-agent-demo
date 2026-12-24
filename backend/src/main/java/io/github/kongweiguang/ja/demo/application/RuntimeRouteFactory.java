@@ -88,20 +88,19 @@ final class RuntimeRouteFactory {
         String api = config.api();
         String provider = config.provider();
         URI endpoint = endpoint(config);
-        CompatibilityProfile compatibility = switch (api) {
-            case ModelApi.OPENAI_COMPLETIONS -> "deepseek".equals(provider)
-                    ? CompatibilityProfile.builder()
-                            .supportsStreamUsage(true)
-                            .supportsReasoningEffort(false)
-                            .reasoningContentField("reasoning_content")
-                            .build()
-                    : CompatibilityProfile.standard();
-            case ModelApi.OPENAI_RESPONSES, ModelApi.ANTHROPIC_MESSAGES, ModelApi.GOOGLE_GEMINI ->
-                    CompatibilityProfile.standard();
-            default -> CompatibilityProfile.conservative();
-        };
+        CompatibilityProfile compatibility;
+        if (ModelApi.OPENAI_COMPLETIONS.equals(api)
+                && DEEPSEEK_ORIGIN.equals(DemoCredentialResolver.normalizedOrigin(config))) {
+            compatibility = CompatibilityProfile.builder()
+                    .supportsStreamUsage(true)
+                    .supportsReasoningEffort(false)
+                    .reasoningContentField("reasoning_content")
+                    .build();
+        } else {
+            compatibility = ModelRouteSupport.defaultCompatibility(api, endpoint);
+        }
         ModelCapabilities capabilities = resolveCapabilities(config, endpoint, demoProperties);
-        return new ModelRef(
+        ModelRef modelRef = new ModelRef(
                 provider,
                 config.model(),
                 api,
@@ -109,6 +108,9 @@ final class RuntimeRouteFactory {
                 config.credentialId(),
                 compatibility,
                 capabilities);
+        return ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(config.credentialId())
+                ? modelRef.withoutCredential()
+                : modelRef;
     }
 
     /**
@@ -447,28 +449,22 @@ final class RuntimeRouteFactory {
                 observationPruningEnabled, overflowRecoveryEnabled);
     }
 
-    /** Resolves a complete endpoint, accepting either a full URL or a conventional provider base URL. */
+    /** Resolves a complete endpoint, delegating validation and expansion to Ja's route support. */
     private static URI endpoint(RuntimeConfig config) {
         String configured = config.endpoint();
         if (configured == null || configured.isBlank()) {
             configured = RuntimeConfig.defaultEndpoint(config.provider(), config.api());
         }
+        String trimmed = configured.trim();
         try {
-            String normalizedConfigured = configured.trim().replaceAll("/+$", "");
-            URI uri = URI.create(normalizedConfigured);
-            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-            if (!("http".equals(scheme) || "https".equals(scheme))
-                    || uri.getHost() == null
-                    || uri.getUserInfo() != null
-                    || uri.getRawQuery() != null
-                    || uri.getRawFragment() != null) {
-                throw new IllegalArgumentException(
-                        "endpoint must be an HTTP(S) URL without credentials, query, or fragment");
-            }
-            return ModelRouteSupport.resolveEndpoint(
-                    config.api(), config.model(), normalizedConfigured);
+            return ModelRouteSupport.resolveEndpoint(config.api(), config.model(), trimmed);
         } catch (IllegalArgumentException | JaException error) {
-            throw new IllegalArgumentException("Invalid model endpoint", error);
+            String detail = error.getMessage() == null || error.getMessage().isBlank()
+                    ? ""
+                    : ": " + error.getMessage();
+            throw new IllegalArgumentException(
+                    "Invalid model endpoint " + ModelRouteSupport.redactEndpoint(trimmed) + detail,
+                    error);
         }
     }
 }

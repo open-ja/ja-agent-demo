@@ -101,6 +101,45 @@ class DemoV1ApiIntegrationTest {
         assertThat(summary.has("totalEstimatedCost")).isTrue();
     }
 
+    /** P1-07: PUT /config returns config, credential status, and capabilities atomically. */
+    @Test
+    void putConfigReturnsConfigCredentialStatusAndCapabilitiesFromOneSnapshot() {
+        Map<String, Object> body = new HashMap<>();
+        body.put("mode", "live");
+        body.put("provider", "custom-gateway");
+        body.put("api", "openai-completions");
+        body.put("model", "gpt-4o");
+        body.put("endpoint", "https://gateway.example.com/v1");
+        body.put("apiKey", "sk-atomic-snapshot-key");
+
+        ResponseEntity<JsonNode> response = rest.exchange(
+                "/api/v1/config",
+                HttpMethod.PUT,
+                new HttpEntity<>(body),
+                JsonNode.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        JsonNode snapshot = response.getBody();
+        assertThat(snapshot).isNotNull();
+        assertThat(snapshot.path("mode").asText()).isEqualTo("live");
+        assertThat(snapshot.path("provider").asText()).isEqualTo("custom-gateway");
+        assertThat(snapshot.path("model").asText()).isEqualTo("gpt-4o");
+        assertThat(snapshot.path("hasApiKey").asBoolean()).isTrue();
+        assertThat(snapshot.path("apiKeySource").asText()).isEqualTo("manual");
+        assertThat(snapshot.path("apiKeyMask").asText()).isEqualTo("sk-****");
+        assertThat(snapshot.path("modelCapabilities").path("tools").asBoolean()).isTrue();
+        assertThat(snapshot.path("modelCapabilities").path("nativeJsonSchema").asBoolean()).isFalse();
+        assertThat(snapshot.path("modelCapabilities").path("inputModalities").toString())
+                .contains("TEXT")
+                .doesNotContain("IMAGE");
+        assertThat(snapshot.toString()).doesNotContain("sk-atomic-snapshot-key");
+
+        // GET immediately afterwards agrees with the atomic snapshot contract.
+        JsonNode current = rest.getForObject("/api/v1/config", JsonNode.class);
+        assertThat(current.path("provider").asText()).isEqualTo("custom-gateway");
+        assertThat(current.path("apiKeySource").asText()).isEqualTo("manual");
+        assertThat(current.path("modelCapabilities").path("nativeJsonSchema").asBoolean()).isFalse();
+    }
+
     /** Verifies idempotent run creation and spoofed tenant/operator header isolation. */
     @Test
     void idempotentRunsAndSpoofedHeaderIsolationWork() throws Exception {

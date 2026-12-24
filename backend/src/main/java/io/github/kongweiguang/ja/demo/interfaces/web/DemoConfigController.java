@@ -40,12 +40,10 @@ public class DemoConfigController {
         this.connectionTester = connectionTester;
     }
 
-    /** Returns redacted runtime settings and active model capabilities. */
+    /** Returns redacted runtime settings and active model capabilities from one atomic snapshot. */
     @GetMapping("/config")
     public ConfigResponse config() {
-        DemoRuntimeManager.RuntimeSnapshot snapshot = manager.currentSnapshot();
-        return DemoViewMapper.config(
-                snapshot.config(), snapshot.credentials().status(), manager.currentModelCapabilities());
+        return toConfigResponse(manager.currentSnapshot());
     }
 
     /** Applies a validated partial configuration change and hot-swaps the runtime generation. */
@@ -72,8 +70,14 @@ public class DemoConfigController {
                 request.summaryMode(),
                 request.observationPruningEnabled(),
                 request.overflowRecoveryEnabled());
-        manager.updateConfig(update);
-        return config();
+        DemoRuntimeManager.RuntimeSnapshot snapshot = manager.updateConfigSnapshot(update);
+        return toConfigResponse(snapshot);
+    }
+
+    /** Projects one immutable generation snapshot so config, credentials, and capabilities agree. */
+    private static ConfigResponse toConfigResponse(DemoRuntimeManager.RuntimeSnapshot snapshot) {
+        return DemoViewMapper.config(
+                snapshot.config(), snapshot.credentials().status(), snapshot.modelCapabilities());
     }
 
     /** Runs a minimal connectivity probe against the active provider route. */

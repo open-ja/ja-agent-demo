@@ -38,6 +38,7 @@ import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.ToolDefinition;
@@ -118,6 +119,72 @@ class DemoRuntimeManagerTest {
                     .isEqualTo(DemoOutputContracts.ORDER_ANALYSIS_ID);
             assertThat(profiles.get(1).allowedTools())
                     .containsExactlyInAnyOrder("query_order", "check_inventory", "calculate");
+        }
+    }
+
+    /** P0-06: saved System Prompt is composed into all three registered profiles. */
+    @Test
+    void savedSystemPromptIsComposedIntoAllThreeProfiles() throws Exception {
+        TestProvider provider = new TestProvider(
+                request -> new MockModelProvider().enqueueText("ok"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String customPrompt = "CUSTOM-PROFILE-PROMPT-2026";
+            RuntimeConfigUpdate update = new RuntimeConfigUpdate(
+                    RuntimeConfig.DEMO_MODE,
+                    null,
+                    null,
+                    null,
+                    null,
+                    ThinkingLevel.MEDIUM,
+                    customPrompt,
+                    null,
+                    null,
+                    null,
+                    null);
+            DemoRuntimeManager.RuntimeSnapshot snapshot = manager.updateConfigSnapshot(update);
+
+            assertThat(snapshot.config().systemPrompt()).isEqualTo(customPrompt);
+            assertThat(manager.profiles())
+                    .hasSize(3)
+                    .allSatisfy(profile -> {
+                        assertThat(profile.systemPrompt()).contains(customPrompt);
+                        assertThat(profile.systemPrompt()).contains("你是");
+                    });
+        }
+    }
+
+    /** P1-07: updateConfigSnapshot returns config, credentials, and capabilities atomically. */
+    @Test
+    void updateConfigSnapshotReturnsAtomicConfigCredentialsAndCapabilities() throws Exception {
+        TestProvider provider = new TestProvider(
+                request -> new MockModelProvider().enqueueText("ok"));
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            RuntimeConfigUpdate update = new RuntimeConfigUpdate(
+                    RuntimeConfig.LIVE_MODE,
+                    "custom-gateway",
+                    ModelApi.OPENAI_COMPLETIONS,
+                    "gpt-4o",
+                    "https://gateway.example.com/v1",
+                    ThinkingLevel.HIGH,
+                    "CUSTOM-PROMPT",
+                    ToolExecutionMode.PARALLEL,
+                    12,
+                    "sk-test-atomic-key",
+                    null);
+
+            DemoRuntimeManager.RuntimeSnapshot snapshot = manager.updateConfigSnapshot(update);
+
+            assertThat(snapshot.config().provider()).isEqualTo("custom-gateway");
+            assertThat(snapshot.config().model()).isEqualTo("gpt-4o");
+            assertThat(snapshot.credentials().status().hasApiKey()).isTrue();
+            assertThat(snapshot.credentials().status().apiKeySource()).isEqualTo("manual");
+            assertThat(snapshot.modelCapabilities().nativeJsonSchema()).isFalse();
+            assertThat(snapshot.modelCapabilities().inputModalities())
+                    .doesNotContain(io.github.kongweiguang.ja.ai.model.MediaModality.IMAGE);
+            assertThat(snapshot.modelCapabilities())
+                    .isEqualTo(manager.currentSnapshot().modelCapabilities());
         }
     }
 

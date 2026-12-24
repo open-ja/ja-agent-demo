@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.demo.application;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.spi.CredentialResolver;
 import java.io.IOException;
 import java.io.InputStream;
@@ -68,7 +69,10 @@ public final class DemoCredentialResolver implements CredentialResolver {
     public Optional<String> resolve(String credentialId) {
         State snapshot = state;
         RuntimeConfig route = snapshot.route();
-        if (route == null || !Objects.equals(route.credentialId(), credentialId) || route.isDemo()) {
+        if (route == null
+                || !Objects.equals(route.credentialId(), credentialId)
+                || route.isDemo()
+                || ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(route.credentialId())) {
             return Optional.empty();
         }
         return present(resolveFor(
@@ -157,6 +161,9 @@ public final class DemoCredentialResolver implements CredentialResolver {
             Secret explicit,
             boolean readLocalPiAuth,
             Environment environment) {
+        if (ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(config.credentialId())) {
+            return Resolution.EMPTY;
+        }
         CredentialScope routeScope = scopeOf(config);
         if (explicit != Secret.EMPTY && explicit.scope().matches(routeScope)) {
             return new Resolution(explicit.value(), Source.MANUAL);
@@ -501,7 +508,9 @@ public final class DemoCredentialResolver implements CredentialResolver {
         /** Resolves a credential only for the captured route's credential id. */
         @Override
         public Optional<String> resolve(String credentialId) {
-            if (route.isDemo() || !Objects.equals(route.credentialId(), credentialId)) {
+            if (route.isDemo()
+                    || ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(route.credentialId())
+                    || !Objects.equals(route.credentialId(), credentialId)) {
                 return Optional.empty();
             }
             return present(resolveFor(route, explicit, readLocalPiAuth, environment));

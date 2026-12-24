@@ -220,15 +220,23 @@ public record RuntimeConfig(
         }
 
         String api = configuredApi.trim().toLowerCase(Locale.ROOT);
-        String provider = model.getProvider() == null || model.getProvider().isBlank()
-                ? defaultProvider(api)
-                : model.getProvider();
-        String name = model.getName() == null || model.getName().isBlank()
-                ? defaultModel(provider, api)
-                : model.getName();
-        String endpoint = model.getBaseUrl() == null
-                ? defaultEndpoint(provider, api)
-                : model.getBaseUrl();
+        String rawProvider = model.getProvider() == null ? "" : model.getProvider().trim();
+        String rawName = model.getName() == null ? "" : model.getName().trim();
+        String rawBaseUrl = model.getBaseUrl() == null ? "" : model.getBaseUrl().trim();
+        String provider;
+        String name;
+        String endpoint;
+        if (rawProvider.isEmpty() && rawName.isEmpty() && rawBaseUrl.isEmpty()
+                && ModelApi.OPENAI_COMPLETIONS.equals(api)) {
+            // Zero-config OpenAI-compatible start uses the coherent local Magpie preset.
+            provider = "magpie";
+            name = DEFAULT_MAGPIE_MODEL;
+            endpoint = DEFAULT_MAGPIE_ENDPOINT;
+        } else {
+            provider = rawProvider.isEmpty() ? defaultProvider(api) : rawProvider;
+            name = rawName.isEmpty() ? defaultModel(provider, api) : rawName;
+            endpoint = rawBaseUrl.isEmpty() ? defaultEndpoint(provider, api) : rawBaseUrl;
+        }
         String prompt = properties.getSystemPrompt() == null || properties.getSystemPrompt().isBlank()
                 ? DEFAULT_PROMPT
                 : properties.getSystemPrompt();
@@ -310,24 +318,26 @@ public record RuntimeConfig(
         return "gpt-4.1-mini";
     }
 
-    /** Returns the conventional protocol base URL used when no URL was supplied. */
+    /**
+     * Returns the conventional provider base URL used when no URL was supplied.
+     *
+     * <p>Unknown/custom providers fail fast instead of silently targeting the official OpenAI
+     * host, preventing credentials and requests from being sent to an unintended destination.
+     */
     public static String defaultEndpoint(String provider, String api) {
-        if ("magpie".equalsIgnoreCase(provider)) {
-            return DEFAULT_MAGPIE_ENDPOINT;
-        }
-        if (ModelApi.ANTHROPIC_MESSAGES.equals(api)) {
-            return "https://api.anthropic.com/v1";
-        }
-        if (ModelApi.GOOGLE_GEMINI.equals(api)) {
-            return "https://generativelanguage.googleapis.com/v1beta";
-        }
-        if (ModelApi.OPENAI_RESPONSES.equals(api)) {
-            return "https://api.openai.com/v1";
-        }
-        if ("deepseek".equalsIgnoreCase(provider)) {
-            return "https://api.deepseek.com";
-        }
-        return "https://api.openai.com/v1";
+        String normalizedProvider = provider == null ? "" : provider.trim().toLowerCase(Locale.ROOT);
+        return switch (normalizedProvider) {
+            case "magpie" -> DEFAULT_MAGPIE_ENDPOINT;
+            case "deepseek" -> ModelApi.ANTHROPIC_MESSAGES.equals(api)
+                    ? "https://api.deepseek.com/anthropic"
+                    : "https://api.deepseek.com/v1";
+            case "openai" -> "https://api.openai.com/v1";
+            case "anthropic" -> "https://api.anthropic.com/v1";
+            case "google", "gemini" -> "https://generativelanguage.googleapis.com/v1beta";
+            case "demo" -> "";
+            default -> throw new IllegalArgumentException(
+                    "Base URL is required for custom provider: " + provider);
+        };
     }
 
     /** Normalizes the two public mode values without accepting silent typos. */
