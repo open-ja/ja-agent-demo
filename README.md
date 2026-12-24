@@ -3,7 +3,7 @@
 # Ja Agent Demo
 
 [![OpenJa](https://img.shields.io/badge/Community-OpenJa-06D6E8.svg)](https://github.com/open-ja)
-[![Ja Core](https://img.shields.io/badge/Framework-Ja%201.0-111316.svg)](https://github.com/open-ja/ja)
+[![Ja Core](https://img.shields.io/badge/Framework-Ja%200.3.3-111316.svg)](https://github.com/open-ja/ja)
 [![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://open-ja.github.io/ja-docs/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#快速启动本机-magpie-零配置)
@@ -110,7 +110,7 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
   - `GET/POST /sessions/{sid}/runs/{rid}/children`、`POST /sessions/{sid}/runs/{rid}/children/wait`、`POST /sessions/{sid}/runs/{rid}/children/{cid}/cancel`
   - `GET /sessions/{sid}/runs/{rid}/outcomes`、`POST /sessions/{sid}/runs/{rid}/outcomes/{intentId}`
 
-### Ja 1.0.0 关键语义与对齐说明
+### Ja 0.3.3 关键语义与对齐说明
 
 - **`CANCEL_REQUESTED` 与 `CANCELLED` 分离**：取消请求通过 `CancelResult` 区分意图落盘（`CANCEL_REQUESTED`，活动节点仍会续租并安全提交已确认工具事实）与终态已确认（`CANCELLED`）；子任务取消同样返回真实状态。前端与子任务父句柄选择严格区分两者，不把 `CANCEL_REQUESTED` 当作已完成取消或可用父 Run。
 - **`maxCost` 预算与 `CostEstimator`**：Demo Profile 配置了 `maxCost`（USD `1.00` / `5.00`），运行时通过 `DEMO_COST_ESTIMATOR`（`CostEstimator`）满足 `REQUIRE_PRICING` 定价校验并在视图层展示预算比例。

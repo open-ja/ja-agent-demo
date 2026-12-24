@@ -13,9 +13,9 @@
 
     <groupId>io.github.kongweiguang</groupId>
     <artifactId>ja-agent-demo-backend</artifactId>
-    <version>1.0.0</version>
+    <version>0.3.3</version>
     <name>Ja Agent Demo Backend</name>
-    <description>Production-oriented Spring Boot reference application for the Ja 1.0 Agent framework.</description>
+    <description>Production-oriented Spring Boot reference application for the Ja 0.3.3 Agent framework.</description>
 
     <licenses>
         <license>
@@ -31,7 +31,7 @@
         <maven.compiler.parameters>true</maven.compiler.parameters>
         <jackson-bom.version>2.19.4</jackson-bom.version>
         <junit-jupiter.version>5.12.2</junit-jupiter.version>
-        <ja.version>1.0.0</ja.version>
+        <ja.version>0.3.3</ja.version>
         <okhttp.version>4.12.0</okhttp.version>
     </properties>
 
