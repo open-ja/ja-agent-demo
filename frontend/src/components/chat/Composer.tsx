@@ -203,7 +203,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   useEffect(() => {
     if (!interactionState.canCancel) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat) return;
       if (event.isComposing || event.keyCode === 229) return;
       // Never cancel an active run while any overlay (modal, drawer, popover, mobile drawer) is open
       // or when an inline editor (input/select/contenteditable) owns Escape.
@@ -211,7 +211,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
       const target = event.target as HTMLElement | null;
       if (target && target !== textareaRef.current) {
         const tag = target.tagName;
-        if (tag === 'INPUT' || tag === 'SELECT' || target.isContentEditable) return;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return;
       }
       event.preventDefault();
       void handleAbort();

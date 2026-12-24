@@ -1,15 +1,73 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-import type {
-  ChildOutcome,
-  ChildRun,
-  CompactionResult,
-  CompactionStatus,
-  RunSnapshot,
-  SessionDetail,
-  SessionSummary,
-  WaitChildrenResponse,
-} from '../types.ts';
+import type { ChildOutcome, ChildRun, CompactionResult, CompactionStatus, RunSnapshot, SessionDetail, SessionSummary, WaitChildrenResponse } from '../types.ts';
 import { normalizeDualCursor } from './dualCursor.ts';
+
+const VALID_RUN_STATES: ReadonlySet<string> = new Set([
+  'ACCEPTED',
+  'RUNNING',
+  'SUSPENDED',
+  'CANCEL_REQUESTED',
+  'OUTCOME_UNKNOWN',
+  'COMPLETED',
+  'FAILED',
+  'CANCELLED',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** Creates an API-shaped validation error without importing api.ts back into its normalizers. */
+function invalidWireResponse(message: string, code: string): Error & {
+  status: number;
+  errorCode: string;
+  retryable: true;
+  problem: { code: string; retryable: true };
+} {
+  const error = new Error(message) as Error & {
+    status: number;
+    errorCode: string;
+    retryable: true;
+    problem: { code: string; retryable: true };
+  };
+  error.status = 0;
+  error.errorCode = code;
+  error.retryable = true;
+  error.problem = { code, retryable: true };
+  return error;
+}
+
+/** Validates the identity and required history collection before a detail can replace live state. */
+export function validateSessionDetailResponse(value: unknown, expectedSessionId: string): SessionDetail {
+  if (
+    !isPlainObject(value)
+    || value.sessionId !== expectedSessionId
+    || !Array.isArray(value.messages)
+    || value.messages.some((item) => (
+      !isPlainObject(item)
+      || typeof item.entryId !== 'string'
+      || item.entryId.trim().length === 0
+    ))
+  ) {
+    throw invalidWireResponse('会话历史响应格式无效', 'INVALID_SESSION_DETAIL_RESPONSE');
+  }
+  return value as unknown as SessionDetail;
+}
+
+/** Validates the run identity and state before an HTTP snapshot can advance lifecycle cursors. */
+export function validateRunSnapshotResponse(value: unknown, expectedRunId: string): RunSnapshot {
+  if (
+    !isPlainObject(value)
+    || value.runId !== expectedRunId
+    || typeof value.state !== 'string'
+    || !VALID_RUN_STATES.has(value.state.trim().toUpperCase())
+  ) {
+    throw invalidWireResponse('运行快照响应格式无效', 'INVALID_RUN_SNAPSHOT_RESPONSE');
+  }
+  return value as unknown as RunSnapshot;
+}
 
 /**
  * Single API-boundary normalizers aligning Ja 1.0.0 `/api/v1` transport DTOs with Studio models.
@@ -50,8 +108,10 @@ export function normalizeSessionSummary(summary: SessionSummary): SessionSummary
 
 /** Normalizes SessionDetail once at the API boundary (no legacy `activeOperationKey`). */
 export function normalizeSessionDetail(detail: SessionDetail): SessionDetail {
+  const detailSessionId = typeof detail?.sessionId === 'string' ? detail.sessionId : '';
+  const validatedDetail = validateSessionDetailResponse(detail, detailSessionId);
   return {
-    ...detail,
+    ...validatedDetail,
     activeRunId: detail.activeRunId ?? null,
     suspendedRunId: detail.suspendedRunId ?? null,
     latestRunId: detail.latestRunId ?? null,
@@ -59,9 +119,11 @@ export function normalizeSessionDetail(detail: SessionDetail): SessionDetail {
     suspension: detail.suspension ?? null,
     pendingApproval: detail.pendingApproval ?? null,
     streamEpoch: detail.streamEpoch ?? null,
-    eligibleParentRunId: detail.eligibleParentRunId ?? null,
+    ...(Object.prototype.hasOwnProperty.call(detail, 'eligibleParentRunId')
+      ? { eligibleParentRunId: detail.eligibleParentRunId ?? null }
+      : {}),
     hasRuns: detail.hasRuns ?? false,
-    messages: Array.isArray(detail.messages) ? detail.messages : [],
+    messages: validatedDetail.messages,
     children: Array.isArray(detail.children) ? detail.children : [],
   };
 }

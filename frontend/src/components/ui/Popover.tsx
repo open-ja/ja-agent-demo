@@ -4,6 +4,7 @@ import type { ReactNode, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '../../lib/utils';
 import { useOverlay } from './useOverlay';
+import { focusableSelector, shouldRestoreDesktopPopoverFocus, useFocusTrap } from './useFocusTrap';
 
 export interface PopoverProps {
   open: boolean;
@@ -78,15 +79,38 @@ export function Popover({
   const panelRef = useRef<HTMLDivElement>(null);
   const isMobile = useIsMobileViewport(mobileSheet);
   const [position, setPosition] = useState<FixedPosition | null>(null);
+  const desktopCloseReasonRef = useRef<'escape' | 'outside-focusable' | null>(null);
+  const closeStateRef = useRef({ open, isMobile, restoreFocus });
+  closeStateRef.current = { open, isMobile, restoreFocus };
 
   const dismiss = useCallback(() => {
+    desktopCloseReasonRef.current = 'escape';
     onClose();
-    if (restoreFocus) {
-      requestAnimationFrame(() => anchorRef.current?.focus());
-    }
-  }, [onClose, restoreFocus, anchorRef]);
+  }, [onClose]);
 
-  useOverlay(open, dismiss, { capture: true });
+  const overlayId = useOverlay(open, dismiss, { capture: true });
+  useFocusTrap(open && isMobile, panelRef, overlayId, restoreFocus ? anchorRef : null);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const panel = panelRef.current;
+    desktopCloseReasonRef.current = null;
+    return () => {
+      const closeState = closeStateRef.current;
+      const reason = desktopCloseReasonRef.current;
+      desktopCloseReasonRef.current = null;
+      if (closeState.isMobile || !closeState.restoreFocus) return;
+      if (!shouldRestoreDesktopPopoverFocus({
+        activeElement: document.activeElement,
+        panel,
+        body: document.body,
+        dismissedWithEscape: reason === 'escape',
+        outsideFocusableTarget: reason === 'outside-focusable',
+      })) return;
+      const anchor = anchorRef.current;
+      if (anchor?.isConnected) anchor.focus();
+    };
+  }, [open, anchorRef]);
 
   const computePosition = useCallback(() => {
     if (!open || isMobile || !anchorRef.current) return;
@@ -147,6 +171,10 @@ export function Popover({
       const target = event.target as Node | null;
       if (!target) return;
       if (panelRef.current?.contains(target) || anchorRef.current?.contains(target)) return;
+      const targetElement = target instanceof Element ? target : null;
+      desktopCloseReasonRef.current = targetElement?.closest(focusableSelector)
+        ? 'outside-focusable'
+        : null;
       onClose();
     };
     document.addEventListener('pointerdown', handleOutside, true);
@@ -180,6 +208,7 @@ export function Popover({
           id={id}
           role={role}
           aria-label={ariaLabel}
+          tabIndex={-1}
           className={cn(
             'safe-bottom relative max-h-[82dvh] w-full animate-fade-slide overflow-y-auto overscroll-contain rounded-t-2xl border-t border-line bg-surface p-4 shadow-float focus:outline-none',
             className,

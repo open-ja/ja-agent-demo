@@ -199,6 +199,13 @@ export class RunStreamManager {
     const idx = this.terminalRunOrder.indexOf(runId);
     if (idx >= 0) this.terminalRunOrder.splice(idx, 1);
     this.suspendedRuns.delete(runId);
+    for (const connection of this.connections.values()) {
+      if (connection.sessionId === sessionId && connection.runId !== runId) {
+        connection.terminal = true;
+        connection.controller.abort();
+        this.connections.delete(connection.runId);
+      }
+    }
     const existing = this.connections.get(runId);
     if (existing && !existing.terminal && !existing.suspended) {
       const requested = typeof streamEpoch === 'string' && streamEpoch.trim() ? streamEpoch.trim() : null;
@@ -218,6 +225,15 @@ export class RunStreamManager {
     if (cursor.epochChanged && cursor.epoch) {
       this.callbacks.onEpochChange?.(this.info(connection), cursor.epoch);
     }
+  }
+
+  /** Aborts and removes one connection when it still belongs to the requested session and run. */
+  stopRun(sessionId: string, runId: string): void {
+    const connection = this.connections.get(runId);
+    if (!connection || connection.sessionId !== sessionId || connection.runId !== runId) return;
+    connection.terminal = true;
+    connection.controller.abort();
+    this.connections.delete(runId);
   }
 
   markAbortRequested(runId: string): void {

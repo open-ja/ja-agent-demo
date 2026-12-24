@@ -9,6 +9,7 @@ import {
   isOutcomeUnknownError,
 } from '../lib/errorCodes.ts';
 import { matchOperationKey } from '../lib/operationRecovery.ts';
+import { requiresAdmissionReconciliation, validateAcceptedRunResponse, validateRunCommandResponse } from '../lib/runAdmissionResponse.ts';
 import { createOperationKey, sessionStorageRemove, sessionStorageSet, titleFromText } from '../lib/utils';
 import type {
   AttachmentDraftController,
@@ -56,6 +57,11 @@ import {
   writePendingAdmissionRecoveries,
 } from './submissionOwnership.ts';
 import type { PendingSubmission, PendingSubmissions, SubmissionSource } from './submissionOwnership.ts';
+import {
+  clearRunCommandKey,
+  getOrCreateRunCommandKey,
+  runCommandKeySlot,
+} from './runCommandKeys.ts';
 import type { AdoptRunTarget, RunSessionIds } from './useRunLifecycle';
 
 export interface StudioSubmitOptions {
@@ -115,6 +121,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       readPendingAdmissionRecoveries(),
     );
   }
+  const pendingCommandKeysRef = useRef(new Map<string, string>());
   const [drafts, setDrafts] = useState<Record<string, ChatMessage[]>>({});
   const [pendingSubmits, setPendingSubmits] = useState<PendingSubmissions>(initialPendingRef.current);
   const pendingSubmitsRef = useRef(pendingSubmits);
@@ -438,6 +445,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         state: matchedOperation.state,
         streamEpoch: matchedOperation.streamEpoch ?? null,
         contractId: options.contractId ?? null,
+        accepted: true,
         initialMessages: options.optimisticMessage ? [options.optimisticMessage] : [],
         hydrateSnapshot: true,
       });
@@ -580,19 +588,34 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       if (!normalized) return false;
       const runningSessionId = sessionIdBefore;
       const runningRunId = selectedRuns.active;
-      const commandKey = createOperationKey();
+      const commandKeySlot = runCommandKeySlot(runningSessionId, runningRunId, mode, normalized);
+      const commandKey = getOrCreateRunCommandKey(pendingCommandKeysRef.current, commandKeySlot, createOperationKey);
       try {
         p.ensureStream(runningSessionId, runningRunId);
-        await api.sendRunCommand(runningSessionId, runningRunId, {
+        const response = validateRunCommandResponse(await api.sendRunCommand(runningSessionId, runningRunId, {
           type: mode === 'steer' ? 'STEER' : 'FOLLOW_UP',
           text: normalized,
           operationKey: commandKey,
+        }), {
+          sessionId: runningSessionId,
+          runId: runningRunId,
+          command: mode === 'steer' ? 'STEER' : 'FOLLOW_UP',
         });
+        if (!response.accepted) {
+          clearRunCommandKey(pendingCommandKeysRef.current, commandKeySlot);
+          p.pushToast({
+            variant: 'info',
+            title: '运行命令未接收',
+            description: `服务端返回状态：${response.state}`,
+          });
+          return false;
+        }
+        clearRunCommandKey(pendingCommandKeysRef.current, commandKeySlot);
         if (shouldSettleDraftText(source, shouldClearDraftText(draftRevisionsRef.current, runningSessionId, submittedRevision))) {
           clearSessionDraftText(runningSessionId);
         }
         const optimistic: ChatMessage = {
-          entryId: `local-${createOperationKey()}`,
+          entryId: `local-${commandKey}`,
           parentId: null,
           type: 'message',
           role: 'user',
@@ -603,7 +626,15 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         p.commitStreams((current) => {
           const stream = current[runningSessionId];
           return stream?.runId === runningRunId
-            ? { ...current, [runningSessionId]: { ...stream, messages: [...stream.messages, optimistic] } }
+            ? {
+              ...current,
+              [runningSessionId]: {
+                ...stream,
+                messages: stream.messages.some((message) => message.entryId === optimistic.entryId)
+                  ? stream.messages
+                  : [...stream.messages, optimistic],
+              },
+            }
             : current;
         });
         p.pushToast({
@@ -613,6 +644,17 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         });
         return true;
       } catch (error) {
+        // Status-0 command failures are ambiguous; keep their key so an identical retry is idempotent.
+        if (
+          error instanceof ApiError
+          && error.status >= 400
+          && error.status < 500
+          && !error.retryable
+          && !isAdmissionOutcomeUnknownError(error)
+          && !isOutcomeUnknownError(error)
+        ) {
+          clearRunCommandKey(pendingCommandKeysRef.current, commandKeySlot);
+        }
         p.notifyError(error);
         return false;
       }
@@ -775,7 +817,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       };
 
       try {
-        const accepted = await api.startRun(effectiveTarget, {
+        const accepted = validateAcceptedRunResponse(await api.startRun(effectiveTarget, {
           ...(normalized ? { text: normalized } : {}),
           operationKey,
           mode: 'start',
@@ -785,7 +827,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
           ...(strategy ? { outputStrategy: strategy } : {}),
           ...(drillEnabled ? { drillOutcomeUnknown: true } : {}),
           ...(hasFiles ? { files } : {}),
-        });
+        }), effectiveTarget, operationKey);
         if (drillEnabled) setDrillForSession(effectiveTarget, false);
 
         settleAcceptedSubmission(effectiveTarget, source, submittedAttachmentIds, submittedRevision);
@@ -794,14 +836,15 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         // CANCEL_REQUESTED, SUSPENDED, OUTCOME_UNKNOWN, COMPLETED, FAILED, CANCELLED uniformly!
         await p.adoptRun(effectiveTarget, {
           runId: accepted.runId,
-          state: accepted.state ?? 'ACCEPTED',
+          state: accepted.state,
           streamEpoch: accepted.streamEpoch ?? null,
           cursor: accepted.cursor ?? null,
           profileId: accepted.profileId ?? selectedProfile,
           contractId,
+          accepted: true,
           initialMessages: [optimistic],
           // Hydrate when the accepted state might already be terminal/parked (idempotent duplicate start).
-          hydrateSnapshot: !['ACCEPTED', 'RUNNING'].includes((accepted.state ?? '').trim().toUpperCase()),
+          hydrateSnapshot: !['ACCEPTED', 'RUNNING'].includes(accepted.state.trim().toUpperCase()),
         });
         return true;
       } catch (error) {
@@ -813,8 +856,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
           return false;
         }
         // Unify C0409 AND ambiguous network/5xx into ONE admission-recovery workflow (P1 #1).
-        const requiresAdmissionRecovery = isAdmissionOutcomeUnknownError(error)
-          || (error instanceof ApiError && (error.status === 0 || error.status >= 500));
+        const requiresAdmissionRecovery = requiresAdmissionReconciliation(error);
         if (!requiresAdmissionRecovery) {
           setPendingSubmission(effectiveTarget, source, null);
           setAdmissionRecovery(effectiveTarget, null);

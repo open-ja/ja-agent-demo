@@ -8,8 +8,9 @@ import {
   replaceParentChildren,
   resolveWaitChildrenTarget,
   upsertChildRun,
+  isTerminalChildState,
 } from '../lib/childRuns.ts';
-import { resolveDelegationParentRunId } from '../lib/eligibleParentRun.ts';
+import { resolveDelegationParentOrSnapshot } from '../lib/eligibleParentRun.ts';
 import { describeCancelOutcome } from '../lib/wireNormalizers.ts';
 import type { ChildRun, RunSnapshot, SessionDetail, WaitChildrenResponse } from '../types';
 
@@ -89,7 +90,7 @@ export function useChildRuns(params: UseChildRunsParams) {
       for (const parentId of listNonTerminalParentRunIds(childrenBySessionRef.current[sessionId] ?? [])) {
         targetParents.add(parentId);
       }
-      const fallback = resolveDelegationParentRunId(detail);
+      const fallback = resolveDelegationParentOrSnapshot(detail, p.runSnapshotsRef.current[sessionId]?.runId ?? null);
       if (fallback) targetParents.add(fallback);
     }
 
@@ -121,9 +122,7 @@ export function useChildRuns(params: UseChildRunsParams) {
     }
     if (!trimmedTask) return undefined;
     const detail = p.detailsRef.current[sessionId];
-    const parentRunId = resolveDelegationParentRunId(detail)
-      ?? p.runSnapshotsRef.current[sessionId]?.runId
-      ?? null;
+    const parentRunId = resolveDelegationParentOrSnapshot(detail, p.runSnapshotsRef.current[sessionId]?.runId ?? null);
     if (!parentRunId) {
       p.pushToast({ variant: 'info', title: '暂无可派生子任务的运行', description: '请先完成至少一次对话后再委派子任务' });
       return undefined;
@@ -174,7 +173,10 @@ export function useChildRuns(params: UseChildRunsParams) {
       childRunIds: options?.childRunIds,
       activeRunId: runs.active,
       suspendedRunId: runs.suspended,
-      fallbackParentRunId: resolveDelegationParentRunId(detail) ?? p.runSnapshotsRef.current[sessionId]?.runId ?? null,
+      fallbackParentRunId: resolveDelegationParentOrSnapshot(
+        detail,
+        p.runSnapshotsRef.current[sessionId]?.runId ?? null,
+      ),
     });
     if (!target.parentRunId) return null;
     try {
@@ -186,11 +188,13 @@ export function useChildRuns(params: UseChildRunsParams) {
         target.childRunIds,
       );
       await refreshChildren(sessionId, target.parentRunId);
+      const pendingCount = result.outcomes.filter((outcome) => !isTerminalChildState(outcome.state)).length;
+      const needsFollowUp = result.timedOut || pendingCount > 0;
       p.pushToast({
-        variant: result.timedOut ? 'info' : 'success',
-        title: result.timedOut ? '子任务等待已超时' : '子任务已完成汇总',
-        description: result.timedOut
-          ? '仍有子任务在后台运行，可稍后再次等待或查看进度'
+        variant: needsFollowUp ? 'info' : 'success',
+        title: needsFollowUp ? '子任务仍在运行' : '子任务已完成汇总',
+        description: needsFollowUp
+          ? `${pendingCount || '部分'} 个子任务尚未结束，可稍后刷新进度或再次等待`
           : `已收到 ${result.outcomes.length} 个子任务结果`,
       });
       return result;
@@ -209,9 +213,7 @@ export function useChildRuns(params: UseChildRunsParams) {
     const sessionChildren = childrenBySessionRef.current[sessionId] ?? [];
     const parentRunId = sessionChildren.find((c) => c.childRunId === childRunId)?.parentRunId
       ?? detail?.children?.find((c) => c.childRunId === childRunId)?.parentRunId
-      ?? resolveDelegationParentRunId(detail)
-      ?? p.runSnapshotsRef.current[sessionId]?.runId
-      ?? null;
+      ?? resolveDelegationParentOrSnapshot(detail, p.runSnapshotsRef.current[sessionId]?.runId ?? null);
     if (!parentRunId) return false;
     try {
       const result = await api.cancelRunChild(sessionId, parentRunId, childRunId);

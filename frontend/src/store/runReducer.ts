@@ -161,6 +161,7 @@ export function createAcceptedRunSnapshot(input: {
     unknownOutcomes: [],
     output: null,
     loopGuardNotices: [],
+    isSynthetic: true,
   };
 }
 
@@ -204,6 +205,11 @@ export function reduceRunEvent(
     || currentStateUpper === 'CANCELLED';
   const isReplay = event.deliveryMode === 'REPLAY';
 
+  // Stream gaps signal missing history; never advance cursor/epoch/revision before resync succeeds.
+  if (isStreamGapEvent(type)) {
+    return { ...snapshot, updatedAt, phase: 'RESYNC_REQUIRED' };
+  }
+
   let next: RunSnapshot = {
     ...snapshot,
     updatedAt,
@@ -212,10 +218,6 @@ export function reduceRunEvent(
     ...(incomingRevision !== null ? { revision: incomingRevision } : {}),
   };
 
-  if (isStreamGapEvent(type)) {
-    return { ...next, phase: 'RESYNC_REQUIRED' };
-  }
-
   // Late REPLAY frames must never regress an already-terminal run back into active/waiting states.
   if (isReplay && isCurrentTerminal && type !== 'budget.updated' && !type.startsWith('loop_guard.')) {
     return next;
@@ -223,6 +225,7 @@ export function reduceRunEvent(
 
   // run.* lifecycle events
   if (type === 'run.accepted') {
+    if (currentStateUpper === 'CANCEL_REQUESTED') return next;
     return {
       ...next,
       state: event.state || 'ACCEPTED',
@@ -232,6 +235,7 @@ export function reduceRunEvent(
     };
   }
   if (type === 'run.started') {
+    if (currentStateUpper === 'CANCEL_REQUESTED') return next;
     return {
       ...next,
       state: event.state || 'RUNNING',
@@ -241,6 +245,7 @@ export function reduceRunEvent(
     };
   }
   if (type === 'run.suspended') {
+    if (isReplay && currentStateUpper === 'CANCEL_REQUESTED') return next;
     const incomingSuspension = event.suspension ?? null;
     return {
       ...next,
@@ -252,6 +257,7 @@ export function reduceRunEvent(
     };
   }
   if (type === 'run.resumed') {
+    if (currentStateUpper === 'CANCEL_REQUESTED') return next;
     return {
       ...next,
       state: event.state || 'RUNNING',
@@ -459,11 +465,14 @@ export function reduceRunEvent(
     return next;
   }
   if (type === 'suspension.opened' || type === 'suspension.updated' || type === 'suspension.resolved') {
+    if (isReplay && currentStateUpper === 'CANCEL_REQUESTED') return next;
     const incomingSuspension = event.suspension ?? null;
     if (!shouldApplySuspension(next.suspension, incomingSuspension)) return next;
     return {
       ...next,
-      state: event.state || (type === 'suspension.resolved' ? 'RUNNING' : 'SUSPENDED'),
+      state: currentStateUpper === 'CANCEL_REQUESTED'
+        ? next.state
+        : (event.state || (type === 'suspension.resolved' ? 'RUNNING' : 'SUSPENDED')),
       phase: type.replace('.', '_').toUpperCase(),
       suspension: incomingSuspension ?? next.suspension,
     };

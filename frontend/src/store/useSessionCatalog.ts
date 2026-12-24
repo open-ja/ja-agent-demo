@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/** @author kongweiguang */
 import { useEffect, useRef, useState } from 'react';
 import type { SetStateAction } from 'react';
 import { ApiError, api, errorMessage, errorTitle } from '../lib/api';
@@ -8,7 +10,7 @@ import {
 } from '../lib/contextBudget';
 import { isSubscribableRunState } from '../lib/runInteractionState.ts';
 import { createOperationKey, storageGet, storageSet } from '../lib/utils';
-import { normalizeSessionDetail, normalizeSessionSummary, resolveCompactionStatus } from '../lib/wireNormalizers.ts';
+import { normalizeSessionDetail, normalizeSessionSummary, resolveCompactionStatus, validateSessionDetailResponse } from '../lib/wireNormalizers.ts';
 import type {
   CompactOutcome,
   OpenedChildSession,
@@ -18,6 +20,7 @@ import type {
   SessionTree,
 } from '../types';
 import { useToast } from '../components/ui/ToastProvider';
+import { SessionLifecycleGeneration } from './sessionLifecycleGeneration.ts';
 import {
   ForegroundLoadCounter,
   GenerationGuard,
@@ -62,7 +65,10 @@ export function useSessionCatalog(options: CatalogOptions) {
   const openedChildSessionRef = useRef<OpenedChildSession | null>(openedChildSession);
   const loadSequenceRef = useRef<Record<string, number>>({});
   const appliedSequenceRef = useRef<Record<string, number>>({});
+  const lifecycleGenerationRef = useRef(new SessionLifecycleGeneration());
   const contextSequenceRef = useRef<Record<string, number>>({});
+  const treeSequenceRef = useRef<Record<string, number>>({});
+  const appliedTreeSequenceRef = useRef<Record<string, number>>({});
   const compactingRef = useRef<Record<string, boolean>>({});
   /** Shared per-session mutation lock coordinating submit, branchTo, and compactSession (P2 #16). */
   const sessionMutationsRef = useRef<Record<string, string>>({});
@@ -158,6 +164,21 @@ export function useSessionCatalog(options: CatalogOptions) {
     pushToast({ variant: 'error', title: errorTitle(error), description: errorMessage(error) });
   }
 
+  /** Advances one session to reject details started before an authoritative lifecycle transition. */
+  function advanceLifecycleGeneration(sessionId: string): number {
+    return lifecycleGenerationRef.current.advance(sessionId);
+  }
+
+  /** Reads the current per-session generation captured by delayed lifecycle hydration. */
+  function currentLifecycleGeneration(sessionId: string): number {
+    return lifecycleGenerationRef.current.current(sessionId);
+  }
+
+  /** Checks whether a delayed lifecycle hydration still belongs to the current run transition. */
+  function isLifecycleGenerationCurrent(sessionId: string, generation: number): boolean {
+    return lifecycleGenerationRef.current.isCurrent(sessionId, generation);
+  }
+
   /** Invalidates any in-flight catalog load so a stale response cannot overwrite newer state. */
   function invalidateCatalog(): void {
     catalogGuardRef.current.invalidate();
@@ -194,7 +215,13 @@ export function useSessionCatalog(options: CatalogOptions) {
     }
   }
 
-  async function loadSession(sessionId: string, notify = false, background = false): Promise<boolean> {
+  async function loadSession(
+    sessionId: string,
+    notify = false,
+    background = false,
+    options?: { skipActiveAdopt?: boolean },
+  ): Promise<boolean> {
+    const lifecycleGeneration = lifecycleGenerationRef.current.current(sessionId);
     const sequence = (loadSequenceRef.current[sessionId] ?? 0) + 1;
     loadSequenceRef.current[sessionId] = sequence;
     const releaseFg = !background ? detailFgRef.current.begin(sessionId) : null;
@@ -202,10 +229,23 @@ export function useSessionCatalog(options: CatalogOptions) {
     try {
       const result = await api.getSession(sessionId);
       if (!mountedRef.current) return false;
+      if (!lifecycleGenerationRef.current.isCurrent(sessionId, lifecycleGeneration)) return false;
       // A newer request already applied detail; do not overwrite it with this older snapshot.
       if (sequence < (appliedSequenceRef.current[sessionId] ?? 0)) return true;
+      const validated = validateSessionDetailResponse(result, sessionId);
+      const normalized = normalizeSessionDetail(validated);
       appliedSequenceRef.current[sessionId] = sequence;
-      const normalized = normalizeSessionDetail(result);
+      const previousDetail = detailsRef.current[sessionId];
+      const previousRunIds = new Set([
+        previousDetail?.activeRunId,
+        previousDetail?.suspendedRunId,
+        previousDetail?.latestRunId,
+      ].filter((runId): runId is string => Boolean(runId)));
+      const nextRunIds = [normalized.activeRunId, normalized.suspendedRunId, normalized.latestRunId]
+        .filter((runId): runId is string => Boolean(runId));
+      if (nextRunIds.some((runId) => !previousRunIds.has(runId))) {
+        advanceLifecycleGeneration(sessionId);
+      }
       setDetails((current) => ({ ...current, [sessionId]: normalized }));
       setDetailErrors((current) => {
         if (!(sessionId in current)) return current;
@@ -229,6 +269,7 @@ export function useSessionCatalog(options: CatalogOptions) {
         normalized.activeRunId
         && !normalized.suspendedRunId
         && isSubscribableRunState(normalized.runState)
+        && options?.skipActiveAdopt !== true
       ) {
         // P1-03: forward detail.streamEpoch — dropping it would reuse a stale-epoch cursor.
         optionsRef.current.onActiveRun(
@@ -241,6 +282,7 @@ export function useSessionCatalog(options: CatalogOptions) {
       return true;
     } catch (error) {
       if (mountedRef.current) {
+        if (!lifecycleGenerationRef.current.isCurrent(sessionId, lifecycleGeneration)) return false;
         // Server confirmed an explicitly opened child session was deleted -> return cleanly to parent.
         const activeChild = openedChildSessionRef.current;
         if (error instanceof ApiError && error.status === 404 && activeChild?.childSessionId === sessionId) {
@@ -265,11 +307,16 @@ export function useSessionCatalog(options: CatalogOptions) {
   }
 
   async function loadTree(sessionId: string, notify = false, background = false): Promise<boolean> {
+    const sequence = (treeSequenceRef.current[sessionId] ?? 0) + 1;
+    treeSequenceRef.current[sessionId] = sequence;
     const releaseFg = !background ? treeFgRef.current.begin(sessionId) : null;
     if (releaseFg) setTreeLoading((current) => ({ ...current, [sessionId]: true }));
     try {
       const result = await api.getTree(sessionId);
       if (!mountedRef.current) return false;
+      // Sequence guard drops pre-branch responses without discarding initial loads when detail discovers latestRunId.
+      if (sequence < (appliedTreeSequenceRef.current[sessionId] ?? 0)) return true;
+      appliedTreeSequenceRef.current[sessionId] = sequence;
       setTrees((current) => ({ ...current, [sessionId]: result }));
       setTreeErrors((current) => {
         if (!(sessionId in current)) return current;
@@ -379,6 +426,7 @@ export function useSessionCatalog(options: CatalogOptions) {
   }
 
   async function deleteSession(sessionId: string): Promise<boolean> {
+    advanceLifecycleGeneration(sessionId);
     try {
       await api.deleteSession(sessionId);
       invalidateCatalog();
@@ -442,6 +490,14 @@ export function useSessionCatalog(options: CatalogOptions) {
     if (!tryAcquireSessionMutation(sessionId, 'branch')) return false;
     try {
       const result = normalizeSessionDetail(await api.branchSession(sessionId, targetEntryId));
+      // Invalidate any in-flight history response started before the branch switch committed.
+      const nextSeq = (loadSequenceRef.current[sessionId] ?? 0) + 1;
+      loadSequenceRef.current[sessionId] = nextSeq;
+      appliedSequenceRef.current[sessionId] = nextSeq;
+      const nextTreeSeq = (treeSequenceRef.current[sessionId] ?? 0) + 1;
+      treeSequenceRef.current[sessionId] = nextTreeSeq;
+      appliedTreeSequenceRef.current[sessionId] = nextTreeSeq;
+      advanceLifecycleGeneration(sessionId);
       setDetails((current) => ({ ...current, [sessionId]: result }));
       setSessions((current) => current.map((session) => session.sessionId === sessionId ? mergeDetailIntoSummary(session, result) : session));
       optionsRef.current.onSessionDetailLoaded?.(sessionId, result);
@@ -592,6 +648,9 @@ export function useSessionCatalog(options: CatalogOptions) {
     treeErrors,
     loadSessions,
     loadSession,
+    advanceLifecycleGeneration,
+    currentLifecycleGeneration,
+    isLifecycleGenerationCurrent,
     loadTree,
     loadContextUsage,
     applyContextUsageUpdate,

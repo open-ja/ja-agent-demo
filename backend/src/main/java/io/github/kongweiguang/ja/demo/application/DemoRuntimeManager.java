@@ -4,6 +4,7 @@ package io.github.kongweiguang.ja.demo.application;
 import static io.github.kongweiguang.ja.demo.application.DemoInput.normalizeOperationKey;
 import static io.github.kongweiguang.ja.demo.application.DemoInput.requireId;
 import static io.github.kongweiguang.ja.demo.application.DemoInput.requireText;
+import static io.github.kongweiguang.ja.demo.application.DemoRunStateProjector.effectiveRunState;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -130,6 +131,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
@@ -233,7 +235,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final DemoRefundLedger refundLedger;
     private final AuditMiddleware auditMiddleware;
     private final AtomicReference<Generation> currentGeneration = new AtomicReference<>();
-    private final AtomicInteger inFlightStarts = new AtomicInteger();
     private final Set<SessionKey> inFlightDrillArms = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<SessionKey, Object> sessionCommandLocks = new ConcurrentHashMap<>();
     private final Map<CommandIdempotencyKey, CommandIdempotencyEntry> commandIdempotencyCache =
@@ -242,6 +243,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
             boundedLruMap(MAX_IDEMPOTENCY_CACHE_SIZE);
     private final Map<RunKey, String> effectiveOutputStrategies =
             boundedLruMap(MAX_OUTPUT_STRATEGY_ENTRIES);
+    private final OutputMetadataCache outputMetadataCache = new OutputMetadataCache();
 
     private volatile boolean closed;
 
@@ -487,10 +489,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Hot-swaps the active runtime generation while preserving the shared store, live channel,
-     * MCP extension, and skill catalog. Rejects swaps while any run is admitting, active,
-     * suspended, or in {@code OUTCOME_UNKNOWN}, and performs two-phase graceful drain of the
-     * replaced generation outside {@code lifecycleLock}.
+     * Hot-swaps the runtime only after closing reservations on the outgoing generation and finding
+     * no in-flight initiators or nonterminal durable runs in one store pass.
+     *
+     * <p>The gate and the scan share {@code lifecycleLock}; this prevents a suspension resume or
+     * child admission from entering between the check and publication.
      */
     public RuntimeConfig updateConfig(RuntimeConfigUpdate update) {
         Objects.requireNonNull(update, "update");
@@ -498,25 +501,43 @@ public final class DemoRuntimeManager implements AutoCloseable {
         RuntimeConfig nextConfig;
         synchronized (lifecycleLock) {
             ensureOpen();
-            if (inFlightStarts.get() > 0
-                    || activeRunCount() > 0
-                    || waitingRunCount() > 0
-                    || unknownOutcomeRunCount() > 0) {
-                throw new SessionConflictException(
-                        "runtime", "Cannot update configuration while runs are active or suspended");
-            }
             previous = currentGeneration.get();
-            nextConfig = RuntimeRouteFactory.mergedConfig(previous.snapshot().config(), update);
-            DemoCredentialResolver.RouteScopedCredentials nextCredentials = credentialResolver.prepare(
-                    nextConfig, update.apiKey(), Boolean.TRUE.equals(update.clearApiKey()));
-            ProviderRegistry nextRegistry = buildProviderRegistry(nextCredentials);
-            AgentRuntime nextRuntime = buildRuntime(nextConfig, nextCredentials, nextRegistry);
-            credentialResolver.commit(nextCredentials);
-            currentGeneration.set(new Generation(
-                    new RuntimeSnapshot(nextConfig, nextCredentials, nextRegistry), nextRuntime));
+            previous.beginSwitch();
+            boolean published = false;
+            try {
+                if (previous.reservationCount() > 0 || hasNonTerminalRuns()) {
+                    throw new SessionConflictException(
+                            "runtime", "Cannot update configuration while runs are active or suspended");
+                }
+                nextConfig = RuntimeRouteFactory.mergedConfig(previous.snapshot().config(), update);
+                DemoCredentialResolver.RouteScopedCredentials nextCredentials = credentialResolver.prepare(
+                        nextConfig, update.apiKey(), Boolean.TRUE.equals(update.clearApiKey()));
+                ProviderRegistry nextRegistry = buildProviderRegistry(nextCredentials);
+                AgentRuntime nextRuntime = buildRuntime(nextConfig, nextCredentials, nextRegistry);
+                credentialResolver.commit(nextCredentials);
+                currentGeneration.set(new Generation(
+                        new RuntimeSnapshot(nextConfig, nextCredentials, nextRegistry), nextRuntime));
+                published = true;
+            } finally {
+                if (!published) {
+                    previous.cancelSwitch();
+                }
+            }
         }
         drainAndCloseRuntime(previous.runtime(), "hot-swap");
         return nextConfig;
+    }
+
+    /** Scans each stored run once while the generation switch gate blocks new execution reservations. */
+    private boolean hasNonTerminalRuns() {
+        for (SessionSnapshot session : listAllSessionsUnbounded()) {
+            for (StoredRun run : store.listRuns(session.key())) {
+                if (!run.state().isTerminal()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** Creates a durable session inside the resolved operator's partition. */
@@ -700,8 +721,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Starts a run with explicit {@code outputMode} ({@code PROFILE_DEFAULT}, {@code NONE}, or
-     * {@code CONTRACT}) and optional {@code outputStrategy} override.
+     * Starts a run with explicit output policy; a generation reservation keeps hot-switch from
+     * closing the runtime while admission is still using it.
      */
     public RunSubmissionResult startOrEnqueueRun(
             String sessionId,
@@ -752,7 +773,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                                         id,
                                         "Original run '" + original.runId()
                                                 + "' for operation key '" + opKey + "' is no longer available"));
-                        return new RunSubmissionResult(originalRun, original.state(), opKey);
+                        return new RunSubmissionResult(originalRun, effectiveRunState(originalRun), opKey);
                     }
                 }
                 StoredRun targetRun = resolveLegacyCommandTargetRun(session.key(), id);
@@ -763,7 +784,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                             legacyKey, new CommandIdempotencyEntry(fingerprint, result));
                 }
                 StoredRun refreshed = store.findRun(targetRun.key()).orElse(targetRun);
-                return new RunSubmissionResult(refreshed, result.state(), opKey);
+                return new RunSubmissionResult(refreshed, effectiveRunState(refreshed), opKey);
             }
         }
 
@@ -777,10 +798,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             throw new IllegalArgumentException("text or attachments is required");
         }
         String prompt = hasText ? requireText(text, "text", 20_000) : null;
-        // Capture the active generation briefly under lock, then execute validation and blocking
-        // admission outside lifecycleLock so hot-swaps and shutdown can never deadlock on permits.
-        Generation generation = acquireStartGeneration();
-        try {
+        // Pin the generation while validation and admission run outside lifecycleLock.
+        try (GenerationReservation reservation = reserveGeneration()) {
+            Generation generation = reservation.generation();
             if (drillOutcomeUnknown && !generation.snapshot().config().isDemo()) {
                 throw JaException.invalidArgument(
                         "drillOutcomeUnknown is only allowed in DEMO mode");
@@ -830,15 +850,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         outputPolicy.contract(), outputPolicy.useProfileDefaults(), opKey);
                 StoredRun stored = store.findRun(run.runKey())
                         .orElseThrow(() -> new IllegalStateException("Started run missing from store"));
-                submission = new RunSubmissionResult(stored, run.state().name(), opKey);
+                submission = new RunSubmissionResult(
+                        stored, DemoRunStateProjector.effectiveRunState(stored), opKey);
             }
             if (outputPolicy.effectiveStrategyName() != null) {
                 effectiveOutputStrategies.put(
                         submission.run().key(), outputPolicy.effectiveStrategyName());
             }
             return submission;
-        } finally {
-            inFlightStarts.decrementAndGet();
         }
     }
 
@@ -931,12 +950,16 @@ public final class DemoRuntimeManager implements AutoCloseable {
         }
     }
 
-    /** Captures the current generation under lock and tracks in-flight start without holding the lock. */
-    private Generation acquireStartGeneration() {
+    /** Reserves the active generation without holding the lifecycle lock during caller work. */
+    private GenerationReservation reserveGeneration() {
         synchronized (lifecycleLock) {
             ensureOpen();
-            inFlightStarts.incrementAndGet();
-            return currentGeneration.get();
+            Generation generation = currentGeneration.get();
+            if (generation.switching()) {
+                throw new SessionConflictException("runtime", "Runtime generation is switching or draining");
+            }
+            generation.reserve();
+            return new GenerationReservation(generation);
         }
     }
 
@@ -969,7 +992,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
                     session, message, profileId, options, contract, useProfileDefaults, operationKey);
             StoredRun stored = store.findRun(run.runKey())
                     .orElseThrow(() -> new IllegalStateException("Started run missing from store"));
-            return new RunSubmissionResult(stored, run.state().name(), operationKey);
+            return new RunSubmissionResult(
+                    stored, DemoRunStateProjector.effectiveRunState(stored), operationKey);
         }
         backendTools.armOutcomeUnknownDrillForSession(sessionKey);
         AgentRun<?> run;
@@ -990,7 +1014,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
         });
         StoredRun stored = store.findRun(runKey)
                 .orElseThrow(() -> new IllegalStateException("Started run missing from store"));
-        return new RunSubmissionResult(stored, run.state().name(), operationKey);
+        return new RunSubmissionResult(
+                stored, DemoRunStateProjector.effectiveRunState(stored), operationKey);
     }
 
     /**
@@ -1046,7 +1071,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
             return Optional.empty();
         }
         for (int index = runs.size() - 1; index >= 0; index--) {
-            Optional<SuspensionBatch> open = store.findOpen(runs.get(index).key());
+            StoredRun run = runs.get(index);
+            if (run.state().isTerminal()) {
+                continue;
+            }
+            Optional<SuspensionBatch> open = store.findOpen(run.key());
             if (open.isPresent()) {
                 return open;
             }
@@ -1107,14 +1136,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
                     session.findRun(runId).ifPresent(run -> run.abort(cancelReason));
                 }
                 StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
-                RunState reportedState = reportedCancelState(cancelResult, refreshed.state());
+                String reportedState = effectiveRunState(refreshed);
                 boolean terminal = refreshed.state().isTerminal() || cancelResult.terminal();
                 return new RunCommandResult(
                         refreshed.sessionId(),
                         refreshed.runId(),
                         normalizedType,
                         true,
-                        reportedState.name(),
+                        reportedState,
                         cancelResult.newlyRequested(),
                         terminal);
             }
@@ -1123,8 +1152,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Submits one typed approval decision or interactive form input against a unified suspension
-     * batch. Forged {@code CHILD_WAIT} submissions are strictly rejected with {@code 403 Forbidden}.
+     * Submits one typed suspension answer while reserving its runtime generation through the
+     * durable transition that may resume execution; forged {@code CHILD_WAIT} items remain rejected.
      */
     public SuspensionSubmitResult submitSuspensionItem(
             String sessionId,
@@ -1137,56 +1166,59 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String reason,
             Map<String, Object> values,
             DemoOperatorContext operator) {
-        StoredRun stored = requireRun(sessionId, runId, operator);
-        AgentSession session = session(stored.sessionKey());
-        String normalizedBatchId = batchId == null || batchId.isBlank()
-                ? null
-                : requireId(batchId, "batchId");
-        // Look up by explicit batchId so same-operationKey retries replay durably even after READY.
-        SuspensionBatch batch = normalizedBatchId != null
-                ? store.findBatch(stored.key(), normalizedBatchId)
-                        .orElseThrow(() -> JaException.suspensionConflict(
-                                "Suspension batch not found for run: " + runId))
-                : store.findOpen(stored.key())
-                        .orElseThrow(() -> JaException.suspensionConflict(
-                                "No open suspension batch for run: " + runId));
-        if (normalizedBatchId != null && !batch.batchId().equals(normalizedBatchId)) {
-            throw JaException.suspensionConflict("Suspension batchId mismatch");
-        }
-        SuspensionItem item = batch.items().stream()
-                .filter(candidate -> candidate.itemId().equals(itemId))
-                .findFirst()
-                .orElseThrow(() -> new DemoNotFoundException("Suspension item not found: " + itemId));
-        if (item.kind() == SuspensionKind.CHILD_WAIT) {
-            throw JaException.executionRejected(
-                    "External callers cannot resolve CHILD_WAIT suspension items");
-        }
-        SuspensionAnswer answer = switch (item.kind()) {
-            case APPROVAL -> {
-                if (decision == null || decision.isBlank()) {
-                    throw JaException.invalidArgument("decision (APPROVE or DENY) is required");
-                }
-                String normalized = decision.trim().toUpperCase(Locale.ROOT);
-                boolean approved = switch (normalized) {
-                    case "APPROVE" -> true;
-                    case "DENY" -> false;
-                    default -> throw JaException.invalidArgument("decision must be APPROVE or DENY");
-                };
-                yield new ApprovalAnswer(approved, reason);
+        try (GenerationReservation reservation = reserveGeneration()) {
+            StoredRun stored = requireRun(sessionId, runId, operator);
+            AgentSession session = sessionOn(reservation.generation().runtime(), stored.sessionKey());
+            String normalizedBatchId = batchId == null || batchId.isBlank()
+                    ? null
+                    : requireId(batchId, "batchId");
+            // Explicit lookup keeps operation-key retries replayable after a batch becomes READY.
+            SuspensionBatch batch = normalizedBatchId != null
+                    ? store.findBatch(stored.key(), normalizedBatchId)
+                            .orElseThrow(() -> JaException.suspensionConflict(
+                                    "Suspension batch not found for run: " + runId))
+                    : store.findOpen(stored.key())
+                            .orElseThrow(() -> JaException.suspensionConflict(
+                                    "No open suspension batch for run: " + runId));
+            if (normalizedBatchId != null && !batch.batchId().equals(normalizedBatchId)) {
+                throw JaException.suspensionConflict("Suspension batchId mismatch");
             }
-            case USER_INPUT -> {
-                if (values == null) {
-                    throw JaException.invalidArgument("values object is required for USER_INPUT");
-                }
-                yield new InputSubmission(toJsonObject(values));
+            SuspensionItem item = batch.items().stream()
+                    .filter(candidate -> candidate.itemId().equals(itemId))
+                    .findFirst()
+                    .orElseThrow(() -> new DemoNotFoundException("Suspension item not found: " + itemId));
+            if (item.kind() == SuspensionKind.CHILD_WAIT) {
+                throw JaException.executionRejected(
+                        "External callers cannot resolve CHILD_WAIT suspension items");
             }
-            case CHILD_WAIT -> throw JaException.executionRejected(
-                    "External callers cannot resolve CHILD_WAIT suspension items");
-        };
-        SuspensionSubmission submission = new SuspensionSubmission(
-                itemId, expectedRevision, requireId(operationKey, "operationKey"), operator.identity(), answer);
-        return session.submitSuspension(runId, batch.batchId(), submission);
+            SuspensionAnswer answer = switch (item.kind()) {
+                case APPROVAL -> {
+                    if (decision == null || decision.isBlank()) {
+                        throw JaException.invalidArgument("decision (APPROVE or DENY) is required");
+                    }
+                    String normalized = decision.trim().toUpperCase(Locale.ROOT);
+                    boolean approved = switch (normalized) {
+                        case "APPROVE" -> true;
+                        case "DENY" -> false;
+                        default -> throw JaException.invalidArgument("decision must be APPROVE or DENY");
+                    };
+                    yield new ApprovalAnswer(approved, reason);
+                }
+                case USER_INPUT -> {
+                    if (values == null) {
+                        throw JaException.invalidArgument("values object is required for USER_INPUT");
+                    }
+                    yield new InputSubmission(toJsonObject(values));
+                }
+                case CHILD_WAIT -> throw JaException.executionRejected(
+                        "External callers cannot resolve CHILD_WAIT suspension items");
+            };
+            SuspensionSubmission submission = new SuspensionSubmission(
+                    itemId, expectedRevision, requireId(operationKey, "operationKey"), operator.identity(), answer);
+            return session.submitSuspension(runId, batch.batchId(), submission);
+        }
     }
+
 
     /** Lists all child runs belonging to an already-loaded parent run. */
     public List<StoredRun> listChildren(StoredRun parent) {
@@ -1316,8 +1348,23 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Single per-session locked STEER/FOLLOW_UP path shared by {@link #sendCommand} and legacy
-     * {@code POST /runs} so idempotency and stale-run rejection stay identical across entry points.
+     * Returns whether an effective run state can still accept run-bound steering or follow-up.
+     *
+     * <p>Cancellation intent is projected before this check so a live lease cannot make a
+     * cancelled run appear commandable.
+     */
+    static boolean isEligibleRunCommandTarget(StoredRun stored) {
+        if (stored == null) {
+            return false;
+        }
+        String state = effectiveRunState(stored);
+        return state.equals(RunState.ACCEPTED.name())
+                || state.equals(RunState.RUNNING.name());
+    }
+
+    /**
+     * Dispatches by run identity under the final Ja queue boundary and caches accepted retries,
+     * preventing a command that loses the race from being redirected to a later session run.
      */
     private RunCommandResult dispatchActiveRunCommand(
             StoredRun stored,
@@ -1349,16 +1396,18 @@ public final class DemoRuntimeManager implements AutoCloseable {
             StoredRun latest = store.findRun(stored.key()).orElse(stored);
             SessionSnapshot snapshot = store.find(stored.sessionKey())
                     .orElseThrow(() -> new DemoNotFoundException("Session not found: " + stored.sessionId()));
-            if (latest.state().isTerminal() || !stored.runId().equals(snapshot.activeRunId())) {
+            if (!isEligibleRunCommandTarget(latest)
+                    || !stored.runId().equals(snapshot.activeRunId())) {
                 throw new SessionConflictException(
                         stored.sessionId(),
                         "Run '" + stored.runId() + "' is no longer the active run for session '"
                                 + stored.sessionId() + "'");
             }
+            UserMessage message = UserMessage.text(commandText);
             if ("STEER".equals(normalizedType)) {
-                session.steer(UserMessage.text(commandText));
+                session.steer(stored.runId(), message);
             } else {
-                session.followUp(UserMessage.text(commandText));
+                session.followUp(stored.runId(), message);
             }
             StoredRun refreshed = store.findRun(stored.key()).orElse(latest);
             RunCommandResult result = new RunCommandResult(
@@ -1366,7 +1415,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                     refreshed.runId(),
                     normalizedType,
                     true,
-                    refreshed.state().name(),
+                    effectiveRunState(refreshed),
                     null,
                     null);
             if (idempotencyKey != null) {
@@ -1378,14 +1427,23 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Resolves effective strategy and correction attempts for one run. Completed JDBC runs delete
-     * their checkpoint during terminal commit, so correction counts and any journaled strategy
-     * hints are reconstructed from the durable event journal when the checkpoint is absent.
+     * Returns effective structured-output metadata, replaying the journal once per terminal
+     * revision while leaving active revisions uncached because their metadata can still change.
      */
     public StructuredOutputMeta structuredOutputMetadata(StoredRun stored) {
         if (stored == null || stored.outputContractId() == null) {
             return new StructuredOutputMeta(null, 0);
         }
+        if (stored.state().isTerminal()) {
+            String key = stored.key() + "@" + stored.revision();
+            return outputMetadataCache.getOrComputeIfCacheable(
+                    key, () -> loadStructuredOutputMetadata(stored));
+        }
+        return loadStructuredOutputMetadata(stored).value();
+    }
+
+    /** Loads structured-output metadata and marks results incomplete when a durable read fails. */
+    private OutputMetadataCache.CacheableMeta loadStructuredOutputMetadata(StoredRun stored) {
         JournalOutputMeta journalMeta = readStructuredOutputFromJournal(stored.key());
         String recordedStrategy = effectiveOutputStrategies.get(stored.key());
         String fallbackStrategy = DemoOutputContracts.find(stored.outputContractId())
@@ -1399,11 +1457,20 @@ public final class DemoRuntimeManager implements AutoCloseable {
         } else {
             strategy = fallbackStrategy != null ? fallbackStrategy : "AUTO";
         }
-        int checkpointAttempts = store.findCheckpoint(stored.key())
-                .map(checkpoint -> checkpoint.output().correctionAttempts())
-                .orElse(0);
+        boolean complete = journalMeta.complete();
+        int checkpointAttempts = 0;
+        try {
+            checkpointAttempts = store.findCheckpoint(stored.key())
+                    .map(checkpoint -> checkpoint.output().correctionAttempts())
+                    .orElse(0);
+        } catch (RuntimeException error) {
+            LOGGER.debug("Unable to read checkpoint metadata for run {}: {}",
+                    stored.runId(), error.getClass().getSimpleName());
+            complete = false;
+        }
         int correctionAttempts = Math.max(checkpointAttempts, journalMeta.correctionAttempts());
-        return new StructuredOutputMeta(strategy, correctionAttempts);
+        return new OutputMetadataCache.CacheableMeta(
+                new StructuredOutputMeta(strategy, correctionAttempts), complete);
     }
 
     /** Reads durable structured-output correction counts and optional strategy metadata from journal events. */
@@ -1412,6 +1479,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
         int eventCount = 0;
         int maxAttempt = 0;
         String strategyUsed = null;
+        boolean complete = true;
         final int pageSize = 200;
         try {
             while (true) {
@@ -1450,11 +1518,12 @@ public final class DemoRuntimeManager implements AutoCloseable {
         } catch (RuntimeException error) {
             LOGGER.debug("Unable to read journal metadata for run {}: {}",
                     runKey.runId(), error.getClass().getSimpleName());
+            complete = false;
         }
-        return new JournalOutputMeta(strategyUsed, Math.max(eventCount, maxAttempt));
+        return new JournalOutputMeta(strategyUsed, Math.max(eventCount, maxAttempt), complete);
     }
 
-    private record JournalOutputMeta(String strategyUsed, int correctionAttempts) {
+    private record JournalOutputMeta(String strategyUsed, int correctionAttempts, boolean complete) {
     }
 
     /** Returns the human-readable display name for a registered profile ID. */
@@ -1510,16 +1579,27 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Checks whether {@code parent} can currently spawn a child run using the exact same rules
-     * enforced by {@link #spawnChild} and {@code DefaultSubRunExecutor}.
+     * Returns whether the stored state is one Ja permits as a delegation parent and carries no
+     * cancellation intent; outcome-unknown runs stay ineligible until explicitly resolved.
      */
+    static boolean isEligibleDelegationParent(StoredRun stored) {
+        if (stored == null || stored.isCancelRequested()) {
+            return false;
+        }
+        return switch (stored.state()) {
+            case COMPLETED, SUSPENDED, RUNNING, ACCEPTED -> true;
+            default -> false;
+        };
+    }
+
+    /** Checks whether {@code parent} can spawn a child using Ja's state and configured depth limits. */
     public Optional<String> childSpawnEligibilityError(StoredRun parent) {
         if (parent == null) {
             return Optional.of("Parent run is required");
         }
-        RunState state = parent.state();
-        if (state == RunState.CANCELLED || state == RunState.CANCEL_REQUESTED) {
-            return Optional.of("Cannot spawn a child run from cancelled parent run: " + parent.runId());
+        if (!isEligibleDelegationParent(parent)) {
+            return Optional.of("Parent run " + parent.runId() + " is not eligible for delegation (state="
+                    + effectiveRunState(parent) + ")");
         }
         SubRunPolicy policy = parent.profile().subRunPolicy();
         int childDepth = parent.subrunDepth() + 1;
@@ -1574,7 +1654,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .orElse("当前没有可委派子任务的父运行");
     }
 
-    /** Spawns one isolated child run, inheriting the parent run's profile when {@code profileId} is omitted. */
+    /**
+     * Admits an isolated child while reserving the runtime generation through Ja's spawn boundary.
+     */
     public StoredRun spawnChild(
             String sessionId,
             String parentRunId,
@@ -1584,34 +1666,41 @@ public final class DemoRuntimeManager implements AutoCloseable {
             boolean inheritContext,
             String outputContractId,
             DemoOperatorContext operator) {
-        StoredRun parent = requireRun(sessionId, parentRunId, operator);
-        childSpawnEligibilityError(parent).ifPresent(message -> {
-            throw JaException.invalidArgument(message);
-        });
-        AgentSession session = session(parent.sessionKey());
-        String resolvedProfile = profileId == null || profileId.isBlank()
-                ? parent.profile().profileId()
-                : profileId.trim();
-        if (currentRuntime().findProfile(resolvedProfile).isEmpty()) {
-            throw JaException.invalidArgument("Unknown profileId: " + resolvedProfile);
+        try (GenerationReservation reservation = reserveGeneration()) {
+            StoredRun parent = requireRun(sessionId, parentRunId, operator);
+            if (!isEligibleDelegationParent(parent)) {
+                throw new SessionConflictException(
+                        parent.sessionId(), childSpawnEligibilityError(parent).orElse("Parent run is ineligible"));
+            }
+            childSpawnEligibilityError(parent).ifPresent(message -> {
+                throw JaException.invalidArgument(message);
+            });
+            AgentRuntime runtime = reservation.generation().runtime();
+            AgentSession session = sessionOn(runtime, parent.sessionKey());
+            String resolvedProfile = profileId == null || profileId.isBlank()
+                    ? parent.profile().profileId()
+                    : profileId.trim();
+            if (runtime.findProfile(resolvedProfile).isEmpty()) {
+                throw JaException.invalidArgument("Unknown profileId: " + resolvedProfile);
+            }
+            OutputContract<?> contract = null;
+            if (outputContractId != null && !outputContractId.isBlank()) {
+                contract = DemoOutputContracts.find(outputContractId.trim())
+                        .orElseThrow(() -> JaException.invalidArgument(
+                                "Unsupported outputContractId: " + outputContractId))
+                        .contract();
+            }
+            ChildRunHandle<?> handle = spawnTypedChild(
+                    session,
+                    parentRunId,
+                    resolvedProfile,
+                    requireText(task, "task", 20_000),
+                    backgroundSummary,
+                    inheritContext,
+                    contract);
+            return store.findRun(handle.childRunKey())
+                    .orElseThrow(() -> new IllegalStateException("Spawned child run missing from store"));
         }
-        OutputContract<?> contract = null;
-        if (outputContractId != null && !outputContractId.isBlank()) {
-            contract = DemoOutputContracts.find(outputContractId.trim())
-                    .orElseThrow(() -> JaException.invalidArgument(
-                            "Unsupported outputContractId: " + outputContractId))
-                    .contract();
-        }
-        ChildRunHandle<?> handle = spawnTypedChild(
-                session,
-                parentRunId,
-                resolvedProfile,
-                requireText(task, "task", 20_000),
-                backgroundSummary,
-                inheritContext,
-                contract);
-        return store.findRun(handle.childRunKey())
-                .orElseThrow(() -> new IllegalStateException("Spawned child run missing from store"));
     }
 
     /** Bridges nullable wildcard {@link OutputContract} into {@link AgentSession#spawnChild}. */
@@ -1694,29 +1783,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 parent.key(),
                 new CancelRequest(child.key(), cancelOpKey, operator.identity(), cancelReason));
         StoredRun refreshedChild = store.findRun(child.key()).orElse(child);
-        RunState reportedState = reportedCancelState(cancelResult, refreshedChild.state());
+        String reportedState = effectiveRunState(refreshedChild);
         boolean terminal = refreshedChild.state().isTerminal() || cancelResult.terminal();
         return new CancelChildResult(
                 cancelResult.runKey().runId(),
-                reportedState.name(),
-                reportedState == RunState.CANCELLED,
+                reportedState,
+                RunState.CANCELLED.name().equals(reportedState),
                 cancelResult.newlyRequested(),
                 terminal);
-    }
-
-    /**
-     * Maps a durable {@link CancelResult} plus refreshed row state to the truthful user-facing
-     * cancellation state, surfacing {@code CANCEL_REQUESTED} while a live lease owns execution so
-     * callers never misread a pending durable intent as ignored ({@code RUNNING}) or finished.
-     */
-    private static RunState reportedCancelState(CancelResult cancelResult, RunState refreshedState) {
-        if (refreshedState.isTerminal()) {
-            return refreshedState;
-        }
-        if (cancelResult.terminal() || cancelResult.state() == RunState.OUTCOME_UNKNOWN) {
-            return cancelResult.state();
-        }
-        return RunState.CANCEL_REQUESTED;
     }
 
     /** Lists all {@code OUTCOME_UNKNOWN} intents for an already-loaded run paired with ledger vouchers. */
@@ -1746,8 +1820,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Resolves one {@code OUTCOME_UNKNOWN} tool intent through {@link AgentSession#resolveUnknownOutcome}
-     * after reconciling against {@link DemoRefundLedger} when applicable.
+     * Resolves one unknown tool outcome while holding a generation reservation across reconciliation
+     * and the Ja store commit, so the run cannot resume on a generation being switched out.
      */
     public StoredRun resolveUnknownOutcome(
             String sessionId,
@@ -1761,56 +1835,59 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String operationKey,
             String confirmedResultText,
             DemoOperatorContext operator) {
-        StoredRun stored = requireRun(sessionId, runId, operator);
-        ToolIntent target = store.findIntents(stored.key(), batchId).stream()
-                .filter(intent -> intent.callIndex() == callIndex)
-                .findFirst()
-                .orElseThrow(() -> new DemoNotFoundException("Tool intent not found: " + intentId));
-        if (!target.intentId().equals(intentId)) {
-            throw JaException.invalidArgument("intentId does not match batchId and callIndex");
-        }
-        ToolResult confirmedResult = null;
-        if (disposition == OutcomeDisposition.CONFIRM_SUCCEEDED) {
-            DemoRefundLedger.RefundRecord ledgerRecord = "refund_order".equals(target.toolName())
-                    ? refundLedger.findByExecutionKey(stored.sessionKey(), target.executionKey()).orElse(null)
-                    : null;
-            String resultText = confirmedResultText;
-            if ((resultText == null || resultText.isBlank()) && ledgerRecord != null) {
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("status", "REFUNDED");
-                payload.put("refundId", ledgerRecord.refundId());
-                payload.put("orderId", ledgerRecord.orderId());
-                payload.put("amount", ledgerRecord.amount().toPlainString());
-                payload.put("refundMethod", ledgerRecord.refundMethod());
-                payload.put("executionKey", ledgerRecord.executionKey());
-                payload.put("reconciled", true);
-                resultText = serializeJson(payload);
+        try (GenerationReservation reservation = reserveGeneration()) {
+            StoredRun stored = requireRun(sessionId, runId, operator);
+            ToolIntent target = store.findIntents(stored.key(), batchId).stream()
+                    .filter(intent -> intent.callIndex() == callIndex)
+                    .findFirst()
+                    .orElseThrow(() -> new DemoNotFoundException("Tool intent not found: " + intentId));
+            if (!target.intentId().equals(intentId)) {
+                throw JaException.invalidArgument("intentId does not match batchId and callIndex");
             }
-            if (resultText == null || resultText.isBlank()) {
-                resultText = "Confirmed succeeded by operator " + operator.identity();
+            ToolResult confirmedResult = null;
+            if (disposition == OutcomeDisposition.CONFIRM_SUCCEEDED) {
+                DemoRefundLedger.RefundRecord ledgerRecord = "refund_order".equals(target.toolName())
+                        ? refundLedger.findByExecutionKey(stored.sessionKey(), target.executionKey()).orElse(null)
+                        : null;
+                String resultText = confirmedResultText;
+                if ((resultText == null || resultText.isBlank()) && ledgerRecord != null) {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("status", "REFUNDED");
+                    payload.put("refundId", ledgerRecord.refundId());
+                    payload.put("orderId", ledgerRecord.orderId());
+                    payload.put("amount", ledgerRecord.amount().toPlainString());
+                    payload.put("refundMethod", ledgerRecord.refundMethod());
+                    payload.put("executionKey", ledgerRecord.executionKey());
+                    payload.put("reconciled", true);
+                    resultText = serializeJson(payload);
+                }
+                if (resultText == null || resultText.isBlank()) {
+                    resultText = "Confirmed succeeded by operator " + operator.identity();
+                }
+                confirmedResult = ToolResult.text(resultText);
+            } else if (disposition == OutcomeDisposition.CONFIRM_FAILED) {
+                String errorText = confirmedResultText == null || confirmedResultText.isBlank()
+                        ? "Confirmed failed by operator " + operator.identity() + ": " + reason
+                        : confirmedResultText;
+                confirmedResult = ToolResult.error(errorText);
             }
-            confirmedResult = ToolResult.text(resultText);
-        } else if (disposition == OutcomeDisposition.CONFIRM_FAILED) {
-            String errorText = confirmedResultText == null || confirmedResultText.isBlank()
-                    ? "Confirmed failed by operator " + operator.identity() + ": " + reason
-                    : confirmedResultText;
-            confirmedResult = ToolResult.error(errorText);
+            OutcomeResolutionRequest resolutionRequest = new OutcomeResolutionRequest(
+                    stored.key(),
+                    batchId,
+                    callIndex,
+                    expectedRevision,
+                    disposition,
+                    operator.identity(),
+                    requireText(reason, "reason", 500),
+                    requireId(operationKey, "operationKey"),
+                    confirmedResult);
+            AgentSession session = sessionOn(reservation.generation().runtime(), stored.sessionKey());
+            CommitResult committed = session.resolveUnknownOutcome(resolutionRequest);
+            backendTools.clearOutcomeUnknownDrill(stored.key());
+            return committed.run();
         }
-        OutcomeResolutionRequest resolutionRequest = new OutcomeResolutionRequest(
-                stored.key(),
-                batchId,
-                callIndex,
-                expectedRevision,
-                disposition,
-                operator.identity(),
-                requireText(reason, "reason", 500),
-                requireId(operationKey, "operationKey"),
-                confirmedResult);
-        AgentSession session = session(stored.sessionKey());
-        CommitResult committed = session.resolveUnknownOutcome(resolutionRequest);
-        backendTools.clearOutcomeUnknownDrill(stored.key());
-        return committed.run();
     }
+
 
     /** Returns the latest durable run in a session, if any. */
     public Optional<StoredRun> latestRun(SessionKey sessionKey) {
@@ -1851,6 +1928,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             }
             closed = true;
             active = currentGeneration.get();
+            if (active != null) {
+                active.beginSwitch();
+            }
         }
         if (active != null) {
             drainAndCloseRuntime(active.runtime(), "shutdown");
@@ -2307,8 +2387,87 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private record CommandIdempotencyEntry(String textFingerprint, RunCommandResult result) {
     }
 
-    /** Immutable generation pairing config snapshot and live runtime. */
-    private record Generation(RuntimeSnapshot snapshot, AgentRuntime runtime) {
+    /** Mutable generation gate pairing one immutable route snapshot with its live runtime. */
+    private static final class Generation {
+        private final RuntimeSnapshot snapshot;
+        private final AgentRuntime runtime;
+        private final AtomicInteger reservations = new AtomicInteger();
+        private volatile boolean switching;
+
+        /** Captures the runtime pair before it is published as active. */
+        private Generation(RuntimeSnapshot snapshot, AgentRuntime runtime) {
+            this.snapshot = Objects.requireNonNull(snapshot, "snapshot");
+            this.runtime = Objects.requireNonNull(runtime, "runtime");
+        }
+
+        /** Returns the immutable route snapshot used to build this generation. */
+        private RuntimeSnapshot snapshot() {
+            return snapshot;
+        }
+
+        /** Returns the runtime protected by this generation. */
+        private AgentRuntime runtime() {
+            return runtime;
+        }
+
+        /** Adds a caller reservation while lifecycleLock guarantees the switch gate is open. */
+        private void reserve() {
+            if (switching) {
+                throw new IllegalStateException("Cannot reserve a switching runtime generation");
+            }
+            reservations.incrementAndGet();
+        }
+
+        /** Reports whether hot-switch or shutdown has closed this generation to new work. */
+        private boolean switching() {
+            return switching;
+        }
+
+        /** Closes the reservation gate before checking outgoing runs and publishing a replacement. */
+        private void beginSwitch() {
+            switching = true;
+        }
+
+        /** Reopens the reservation gate when a switch attempt fails before publication. */
+        private void cancelSwitch() {
+            switching = false;
+        }
+
+        /** Returns the number of callers still using this generation. */
+        private int reservationCount() {
+            return reservations.get();
+        }
+
+        /** Releases one caller reservation and detects an invalid double release. */
+        private void release() {
+            if (reservations.decrementAndGet() < 0) {
+                throw new IllegalStateException("Runtime generation reservation released twice");
+            }
+        }
+    }
+
+    /** AutoCloseable handle releasing its captured generation exactly once. */
+    private static final class GenerationReservation implements AutoCloseable {
+        private final Generation generation;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        /** Retains the generation selected while holding lifecycleLock. */
+        private GenerationReservation(Generation generation) {
+            this.generation = Objects.requireNonNull(generation, "generation");
+        }
+
+        /** Returns the runtime generation held for the reservation's lifetime. */
+        private Generation generation() {
+            return generation;
+        }
+
+        /** Releases the captured generation after execution or admission work completes. */
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                generation.release();
+            }
+        }
     }
 
     /** Wrapper preventing hot-swap runtime closure from shutting down Spring-owned extensions. */

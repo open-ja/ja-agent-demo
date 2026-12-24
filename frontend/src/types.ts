@@ -429,6 +429,8 @@ export interface RunSnapshot {
   unknownOutcomes: UnknownOutcome[];
   output: StructuredOutputResult | null;
   loopGuardNotices: LoopGuardNotice[];
+  /** True only for a client-created placeholder awaiting an authoritative server snapshot. */
+  isSynthetic?: boolean;
 }
 
 export interface RuntimeDiagnostics {

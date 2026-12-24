@@ -52,6 +52,7 @@ import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.demo.application.DemoCredentialResolver;
+import io.github.kongweiguang.ja.demo.application.DemoRunStateProjector;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.application.RuntimeConfig;
 import io.github.kongweiguang.ja.demo.domain.output.DemoOutputContracts;
@@ -325,7 +326,7 @@ final class DemoViewMapper {
         return new RunSnapshotView(
                 stored.sessionId(),
                 stored.runId(),
-                stored.state().name(),
+                DemoRunStateProjector.effectiveRunState(stored),
                 stored.phase().name(),
                 stored.revision(),
                 stored.profile().profileId(),
@@ -515,7 +516,7 @@ final class DemoViewMapper {
                 child.parentRunId(),
                 child.profile().profileId(),
                 resolvedTitle,
-                child.state().name(),
+                DemoRunStateProjector.effectiveRunState(child),
                 summary,
                 child.errorMessage(),
                 durationMillis,
@@ -659,10 +660,12 @@ final class DemoViewMapper {
      * and {@code OUTCOME_UNKNOWN} runs never expose a subscribable {@code activeRunId}.
      */
     static String[] projectRunSlots(SessionSnapshot snapshot, StoredRun latestRun) {
-        String runState = latestRun == null ? "IDLE" : latestRun.state().name();
+        String runState = latestRun == null
+                ? "IDLE"
+                : DemoRunStateProjector.effectiveRunState(latestRun);
         if (latestRun != null
-                && (latestRun.state() == RunState.SUSPENDED
-                        || latestRun.state() == RunState.OUTCOME_UNKNOWN)) {
+                && (RunState.SUSPENDED.name().equals(runState)
+                        || RunState.OUTCOME_UNKNOWN.name().equals(runState))) {
             return new String[] {null, latestRun.runId()};
         }
         String snapshotActiveRunId = snapshot.activeRunId();
@@ -687,7 +690,9 @@ final class DemoViewMapper {
         String[] slots = projectRunSlots(snapshot, latestRun);
         String activeRunId = slots[0];
         String suspendedRunId = slots[1];
-        String runState = latestRun == null ? "IDLE" : latestRun.state().name();
+        String runState = latestRun == null
+                ? "IDLE"
+                : DemoRunStateProjector.effectiveRunState(latestRun);
         return new SessionSummary(
                 snapshot.sessionId(),
                 snapshot.title(),
@@ -751,7 +756,9 @@ final class DemoViewMapper {
         String[] slots = projectRunSlots(snapshot, latestRun);
         String activeRunId = slots[0];
         String suspendedRunId = slots[1];
-        String runState = latestRun == null ? "IDLE" : latestRun.state().name();
+        String runState = latestRun == null
+                ? "IDLE"
+                : DemoRunStateProjector.effectiveRunState(latestRun);
         Map<String, StructuredOutputView> outputs = structuredOutputs == null ? Map.of() : structuredOutputs;
         Map<String, DemoRuntimeManager.ChildProjection> projections =
                 childProjections == null ? Map.of() : childProjections;

@@ -21,6 +21,9 @@ test('parseDualCursor parses canonical journalCursor:epoch:liveSeq tokens', () =
   assert.equal(parseDualCursor(''), null);
   assert.equal(parseDualCursor('abc:ep:1'), null);
   assert.equal(parseDualCursor('1::2'), null);
+  for (const token of ['1:e:', '1e3:e:2', '0x10:e:3', '1 :e:2', '1:e: 2']) {
+    assert.equal(parseDualCursor(token), null, `${token} must use decimal digits without internal whitespace`);
+  }
 });
 
 test('formatDualCursor normalizes negative or non-finite values safely', () => {

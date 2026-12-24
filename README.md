@@ -1,8 +1,8 @@
 # Ja Agent Demo
 
-`ja-agent-demo` 是 `io.github.kongweiguang:ja-agent-*` 的独立参考应用：后端使用 Java 21、Spring Boot 3.5 和真实 Ja Agent Runtime，前端使用 Vite。它演示持久化 Tree Session、可恢复 SSE、并行工具、Skill、MCP 健康目录、运行中 Steer/Follow-up/Abort、Compaction，以及 OpenAI / Anthropic / DeepSeek 兼容 Provider 的热切换。
+`ja-agent-demo` 是 `io.github.kongweiguang:ja-agent-*` 的独立参考应用：后端使用 Java 21、Spring Boot 3.5 和真实 Ja Agent Runtime，前端使用 Vite。兼容协议 API 包括 OpenAI Completions / Responses、Anthropic Messages、DeepSeek（OpenAI-compatible）和 Google Gemini。
 
-- 后端：`backend/`，独立 Maven 工程，根包 `io.github.kongweiguang.ja.demo`
+- Maven 后端：`backend/`，独立 Maven 工程，根包 `io.github.kongweiguang.ja.demo`
 - 前端：`frontend/`，独立前端工程；后端不修改该目录
 - 许可证：Apache-2.0
 
@@ -17,11 +17,10 @@ api: openai-completions
 thinking-level: HIGH
 ```
 
-在仓库根目录执行：
+在仓库根目录执行（确保 `JAVA_HOME` 指向 JDK 21，且其 `bin` 目录在 `PATH` 中）：
 
 ```powershell
-$env:JAVA_HOME = 'C:\Users\24052\.jdks\liberica-21.0.7'
-$env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
+java -version
 mvn -f backend/pom.xml spring-boot:run
 ```
 
@@ -43,7 +42,7 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 
 1. 前端通过 `PUT /api/v1/config` 提交的 `apiKey`，只保存在进程内存，并与当前 credential route 绑定；
 2. 环境变量 `JA_LLM_API_KEY`、`MAGPIE_API_KEY`、`OPENAI_API_KEY`（也支持对应 Provider 的 `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY`）；
-3. 仅当 `ja.demo.read-local-pi-auth=true`、当前 provider 为 `magpie` 且 endpoint 主机为 `127.0.0.1` / `localhost` / `::1` 时，运行期只读解析 `~/.pi/agent/models.json` 中本地 `magpie` provider 的 `apiKey`。
+3. 仅当 `ja.demo.read-local-pi-auth=true`、当前 provider 为 `magpie` 且运行目标是精确配置的 Magpie origin（默认 `http://127.0.0.1:3425`）时，才读取 `~/.pi/agent/models.json`。Pi 配置中的 `providers.magpie.baseUrl` 必须与当前 route 的规范化 `scheme://host:port` 完全相同；`localhost`、`127.0.0.1` 与 `::1` 不会互相视为别名。
 
 默认开发配置开启第 3 项，因此本机可零配置连接 Magpie；`prod` profile 强制关闭。该文件绝不落盘到应用数据目录、绝不写日志、绝不返回前端。配置响应只包含 `hasApiKey`、`apiKeySource`（`manual` / `env` / `local-pi` / `none`）和固定脱敏掩码，`apiKey` 是 write-only 字段。`clearApiKey=true` 只清除内存中的手工密钥，不会修改环境或 Pi 文件。
 
@@ -54,7 +53,7 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 `GET /api/v1/config` 读取脱敏配置；`PUT /api/v1/config` 局部更新。支持：
 
 - `mode`: `live` / `demo`
-- `api`: `openai-completions` / `openai-responses` / `anthropic-messages` / `demo-sim`
+- `api`: `openai-completions` / `openai-responses` / `anthropic-messages` / `google-gemini` / `demo-sim`
 - `provider`、`model`、`endpoint`、`thinkingLevel`、`systemPrompt`
 - `toolExecutionMode`: `PARALLEL` / `SEQUENTIAL`
 - `maxTurns`: 1–100
@@ -116,8 +115,8 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 离线测试使用 `demo` 模式、H2 内存库和 `MockWebServer`，不访问真实 LLM：
 
 ```powershell
-$env:JAVA_HOME = 'C:\Users\24052\.jdks\liberica-21.0.7'
-$env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
+# Ensure JAVA_HOME and PATH select an installed JDK 21.
+java -version
 mvn -B -f backend/pom.xml test
 mvn -B -f backend/pom.xml package
 ```

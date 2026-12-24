@@ -412,7 +412,7 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
             <button
               type="button"
               onClick={onOpenSettings}
-              className="group w-full rounded-xl border border-line/80 bg-surface/65 p-3 text-left transition-all hover:border-accent/25 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              className="group w-full rounded-xl border border-line/80 bg-surface/65 px-3 py-4 text-left transition-all hover:border-accent/25 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               <div className="flex items-center gap-2">
                 <span className={cn('h-2 w-2 shrink-0 rounded-full', healthColor, health === 'online' && 'animate-soft-pulse')} />

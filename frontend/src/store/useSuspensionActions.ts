@@ -4,7 +4,7 @@ import type { MutableRefObject } from 'react';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { APPROVAL_EXPIRED_MESSAGE } from '../lib/errorCodes.ts';
 import { DecisionOperationKeyCache, resolveEffectiveBatchRevision } from '../lib/suspensionDecision.ts';
-import { countOpenSuspensionItems } from '../lib/wireNormalizers.ts';
+import { countOpenSuspensionItems, validateRunSnapshotResponse } from '../lib/wireNormalizers.ts';
 import type {
   OutcomeDispositionRequest,
   RunSnapshot,
@@ -14,6 +14,7 @@ import type {
 } from '../types';
 import { BatchDecisionLocks } from './batchDecisionLock.ts';
 import { SessionGenerationGuard } from './catalogGuards.ts';
+import { isTerminalRunState } from './snapshotReconciliation.ts';
 import {
   bumpSuspensionBatchRevision,
   pickLatestSuspensionBatch,
@@ -45,7 +46,7 @@ interface UseSuspensionActionsParams {
     options?: { syncStreamState?: boolean; force?: boolean; rebuildCursor?: boolean },
   ) => RunSnapshot;
   clearParkedStreamMessages: (sessionId: string, runId: string, force?: boolean) => void;
-  markRunResumed: (sessionId: string, runId: string, state: string, streamEpoch?: string | null) => void;
+  markRunResumed: (sessionId: string, runId: string, state: string, streamEpoch?: string | null) => boolean | void;
   refreshRunSnapshot: (
     sessionId?: string,
     runId?: string,
@@ -100,6 +101,30 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
     }
   }
 
+  /** Tests whether a delayed suspension response still belongs to the session's current run. */
+  function isRunStillOwned(sessionId: string, runId: string): boolean {
+    const p = paramsRef.current;
+    const snapshot = p.runSnapshotsRef.current[sessionId];
+    if (snapshot && (snapshot.runId !== runId || isTerminalRunState(snapshot.state))) return false;
+    const detail = p.detailsRef.current[sessionId];
+    if (!detail) return true;
+    if (detail.activeRunId && detail.activeRunId !== runId) return false;
+    if (detail.suspendedRunId && detail.suspendedRunId !== runId) return false;
+    if (!detail.activeRunId && !detail.suspendedRunId && detail.latestRunId && detail.latestRunId !== runId) return false;
+    if (
+      isTerminalRunState(detail.runState)
+      && (detail.activeRunId === runId || detail.suspendedRunId === runId || detail.latestRunId === runId)
+    ) return false;
+    return true;
+  }
+
+  /** Rechecks the exact run identity inside deferred detail state updaters. */
+  function detailStillReferencesRun(detail: SessionDetail, runId: string): boolean {
+    return detail.suspendedRunId === runId
+      || detail.activeRunId === runId
+      || (!detail.activeRunId && !detail.suspendedRunId && detail.latestRunId === runId);
+  }
+
   async function refreshSessionApprovals(sessionId: string, notify = false): Promise<void> {
     const p = paramsRef.current;
     const seq = approvalGuardRef.current.begin(sessionId);
@@ -120,7 +145,11 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
     }
     try {
       const status = await api.getSuspension(sessionId, runId);
-      if (!p.mountedRef.current || approvalGuardRef.current.isStale(sessionId, seq)) return;
+      if (
+        !p.mountedRef.current
+        || approvalGuardRef.current.isStale(sessionId, seq)
+        || !isRunStillOwned(sessionId, runId)
+      ) return;
       const batch = status && typeof status === 'object' ? status.batch ?? null : null;
       if (batch) {
         batchCacheRef.current.set(suspensionBatchKey(sessionId, runId, batch.batchId), batch);
@@ -137,11 +166,15 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
       });
       p.setDetails((current) => {
         const detail = current[sessionId];
-        if (!detail) return current;
+        if (!detail || !detailStillReferencesRun(detail, runId)) return current;
         return { ...current, [sessionId]: { ...detail, suspension: batch } };
       });
     } catch (error) {
-      if (approvalGuardRef.current.isStale(sessionId, seq)) return;
+      if (
+        !p.mountedRef.current
+        || approvalGuardRef.current.isStale(sessionId, seq)
+        || !isRunStillOwned(sessionId, runId)
+      ) return;
       if (notify) p.notifyError(error);
     }
   }
@@ -204,8 +237,12 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
       try {
         invalidateApprovalReads(sessionId);
         const response = await api.submitSuspensionItem(sessionId, runId, itemId, effectiveRequest);
-        decisionKeyCacheRef.current.clear(sessionId, runId, request.batchId, itemId);
         if (!p.mountedRef.current) return { ok: true };
+        if (!isRunStillOwned(sessionId, runId)) {
+          decisionKeyCacheRef.current.clear(sessionId, runId, request.batchId, itemId);
+          return { ok: true };
+        }
+        decisionKeyCacheRef.current.clear(sessionId, runId, request.batchId, itemId);
 
         // Apply returned authoritative batch/snapshot IMMEDIATELY into batch cache, snapshot,
         // AND session detail so the next queued decision observes the bumped revision even when
@@ -234,7 +271,7 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
           });
           p.setDetails((current) => {
             const detail = current[sessionId];
-            if (!detail) return current;
+            if (!detail || !detailStillReferencesRun(detail, runId)) return current;
             return { ...current, [sessionId]: { ...detail, suspension: nextBatch } };
           });
         } else if (typeof response.revision === 'number' && Number.isFinite(response.revision)) {
@@ -256,7 +293,8 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
           });
           p.setDetails((current) => {
             const detail = current[sessionId];
-            if (!detail || !detail.suspension || detail.suspension.batchId !== request.batchId) return current;
+            if (!detail || !detailStillReferencesRun(detail, runId) || !detail.suspension) return current;
+            if (detail.suspension.batchId !== request.batchId) return current;
             return {
               ...current,
               [sessionId]: {
@@ -270,21 +308,27 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
         if (response.resumed || response.becameReady) {
           batchCacheRef.current.delete(lockKey);
           p.clearParkedStreamMessages(sessionId, runId, true);
-          p.markRunResumed(sessionId, runId, response.state ?? 'RUNNING', response.streamEpoch ?? null);
+          const resumed = p.markRunResumed(sessionId, runId, response.state ?? 'RUNNING', response.streamEpoch ?? null);
+          if (resumed === false) return { ok: true };
           p.pushToast({ variant: 'success', title: '已处理并继续执行', description: `运行 ${runId} 已恢复` });
         } else if (!response.snapshot && !response.batch) {
           await p.refreshRunSnapshot(sessionId, runId, { syncStreamState: true, force: true });
+          if (!p.mountedRef.current || !isRunStillOwned(sessionId, runId)) return { ok: true };
         }
 
         // Only kick off full session refresh after the lock advances (or non-blocking when more items are queued).
         void p.refreshSessionSnapshot(sessionId).then(() => {
-          if (p.mountedRef.current && !(response.resumed || response.becameReady)) {
+          if (
+            p.mountedRef.current
+            && isRunStillOwned(sessionId, runId)
+            && !(response.resumed || response.becameReady)
+          ) {
             p.clearParkedStreamMessages(sessionId, runId);
           }
         });
         return { ok: true };
       } catch (error) {
-        if (!p.mountedRef.current) return { ok: false };
+        if (!p.mountedRef.current || !isRunStillOwned(sessionId, runId)) return { ok: false };
         if (error instanceof ApiError && error.status === 410) {
           // Mandatory expiry reconciliation (P2 #21): clear stale batch immediately and resync.
           batchCacheRef.current.delete(lockKey);
@@ -303,6 +347,7 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
             p.refreshRunSnapshot(sessionId, runId, { syncStreamState: true, force: true }),
             p.refreshSessionSnapshot(sessionId),
           ]);
+          if (!p.mountedRef.current || !isRunStillOwned(sessionId, runId)) return { ok: false };
           p.pushToast({ variant: 'info', title: '待处理项已失效', description: APPROVAL_EXPIRED_MESSAGE });
           return {
             ok: false,
@@ -329,6 +374,7 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
     });
   }
 
+  /** Validates the response run identity before it can invalidate guards or update live state. */
   async function resolveUnknownOutcome(
     intentId: string,
     request: OutcomeDispositionRequest,
@@ -340,8 +386,11 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
     const runId = runs.suspended ?? runs.active ?? p.runSnapshotsRef.current[sessionId]?.runId ?? null;
     if (!runId) return { ok: false, message: '未找到关联运行' };
     try {
-      const updated = await api.resolveUnknownOutcome(sessionId, runId, intentId, request);
-      if (!p.mountedRef.current) return { ok: true };
+      const updated = validateRunSnapshotResponse(
+        await api.resolveUnknownOutcome(sessionId, runId, intentId, request),
+        runId,
+      );
+      if (!p.mountedRef.current || !isRunStillOwned(sessionId, runId)) return { ok: true };
       p.runSnapshotGuardRef.current.invalidate(sessionId);
       const applied = p.applyAuthoritativeSnapshot(sessionId, updated, { syncStreamState: true, force: true });
       const stateUpper = (applied.state ?? '').trim().toUpperCase();
@@ -357,7 +406,7 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
       p.pushToast({ variant: 'success', title: '已记录人工核对结果', description: `处置方式：${request.disposition}` });
       return { ok: true };
     } catch (error) {
-      if (!p.mountedRef.current) return { ok: false };
+      if (!p.mountedRef.current || !isRunStillOwned(sessionId, runId)) return { ok: false };
       if (error instanceof ApiError && error.status === 409) {
         await Promise.all([
           p.refreshRunSnapshot(sessionId, runId, { syncStreamState: true, force: true }),
@@ -401,10 +450,18 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
       attempts += 1;
       const p = paramsRef.current;
       const seq = p.runSnapshotGuardRef.current.begin(watchedSessionId);
+      let stopPolling = false;
       try {
-        const snapshot = await api.getRun(watchedSessionId, watchedRunId);
+        const rawSnapshot = await api.getRun(watchedSessionId, watchedRunId);
+        const snapshot = validateRunSnapshotResponse(rawSnapshot, watchedRunId);
         if (cancelled || !p.mountedRef.current || !snapshot) return;
-        if (p.runSnapshotGuardRef.current.isStale(watchedSessionId, seq)) return;
+        if (
+          p.runSnapshotGuardRef.current.isStale(watchedSessionId, seq)
+          || !isRunStillOwned(watchedSessionId, watchedRunId)
+        ) {
+          stopPolling = true;
+          return;
+        }
         const nextBatchId = snapshot.suspension?.batchId ?? null;
         const nextBatchRev = snapshot.suspension?.revision ?? -1;
         const nextState = (snapshot.state ?? '').trim().toUpperCase();
@@ -412,21 +469,42 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
           || nextBatchId !== watchedBatchId
           || (watchedBatchRev >= 0 && nextBatchRev > watchedBatchRev);
         if (transitioned) {
+          stopPolling = true;
           p.applyAuthoritativeSnapshot(watchedSessionId, snapshot, { syncStreamState: true, force: true });
           void p.refreshSessionSnapshot(watchedSessionId).then(() => {
-            if (p.mountedRef.current) p.clearParkedStreamMessages(watchedSessionId, watchedRunId);
+            if (p.mountedRef.current && !cancelled) p.clearParkedStreamMessages(watchedSessionId, watchedRunId);
           });
           return;
         }
         p.applyAuthoritativeSnapshot(watchedSessionId, snapshot);
         if (snapshot.suspension && countOpenSuspensionItems(snapshot.suspension) === 0 && !isReconciliation) {
+          stopPolling = true;
           return;
         }
       } catch {
         // Transient read errors keep polling until bounded attempts elapse.
-      }
-      if (!cancelled && attempts < maxAttempts) {
-        timer = window.setTimeout(() => { void tick(); }, intervalMs);
+      } finally {
+        if (!cancelled && p.mountedRef.current && !stopPolling) {
+          if (attempts < maxAttempts) {
+            timer = window.setTimeout(() => { void tick(); }, intervalMs);
+          } else {
+            const latest = p.runSnapshotsRef.current[watchedSessionId];
+            const latestState = (latest?.state ?? '').trim().toUpperCase();
+            const stillWaiting = !latest || (latest.runId === watchedRunId && (
+              isReconciliation
+                ? latestState === 'OUTCOME_UNKNOWN'
+                : latestState === 'SUSPENDED'
+                  && (!latest.suspension || countOpenSuspensionItems(latest.suspension) > 0)
+            ));
+            if (stillWaiting) {
+              p.pushToast({
+                variant: 'info',
+                title: isReconciliation ? '运行核查仍未完成' : '待办状态尚未更新',
+                description: '可以手动刷新会话状态，或稍后再次打开本会话查看',
+              });
+            }
+          }
+        }
       }
     };
     timer = window.setTimeout(() => { void tick(); }, isReconciliation ? 4000 : 500);

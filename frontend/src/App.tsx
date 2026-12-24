@@ -70,6 +70,8 @@ function StudioShell() {
         />
       )}
       <aside
+        inert={!desktopSidebar && !mobileSidebarOpen}
+        aria-hidden={!desktopSidebar && !mobileSidebarOpen}
         className={cn(
           'fixed inset-y-0 left-0 z-50 w-[286px] shrink-0 border-r border-line/80 bg-sidebar transition-[width,transform] duration-300 ease-studio lg:relative lg:translate-x-0',
           railCollapsed ? 'lg:w-[76px]' : 'lg:w-[286px]',

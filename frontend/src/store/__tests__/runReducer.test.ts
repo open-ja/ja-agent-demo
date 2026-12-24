@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAcceptedRunSnapshot, reduceRunEvent } from '../runReducer.ts';
+import {
+  classifyRunAdoption,
+  isTerminalRunState,
+  shouldApplyAuthoritativeSnapshot,
+} from '../snapshotReconciliation.ts';
 import type { LoopGuardNotice, RunBudgetView, SuspensionBatch, UnknownOutcome } from '../../types.ts';
 
 function makeBudget(overrides: Partial<RunBudgetView> = {}): RunBudgetView {
@@ -312,4 +317,41 @@ test('reduceRunEvent handles CANCEL_REQUESTED as non-terminal before CANCELLED a
   });
   assert.equal(replayed.state, 'CANCELLED');
   assert.equal(replayed.phase, 'CANCELLED');
+});
+
+test('CANCEL_REQUESTED remains distinct from RUNNING and CANCELLED during snapshot reconciliation', () => {
+  let snapshot = createAcceptedRunSnapshot({ sessionId: 'sess-1', runId: 'run-1', streamEpoch: 'epoch-1' });
+  snapshot = reduceRunEvent(snapshot, {
+    type: 'run.started',
+    state: 'RUNNING',
+    cursor: '1:epoch-1:1',
+    revision: 1,
+  });
+  assert.equal(classifyRunAdoption(snapshot.state), 'subscribe');
+
+  snapshot = reduceRunEvent(snapshot, {
+    type: 'run.cancel_requested',
+    state: 'CANCEL_REQUESTED',
+    cursor: '2:epoch-1:2',
+    revision: 2,
+  });
+  assert.equal(snapshot.state, 'CANCEL_REQUESTED');
+  assert.equal(snapshot.completedAt, null);
+  assert.equal(isTerminalRunState(snapshot.state), false);
+  assert.equal(classifyRunAdoption(snapshot.state), 'subscribe_cancel_pending');
+
+  const staleRunning = { ...snapshot, state: 'RUNNING', phase: 'RUNNING', revision: 1 };
+  assert.equal(shouldApplyAuthoritativeSnapshot(snapshot, staleRunning, { force: true }), false);
+
+  snapshot = reduceRunEvent(snapshot, {
+    type: 'run.cancelled',
+    state: 'CANCELLED',
+    cursor: '3:epoch-1:3',
+    revision: 3,
+    timestamp: '2026-12-22T12:01:00Z',
+  });
+  assert.equal(snapshot.state, 'CANCELLED');
+  assert.notEqual(snapshot.completedAt, null);
+  assert.equal(isTerminalRunState(snapshot.state), true);
+  assert.equal(classifyRunAdoption(snapshot.state), 'finish_terminal');
 });

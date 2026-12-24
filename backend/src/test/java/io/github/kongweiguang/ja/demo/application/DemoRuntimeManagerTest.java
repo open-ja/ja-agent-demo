@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.demo.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -15,6 +16,7 @@ import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
+import io.github.kongweiguang.ja.agent.store.CancellationIntent;
 import io.github.kongweiguang.ja.agent.session.SessionBusyException;
 import io.github.kongweiguang.ja.agent.session.SessionConflictException;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
@@ -67,6 +69,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -77,13 +80,16 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -421,6 +427,49 @@ class DemoRuntimeManagerTest {
         }
     }
 
+    /**
+     * Verifies Ja delegation parent states stay consistent in the session detail selector and at
+     * child admission, including live runs whose cancellation intent has not changed their state.
+     */
+    @Test
+    void failedCancelledUnknownAndCancelIntentParentsAreRejected() throws Exception {
+        AgentStore delegate = new InMemoryAgentStore();
+        AtomicReference<StoredRun> replacement = new AtomicReference<>();
+        AgentStore stateOverlay = overridingRunStore(delegate, replacement);
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("done"));
+        try (Harness harness = Harness.create(stateOverlay, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("parent-eligibility", DEFAULT_OP).sessionId();
+            StoredRun parent = manager.startOrEnqueueRun(
+                    sessionId, "parent", List.of(), "general-assistant", null, "eligibility-parent",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            awaitTerminal(manager, sessionId, parent.runId(), DEFAULT_OP);
+            assertThat(manager.eligibleParentRunId(List.of(parent))).contains(parent.runId());
+
+            Instant now = Instant.now();
+            CancellationIntent cancellation = new CancellationIntent(
+                    "cancel-parent", "operator", "stop", now);
+            List<StoredRun> rejected = List.of(
+                    copyRunWithState(parent, RunState.FAILED, null),
+                    copyRunWithState(parent, RunState.CANCELLED, null),
+                    copyRunWithState(parent, RunState.OUTCOME_UNKNOWN, null),
+                    copyRunWithState(parent, RunState.RUNNING, cancellation));
+            for (StoredRun candidate : rejected) {
+                replacement.set(candidate);
+                assertThat(DemoRuntimeManager.isEligibleDelegationParent(candidate)).isFalse();
+                assertThat(manager.eligibleParentRunId(List.of(candidate))).isEmpty();
+                assertThat(manager.childSpawnEligibilityError(candidate)).isPresent();
+                assertThatThrownBy(() -> manager.spawnChild(
+                        sessionId, parent.runId(), "must not start", null, null, false, null, DEFAULT_OP))
+                        .isInstanceOf(SessionConflictException.class);
+                if (candidate.state() == RunState.RUNNING && candidate.isCancelRequested()) {
+                    assertThat(DemoRuntimeManager.isEligibleRunCommandTarget(candidate)).isFalse();
+                }
+            }
+            replacement.set(null);
+        }
+    }
+
     /** Verifies CostEstimator covers every maxCost profile and order-assistant runs via defaults. */
     @Test
     void costEstimatorCoversAllMaxCostProfilesAndSupportsProfileDefaults() throws Exception {
@@ -527,6 +576,139 @@ class DemoRuntimeManagerTest {
                 closeFuture.get(10, TimeUnit.SECONDS);
             } finally {
                 releaseStart.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    /** Verifies a child-spawn reservation prevents hot-switch during parent admission checks. */
+    @Test
+    void hotSwitchRejectsWhileSpawnChildReservationIsActive() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean enabled = new AtomicBoolean();
+        AgentStore store = blockingStoreCall(
+                new InMemoryAgentStore(), "findChildren",
+                args -> args != null && args.length == 1 && args[0] instanceof RunKey,
+                enabled, entered, release);
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("done"));
+        try (Harness harness = Harness.create(store, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("spawn-reservation", DEFAULT_OP).sessionId();
+            StoredRun parent = manager.startOrEnqueueRun(
+                    sessionId, "parent", List.of(), "general-assistant", null, "spawn-parent",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            awaitTerminal(manager, sessionId, parent.runId(), DEFAULT_OP);
+
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                enabled.set(true);
+                Future<StoredRun> spawn = executor.submit(() -> manager.spawnChild(
+                        sessionId, parent.runId(), "child", null, null, false, null, DEFAULT_OP));
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> manager.updateConfig(switchRouteUpdate()))
+                        .isInstanceOf(SessionConflictException.class);
+
+                release.countDown();
+                StoredRun child = spawn.get(10, TimeUnit.SECONDS);
+                assertThat(awaitTerminal(manager, child.sessionId(), child.runId(), DEFAULT_OP).state())
+                        .isEqualTo(RunState.COMPLETED);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    /** Verifies suspension-resume reservations keep hot-switch out until the Ja submission commits. */
+    @Test
+    void hotSwitchRejectsWhileSuspensionSubmitReservationIsActive() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean enabled = new AtomicBoolean();
+        AgentStore store = blockingStoreCall(
+                new InMemoryAgentStore(), "findBatch",
+                args -> args != null && args.length == 2 && args[0] instanceof RunKey,
+                enabled, entered, release);
+        AtomicInteger executions = new AtomicInteger();
+        AgentTool refundTool = refundTool(executions);
+        TestProvider provider = new TestProvider(request -> {
+            MockModelProvider mock = new MockModelProvider();
+            if (request.messages().stream().anyMatch(ToolResultMessage.class::isInstance)) {
+                mock.enqueueText("done");
+            } else {
+                mock.enqueueToolCall(
+                        "call-1", "refund_order",
+                        JsonObject.builder().put("orderId", "O-1003").put("amount", 10.0)
+                                .put("reason", "ok").build());
+            }
+            return mock;
+        });
+        try (Harness harness = Harness.create(store, provider, List.of(refundTool))) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("suspension-reservation", DEFAULT_OP).sessionId();
+            String runId = manager.startOrEnqueueRun(
+                    sessionId, "approval task", List.of(), "general-assistant", null,
+                    "suspension-reservation-start", "start", null, null, null, false, DEFAULT_OP)
+                    .run().runId();
+            SuspensionBatch batch = awaitSuspension(manager, sessionId, runId, DEFAULT_OP);
+            enabled.set(true);
+
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                Future<SuspensionSubmitResult> submit = executor.submit(() -> manager.submitSuspensionItem(
+                        sessionId, runId, batch.items().getFirst().itemId(), batch.batchId(), batch.revision(),
+                        "suspension-reservation-submit", "APPROVE", "approved", null, DEFAULT_OP));
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> manager.updateConfig(switchRouteUpdate()))
+                        .isInstanceOf(SessionConflictException.class);
+
+                release.countDown();
+                assertThat(submit.get(10, TimeUnit.SECONDS).becameReady()).isTrue();
+                assertThat(awaitTerminal(manager, sessionId, runId, DEFAULT_OP).state())
+                        .isEqualTo(RunState.COMPLETED);
+                assertThat(executions).hasValue(1);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    /** Verifies unknown-outcome resolution reserves its generation before reconciliation starts. */
+    @Test
+    void hotSwitchRejectsWhileUnknownOutcomeResolutionReservationIsActive() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean enabled = new AtomicBoolean();
+        AgentStore store = blockingStoreCall(
+                new InMemoryAgentStore(), "findIntents",
+                args -> args != null && args.length == 2 && args[0] instanceof RunKey,
+                enabled, entered, release);
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("done"));
+        try (Harness harness = Harness.create(store, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("resolution-reservation", DEFAULT_OP).sessionId();
+            StoredRun run = manager.startOrEnqueueRun(
+                    sessionId, "completed fixture", List.of(), "general-assistant", null,
+                    "resolution-reservation-start", "start", null, null, null, false, DEFAULT_OP).run();
+            awaitTerminal(manager, sessionId, run.runId(), DEFAULT_OP);
+            enabled.set(true);
+
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                Future<StoredRun> resolution = executor.submit(() -> manager.resolveUnknownOutcome(
+                        sessionId, run.runId(), "missing-intent", "missing-batch", 0, run.revision(),
+                        OutcomeDisposition.CONFIRM_FAILED, "test probe", "resolution-probe", null, DEFAULT_OP));
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> manager.updateConfig(switchRouteUpdate()))
+                        .isInstanceOf(SessionConflictException.class);
+
+                release.countDown();
+                assertThatThrownBy(() -> resolution.get(10, TimeUnit.SECONDS))
+                        .isInstanceOf(ExecutionException.class);
+            } finally {
+                release.countDown();
                 executor.shutdownNow();
             }
         }
@@ -678,6 +860,268 @@ class DemoRuntimeManagerTest {
         }
     }
 
+    /**
+     * Verifies a transient journal failure returns fallback metadata without caching it, then
+     * reloads and caches the complete correction metadata.
+     */
+    @Test
+    void transientJournalReadFailureDoesNotPoisonTerminalMetadataCache() throws Exception {
+        String invalidJson = "{\"orderId\":\"ORD-1\"}";
+        String validJson = "{\"orderId\":\"ORD-1\",\"status\":\"OK\",\"amount\":10.00,\"risks\":[]}";
+        AtomicInteger modelCalls = new AtomicInteger();
+        TestProvider provider = new TestProvider(request -> {
+            if (modelCalls.getAndIncrement() == 0) {
+                return new MockModelProvider().enqueueToolCall(
+                        "meta-bad", "ja_submit_output", new JacksonJsonCodec().parseObject(invalidJson));
+            }
+            return new MockModelProvider().enqueueToolCall(
+                    "meta-ok", "ja_submit_output", new JacksonJsonCodec().parseObject(validJson));
+        });
+        AgentStore delegate = new InMemoryAgentStore();
+        AtomicBoolean failNextJournalRead = new AtomicBoolean();
+        AtomicInteger journalReads = new AtomicInteger();
+        AgentStore flakyStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    if ("readAfter".equals(method.getName())) {
+                        journalReads.incrementAndGet();
+                        if (failNextJournalRead.getAndSet(false)) {
+                            throw new IllegalStateException("transient journal read failure");
+                        }
+                    }
+                    if ("findCheckpoint".equals(method.getName()) && args != null && args.length == 1
+                            && args[0] instanceof RunKey runKey
+                            && delegate.findRun(runKey).map(run -> run.state().isTerminal()).orElse(false)) {
+                        return Optional.empty();
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
+        try (Harness harness = Harness.create(flakyStore, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("metadata-retry", DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
+                    sessionId, "order analysis", List.of(),
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID,
+                    DemoOutputContracts.ORDER_ANALYSIS_ID,
+                    "metadata-retry-start", "start", null, null, null, false,
+                    "CONTRACT", "TOOL_FALLBACK", DEFAULT_OP).run();
+            StoredRun completed = awaitTerminal(manager, sessionId, started.runId(), DEFAULT_OP);
+
+            int readsBeforeFailure = journalReads.get();
+            failNextJournalRead.set(true);
+            var fallback = manager.structuredOutputMetadata(completed);
+            assertThat(fallback.strategyUsed()).isEqualTo("TOOL_FALLBACK");
+            assertThat(fallback.correctionAttempts()).isZero();
+            assertThat(journalReads).hasValue(readsBeforeFailure + 1);
+
+            var recovered = manager.structuredOutputMetadata(completed);
+            int readsAfterRecovery = journalReads.get();
+            assertThat(recovered.strategyUsed()).isEqualTo("TOOL_FALLBACK");
+            assertThat(recovered.correctionAttempts()).isGreaterThanOrEqualTo(1);
+            assertThat(readsAfterRecovery).isEqualTo(readsBeforeFailure + 2);
+            assertThat(manager.structuredOutputMetadata(completed)).isEqualTo(recovered);
+            assertThat(journalReads).hasValue(readsAfterRecovery);
+        }
+    }
+
+    /**
+     * Verifies run acceptance projects durable cancellation intent while the live handle is still
+     * running and held inside its model call.
+     */
+    @Test
+    void startOrEnqueueRunProjectsDurableCancellationIntentForRunningHandle() throws Exception {
+        CountDownLatch providerEntered = new CountDownLatch(1);
+        CountDownLatch releaseProvider = new CountDownLatch(1);
+        TestProvider provider = new TestProvider(request -> {
+            providerEntered.countDown();
+            try {
+                if (!releaseProvider.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting to release test provider");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while holding run in RUNNING", interrupted);
+            }
+            return new MockModelProvider().enqueueText("done");
+        });
+        AgentStore delegate = new InMemoryAgentStore();
+        CancellationIntent cancellation = new CancellationIntent(
+                "cancel-accepted-run", "operator", "pending cancellation", Instant.now());
+        AgentStore cancellationOverlay = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    boolean submissionRead = "findRun".equals(method.getName())
+                            && Arrays.stream(Thread.currentThread().getStackTrace())
+                                    .anyMatch(frame -> DemoRuntimeManager.class.getName()
+                                            .equals(frame.getClassName())
+                                            && "startOrEnqueueRun".equals(frame.getMethodName()));
+                    if (submissionRead) {
+                        try {
+                            if (!providerEntered.await(5, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("Run did not enter its model call");
+                            }
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException("Interrupted while awaiting running handle", interrupted);
+                        }
+                    }
+                    try {
+                        Object result = method.invoke(delegate, args);
+                        if (submissionRead && result instanceof Optional<?> found
+                                && found.orElse(null) instanceof StoredRun stored) {
+                            return Optional.of(copyRunWithState(stored, RunState.RUNNING, cancellation));
+                        }
+                        return result;
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
+        try (Harness harness = Harness.create(cancellationOverlay, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("cancelled-acceptance", DEFAULT_OP).sessionId();
+            String runId;
+            try {
+                DemoRuntimeManager.RunSubmissionResult submitted = manager.startOrEnqueueRun(
+                        sessionId, "hold run while accepting", List.of(), "general-assistant", null,
+                        "cancelled-acceptance-start", "start", null, null, null, false, DEFAULT_OP);
+                runId = submitted.run().runId();
+                assertThat(submitted.run().state()).isEqualTo(RunState.RUNNING);
+                assertThat(submitted.run().isCancelRequested()).isTrue();
+                assertThat(submitted.state()).isEqualTo(RunState.CANCEL_REQUESTED.name());
+            } finally {
+                releaseProvider.countDown();
+            }
+            assertThat(awaitTerminal(manager, sessionId, runId, DEFAULT_OP).state())
+                    .isEqualTo(RunState.COMPLETED);
+        }
+    }
+
+    /**
+     * Verifies commands targeting a completed run conflict while a later run is live and cannot
+     * appear in that later run's model input.
+     */
+    @Test
+    void runScopedSteerAndFollowUpNeverLeakFromRunAToRunB() throws Exception {
+        CountDownLatch runBEntered = new CountDownLatch(1);
+        CountDownLatch runBRelease = new CountDownLatch(1);
+        List<String> seenRunBMessages = java.util.Collections.synchronizedList(new ArrayList<>());
+        TestProvider provider = new TestProvider(request -> {
+            String rendered = request.messages().toString();
+            if (rendered.contains("run-b task")) {
+                seenRunBMessages.add(rendered);
+                runBEntered.countDown();
+                try {
+                    if (!runBRelease.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Timed out waiting to release Run B");
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted while holding Run B", interrupted);
+                }
+            }
+            return new MockModelProvider().enqueueText("done");
+        });
+        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("run-scoped-command", DEFAULT_OP).sessionId();
+            StoredRun runA = manager.startOrEnqueueRun(
+                    sessionId, "run-a task", List.of(), "general-assistant", null, "run-a-command-start",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            awaitTerminal(manager, sessionId, runA.runId(), DEFAULT_OP);
+
+            StoredRun runB = manager.startOrEnqueueRun(
+                    sessionId, "run-b task", List.of(), "general-assistant", null, "run-b-command-start",
+                    "start", null, null, null, false, DEFAULT_OP).run();
+            assertThat(runBEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            assertThatThrownBy(() -> manager.sendCommand(
+                    sessionId, runA.runId(), "STEER", "late steer from A", null, "late-steer", DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+            assertThatThrownBy(() -> manager.sendCommand(
+                    sessionId, runA.runId(), "FOLLOW_UP", "late follow-up from A", null,
+                    "late-follow-up", DEFAULT_OP))
+                    .isInstanceOf(SessionConflictException.class);
+
+            var session = manager.session(sessionId, DEFAULT_OP);
+            assertThatThrownBy(() -> session.steer(runA.runId(), UserMessage.text("direct late steer")))
+                    .isInstanceOf(SessionConflictException.class);
+            assertThatThrownBy(() -> session.followUp(runA.runId(), UserMessage.text("direct late follow-up")))
+                    .isInstanceOf(SessionConflictException.class);
+
+            runBRelease.countDown();
+            awaitTerminal(manager, sessionId, runB.runId(), DEFAULT_OP);
+            assertThat(seenRunBMessages).isNotEmpty();
+            assertThat(seenRunBMessages.toString())
+                    .doesNotContain("late steer from A")
+                    .doesNotContain("late follow-up from A")
+                    .doesNotContain("direct late steer")
+                    .doesNotContain("direct late follow-up");
+        } finally {
+            runBRelease.countDown();
+        }
+    }
+
+    /**
+     * Verifies terminal metadata refreshes replay a run journal once and the shared LRU remains
+     * bounded when historical revisions accumulate.
+     */
+    @Test
+    void terminalStructuredOutputMetadataUsesBoundedJournalCache() throws Exception {
+        String json = "{\"orderId\":\"ORD-1\",\"status\":\"OK\",\"amount\":10.00,\"risks\":[]}";
+        AgentStore delegate = new InMemoryAgentStore();
+        AtomicInteger journalReads = new AtomicInteger();
+        AgentStore countingStore = (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    if ("readAfter".equals(method.getName())) {
+                        journalReads.incrementAndGet();
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueToolCall(
+                "meta-output", "ja_submit_output", new JacksonJsonCodec().parseObject(json)));
+        try (Harness harness = Harness.create(countingStore, provider, List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            String sessionId = manager.createSession("metadata-cache", DEFAULT_OP).sessionId();
+            StoredRun started = manager.startOrEnqueueRun(
+                    sessionId, "structured report", List.of(),
+                    DemoRuntimeManager.ORDER_ASSISTANT_PROFILE_ID,
+                    DemoOutputContracts.ORDER_ANALYSIS_ID,
+                    "metadata-cache-start", "start", null, null, null, false,
+                    "CONTRACT", "TOOL_FALLBACK", DEFAULT_OP).run();
+            StoredRun completed = awaitTerminal(manager, sessionId, started.runId(), DEFAULT_OP);
+
+            int before = journalReads.get();
+            var first = manager.structuredOutputMetadata(completed);
+            int afterFirst = journalReads.get();
+            var second = manager.structuredOutputMetadata(completed);
+            assertThat(first).isEqualTo(second);
+            assertThat(afterFirst).isGreaterThan(before);
+            assertThat(journalReads).hasValue(afterFirst);
+        }
+
+        OutputMetadataCache bounded = new OutputMetadataCache();
+        DemoRuntimeManager.StructuredOutputMeta metadata =
+                new DemoRuntimeManager.StructuredOutputMeta("AUTO", 0);
+        for (int index = 0; index <= OutputMetadataCache.DEFAULT_CAPACITY; index++) {
+            bounded.getOrComputeIfCacheable(
+                    "run-" + index + "@1",
+                    () -> new OutputMetadataCache.CacheableMeta(metadata, true));
+        }
+        assertThat(bounded.size()).isEqualTo(OutputMetadataCache.DEFAULT_CAPACITY);
+    }
+
     /** Verifies legacy POST /runs steer/follow-up routes share idempotency and stale-run conflict checks. */
     @Test
     void legacyStartOrEnqueueSteerAndFollowUpRejectStaleRunAndDeduplicateOperationKey()
@@ -775,11 +1219,12 @@ class DemoRuntimeManagerTest {
                     "start", null, null, null, false, DEFAULT_OP).run();
             assertThat(runBEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
-            var replay = manager.startOrEnqueueRun(
+            var replayed = manager.startOrEnqueueRun(
                     sessionId, "steer-A-text", List.of(), null, null, "steer-A",
                     "steer", null, null, null, false, DEFAULT_OP);
-            assertThat(replay.run().runId()).isEqualTo(runA.runId());
-            assertThat(replay.operationKey()).isEqualTo("steer-A");
+            assertThat(replayed.run().runId()).isEqualTo(runA.runId());
+            assertEquals(RunState.COMPLETED.name(), replayed.state());
+            assertThat(replayed.operationKey()).isEqualTo("steer-A");
 
             assertThatThrownBy(() -> manager.startOrEnqueueRun(
                     sessionId, "conflicting-steer-text", List.of(), null, null, "steer-A",
@@ -1093,6 +1538,66 @@ class DemoRuntimeManagerTest {
                 12,
                 null,
                 null);
+    }
+
+    /** Blocks one selected store method so hot-switch admission can be checked in flight. */
+    private static AgentStore blockingStoreCall(
+            AgentStore delegate,
+            String methodName,
+            Predicate<Object[]> argumentsMatch,
+            AtomicBoolean enabled,
+            CountDownLatch entered,
+            CountDownLatch release) {
+        return (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    if (enabled.get() && methodName.equals(method.getName()) && argumentsMatch.test(args)) {
+                        entered.countDown();
+                        if (!release.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("Timed out waiting to release store." + methodName);
+                        }
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
+    }
+
+    /** Replaces one looked-up run row in a test without mutating the durable store fixture. */
+    private static AgentStore overridingRunStore(
+            AgentStore delegate, AtomicReference<StoredRun> replacement) {
+        return (AgentStore) Proxy.newProxyInstance(
+                AgentStore.class.getClassLoader(),
+                new Class<?>[] {AgentStore.class},
+                (proxy, method, args) -> {
+                    StoredRun override = replacement.get();
+                    if ("findRun".equals(method.getName())
+                            && args != null
+                            && args.length == 1
+                            && args[0] instanceof RunKey runKey
+                            && override != null
+                            && override.key().equals(runKey)) {
+                        return Optional.of(override);
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
+    }
+
+    /** Copies one durable fixture with a test-only run state and cancellation intent. */
+    private static StoredRun copyRunWithState(
+            StoredRun run, RunState state, CancellationIntent cancellation) {
+        return new StoredRun(
+                run.key(), state, run.phase(), run.revision(), run.fence(), run.firstEntryId(), run.finalEntryId(),
+                run.profile(), run.accounting(), run.outputContractId(), run.outputContractFingerprint(),
+                run.parentSessionId(), run.parentRunId(), run.subrunDepth(), run.errorCode(), run.errorMessage(),
+                run.terminalResultJson(), run.createdAt(), run.updatedAt(), run.completedAt(), cancellation);
     }
 
     private static AgentStore blockingStartStore(

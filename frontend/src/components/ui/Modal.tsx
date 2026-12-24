@@ -5,6 +5,7 @@ import { X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { Button, IconButton } from './Button';
 import { useOverlay } from './useOverlay';
+import { useFocusTrap } from './useFocusTrap';
 
 interface ModalProps {
   open: boolean;
@@ -16,8 +17,6 @@ interface ModalProps {
   size?: 'md' | 'lg' | 'xl';
 }
 
-const focusableSelector = 'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
 /** Modal restores focus and traps Tab so inspector dialogs never strand keyboard users. */
 export function Modal({ open, onClose, title, description, children, footer, size = 'lg' }: ModalProps) {
   const titleId = useId();
@@ -26,39 +25,15 @@ export function Modal({ open, onClose, title, description, children, footer, siz
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  useOverlay(open, () => onCloseRef.current(), { capture: true });
+  const overlayId = useOverlay(open, () => onCloseRef.current(), { capture: true });
+  useFocusTrap(open, panelRef, overlayId);
 
   useEffect(() => {
     if (!open) return;
-    const previousFocus = document.activeElement as HTMLElement | null;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    const panel = panelRef.current;
-    const focusTimer = window.setTimeout(() => {
-      const first = panel?.querySelector<HTMLElement>(focusableSelector);
-      (first ?? panel)?.focus();
-    }, 0);
-
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Tab' || !panel) return;
-      const focusable = Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector));
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
     return () => {
-      window.clearTimeout(focusTimer);
-      document.removeEventListener('keydown', onKeyDown, true);
       document.body.style.overflow = previousOverflow;
-      previousFocus?.focus();
     };
   }, [open]);
 

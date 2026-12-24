@@ -238,6 +238,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     contextUsagesRef: catalog.contextUsagesRef,
     setSessions: catalog.setSessions,
     setDetails: catalog.setDetails,
+    advanceLifecycleGeneration: catalog.advanceLifecycleGeneration,
+    currentLifecycleGeneration: catalog.currentLifecycleGeneration,
+    isLifecycleGenerationCurrent: catalog.isLifecycleGenerationCurrent,
     loadSession: catalog.loadSession,
     loadSessions: catalog.loadSessions,
     loadTree: catalog.loadTree,
@@ -430,7 +433,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     const existing = lifecycle.runSnapshotsRef.current[selectedSessionId];
     const detailState = (sessionDetail?.runState ?? '').trim().toUpperCase();
     const existingState = (existing?.state ?? '').trim().toUpperCase();
-    if (existing?.runId === runId && (!detailState || detailState === existingState)) return;
+    if (!existing?.isSynthetic && existing?.runId === runId && (!detailState || detailState === existingState)) return;
     const stateDiverged = Boolean(detailState && existing?.runId === runId && detailState !== existingState);
     void lifecycle.refreshRunSnapshot(selectedSessionId, runId, stateDiverged ? { syncStreamState: true } : undefined);
   }, [selectedSessionId, catalog.details]);

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-import type { ChatMessage, RunSnapshot, StreamState, SuspensionBatch } from '../types.ts';
+import type { ChatMessage, RunSnapshot, SessionDetail, StreamState, SuspensionBatch } from '../types.ts';
 import { normalizeDualCursor } from '../lib/dualCursor.ts';
 import { emptyStream } from '../lib/stream.ts';
 import {
@@ -49,6 +49,127 @@ export interface SnapshotAdoptionDecision {
 export interface SequentialGapRecoveryInput<TSnapshot> {
   fetchSnapshot: () => Promise<TSnapshot | null | undefined>;
   fetchHistory: () => Promise<boolean>;
+}
+
+/** Returns the current server-selected run when detail has replaced the recovering run. */
+export function replacementRunIdForDetail(
+  detail: SessionDetail | null | undefined,
+  runId: string,
+): string | null {
+  if (!detail) return null;
+  for (const candidate of [detail.activeRunId, detail.suspendedRunId, detail.latestRunId]) {
+    if (candidate && candidate !== runId) return candidate;
+  }
+  return null;
+}
+
+/** Resolves which server-selected run should replace a stale gap-recovery target. */
+export function resolveGapRecoveryReplacement(
+  detail: SessionDetail | null | undefined,
+  recoveringRunId: string,
+): {
+  runId: string;
+  state: string | null;
+  streamEpoch: string | null;
+  allowResume: boolean;
+  hydrateSnapshot: true;
+  silent: true;
+} | null {
+  const runId = replacementRunIdForDetail(detail, recoveringRunId);
+  if (!runId || !detail) return null;
+  return {
+    runId,
+    state: detail.runState ?? null,
+    streamEpoch: detail.streamEpoch ?? null,
+    allowResume: detail.activeRunId === runId && !detail.suspendedRunId,
+    hydrateSnapshot: true,
+    silent: true,
+  };
+}
+
+const PRE_CANCEL_ACTIVE: ReadonlySet<string> = new Set(['ACCEPTED', 'RUNNING', 'RESUME_REQUESTED']);
+const ACTIVE: ReadonlySet<string> = new Set([...PRE_CANCEL_ACTIVE, 'CANCEL_REQUESTED']);
+const PARKED: ReadonlySet<string> = new Set(['SUSPENDED', 'OUTCOME_UNKNOWN']);
+
+/** Detects a gap snapshot that conflicts with fresher session history or the current projection. */
+export function isGapRecoverySnapshotStale(
+  snapshot: RunSnapshot,
+  detail: SessionDetail | null | undefined,
+  runId: string,
+  previousStreamEpoch?: string | null,
+  currentRevision?: number,
+  currentStreamEpoch?: string | null,
+): boolean {
+  if (snapshot.runId !== runId) return true;
+  if (!detail || replacementRunIdForDetail(detail, runId)) return true;
+
+  const snapshotEpoch = snapshot.streamEpoch?.trim() || null;
+  const detailEpoch = detail.streamEpoch?.trim() || null;
+  const previousEpoch = previousStreamEpoch?.trim() || null;
+  if (detailEpoch && snapshotEpoch && detailEpoch !== snapshotEpoch) return true;
+  const epochReset = Boolean(
+    previousEpoch && snapshotEpoch && previousEpoch !== snapshotEpoch
+    && (!detailEpoch || detailEpoch === snapshotEpoch),
+  );
+  const retainedEpoch = currentStreamEpoch?.trim() || previousEpoch;
+  const revisionEpochReset = Boolean(
+    retainedEpoch && snapshotEpoch && retainedEpoch !== snapshotEpoch
+    && (!detailEpoch || detailEpoch === snapshotEpoch),
+  );
+  if (previousEpoch && detailEpoch && previousEpoch !== detailEpoch && !epochReset) return true;
+  if (!revisionEpochReset && currentRevision !== undefined && snapshot.revision < currentRevision) return true;
+
+  const snapshotState = snapshot.state.trim().toUpperCase();
+  const detailState = (detail.runState ?? '').trim().toUpperCase();
+  const snapshotPreCancelActive = PRE_CANCEL_ACTIVE.has(snapshotState);
+  const snapshotActive = ACTIVE.has(snapshotState);
+  const snapshotParked = PARKED.has(snapshotState);
+  const detailPreCancelActive = PRE_CANCEL_ACTIVE.has(detailState);
+  const detailActive = ACTIVE.has(detailState);
+  const detailParked = PARKED.has(detailState) || detail.suspendedRunId === runId;
+  const detailTerminal = isTerminalRunState(detailState);
+  const detailActiveRun = detail.activeRunId === runId && !detail.suspendedRunId;
+
+  if (snapshotActive && detailTerminal) return true;
+  if (
+    snapshotPreCancelActive
+    && (detailState === 'CANCEL_REQUESTED' || detailParked || detailTerminal || detail.suspendedRunId === runId)
+  ) return true;
+  if (snapshotState === 'CANCEL_REQUESTED' && (detailTerminal || detailParked)) return true;
+  if (snapshotParked && (detailTerminal || detailActive || detailPreCancelActive || detailActiveRun)) return true;
+  return false;
+}
+
+/**
+ * Detects a direct `refreshRunSnapshot` payload that would regress fresher session detail
+ * (terminal detail, `CANCEL_REQUESTED` detail back to pre-cancel active, or unforced parked
+ * detail back to pre-cancel active), while preserving `detail=RUNNING -> snapshot=SUSPENDED`
+ * or `OUTCOME_UNKNOWN` transitions.
+ */
+export function isSnapshotStaleAgainstDetail(
+  snapshot: RunSnapshot,
+  detail: SessionDetail | null | undefined,
+  runId: string,
+  options?: { force?: boolean },
+): boolean {
+  if (snapshot.runId !== runId) return true;
+  if (!detail) return false;
+  if (replacementRunIdForDetail(detail, runId)) return true;
+
+  const snapshotEpoch = snapshot.streamEpoch?.trim() || null;
+  const detailEpoch = detail.streamEpoch?.trim() || null;
+  if (detailEpoch && snapshotEpoch && detailEpoch !== snapshotEpoch) return true;
+
+  const snapshotState = snapshot.state.trim().toUpperCase();
+  const detailState = (detail.runState ?? '').trim().toUpperCase();
+  const snapshotPreCancelActive = PRE_CANCEL_ACTIVE.has(snapshotState);
+  const detailTerminal = isTerminalRunState(detailState);
+  const detailParked = PARKED.has(detailState) || detail.suspendedRunId === runId;
+
+  if (detailTerminal && !isTerminalRunState(snapshotState)) return true;
+  if (detailState === 'CANCEL_REQUESTED' && snapshotPreCancelActive) return true;
+  if (!options?.force && detailParked && snapshotPreCancelActive) return true;
+  return false;
 }
 
 function isParkedRunState(state: string | null | undefined): boolean {
@@ -143,6 +264,7 @@ export function mergeSubscribableStream(
   const normalizedIncomingCursor = normalizeDualCursor(input.transportCursor, input.streamEpoch);
   if (existing && existing.runId === input.runId && !existing.terminal) {
     const nextEpoch = input.streamEpoch ?? existing.streamEpoch ?? null;
+    const epochChanged = Boolean(existing.streamEpoch && nextEpoch && existing.streamEpoch !== nextEpoch);
     const nextTransportCursor = pickNewerCursor(
       existing.transportCursor ?? existing.lastCursor,
       normalizedIncomingCursor,
@@ -154,7 +276,8 @@ export function mergeSubscribableStream(
       ...(shouldSeedMessages ? { messages: input.initialMessages ?? [] } : {}),
       ...(existing.suspended ? { suspended: false } : {}),
       ...(nextEpoch ? { streamEpoch: nextEpoch } : {}),
-      ...(nextTransportCursor ? { transportCursor: nextTransportCursor } : {}),
+      ...(epochChanged ? { lastCursor: null, lastSequence: undefined } : {}),
+      transportCursor: nextTransportCursor,
     };
   }
   return {

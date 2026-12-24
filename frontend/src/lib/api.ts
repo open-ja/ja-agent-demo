@@ -111,14 +111,25 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   // Never set multipart Content-Type manually: the browser must add the boundary parameter.
   if (init.body && !multipart && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   headers.set('Accept', 'application/json');
-  let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+    const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+    if (!response.ok) throw await responseToApiError(response);
+    if (response.status === 204) return undefined as T;
+    const text = await response.text();
+    if (!text.trim()) return undefined as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new ApiError('服务端返回了无效的响应格式', 0, {
+        code: 'INVALID_JSON_RESPONSE',
+        retryable: true,
+      });
+    }
   } catch (error) {
-    throw new ApiError(error instanceof Error ? error.message : '无法连接后端服务', 0);
+    if (error instanceof ApiError) throw error;
+    const message = error instanceof Error ? error.message : '无法连接后端服务';
+    throw new ApiError(message, 0, { code: 'NETWORK_ERROR', retryable: true });
   }
-  if (!response.ok) throw await responseToApiError(response);
-  return await readPayload(response) as T;
 }
 
 function jsonBody(value: unknown): string {

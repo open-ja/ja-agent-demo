@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.demo.interfaces.web;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.kongweiguang.ja.agent.AgentSession;
 import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
@@ -21,6 +22,10 @@ import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.store.codec.MessageCodec;
 import io.github.kongweiguang.ja.agent.session.SessionEntry;
 import io.github.kongweiguang.ja.agent.session.SessionKey;
+import io.github.kongweiguang.ja.agent.session.SessionReadView;
+import io.github.kongweiguang.ja.agent.session.SessionSnapshot;
+import io.github.kongweiguang.ja.agent.session.SessionTree;
+import io.github.kongweiguang.ja.agent.store.CancellationIntent;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
@@ -44,6 +49,9 @@ import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
+import io.github.kongweiguang.ja.demo.application.DemoOperatorContext;
+import io.github.kongweiguang.ja.demo.application.DemoObservabilityService;
+import io.github.kongweiguang.ja.demo.application.DemoRunStateProjector;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.domain.output.DemoOutputContracts;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
@@ -62,6 +70,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Pure mapper tests for clean-slate Ja 1.0 {@code /api/v1} projections.
@@ -231,6 +243,57 @@ class DemoViewMapperTest {
         assertThat(snapshot.output().contractId()).isEqualTo("order-analysis");
         assertThat(snapshot.output().value()).containsEntry("orderId", "ORD-1");
         assertThat(snapshot.budget()).isNotNull();
+    }
+
+    /**
+     * Verifies the persisted cancellation intent appears consistently in run, session, child, and
+     * operation projections without rewriting the underlying live {@code RUNNING} state.
+     */
+    @Test
+    void cancellationIntentProjectsAsCancelRequestedAcrossViews() {
+        Instant now = Instant.parse("2026-12-22T08:00:00Z");
+        CancellationIntent cancellation = new CancellationIntent(
+                "cancel-op", "operator", "stop requested", now);
+        StoredRun stored = sampleStoredRunWithCancellation(RunState.RUNNING, cancellation, now);
+        assertThat(stored.state()).isEqualTo(RunState.RUNNING);
+        assertThat(DemoRunStateProjector.effectiveRunState(stored)).isEqualTo("CANCEL_REQUESTED");
+
+        RunSnapshotView runView = DemoViewMapper.runSnapshot(
+                stored, "1001", 42L, null, List.of(), List.of(), List.of(), null);
+        assertThat(runView.state()).isEqualTo("CANCEL_REQUESTED");
+        assertThat(DemoViewMapper.childRun(stored).state()).isEqualTo("CANCEL_REQUESTED");
+
+        SessionSnapshot snapshot = new SessionSnapshot(
+                stored.sessionKey(), 1L, null, stored.runId(), "session", Map.of(), now, now, null);
+        SessionReadView readView = new SessionReadView(snapshot, null, List.of(), 1L);
+        assertThat(DemoViewMapper.summary(readView, stored, 0).runState()).isEqualTo("CANCEL_REQUESTED");
+
+        AgentSession session = mock(AgentSession.class);
+        when(session.readTree()).thenReturn(new SessionTree(snapshot, List.of()));
+        var detail = DemoViewMapper.detailWithProjections(
+                session, stored, null, List.of(stored), Map.of(), Map.of(), Map.of(),
+                "1001", null, true, null, null);
+        assertThat(detail.runState()).isEqualTo("CANCEL_REQUESTED");
+        assertThat(detail.children()).singleElement()
+                .extracting(DemoApiModels.ChildRunView::state)
+                .isEqualTo("CANCEL_REQUESTED");
+
+        DemoRuntimeManager manager = mock(DemoRuntimeManager.class);
+        DemoOperatorPrincipalResolver principalResolver = mock(DemoOperatorPrincipalResolver.class);
+        DemoStreamEpochResolver epochResolver = mock(DemoStreamEpochResolver.class);
+        DemoOperatorContext operator = DemoOperatorContext.defaultOperator();
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        when(principalResolver.resolve(request)).thenReturn(operator);
+        when(manager.findOperation(operator.sessionKey(stored.sessionId()), "operation-1"))
+                .thenReturn(java.util.Optional.of(stored));
+        when(epochResolver.epochFor(stored.runId())).thenReturn("1001");
+        DemoSessionController controller = new DemoSessionController(
+                manager, principalResolver, epochResolver, (DemoObservabilityService) null);
+        assertThat(controller.operation(stored.sessionId(), "operation-1", request).state())
+                .isEqualTo("CANCEL_REQUESTED");
+
+        StoredRun terminalWithIntent = sampleStoredRunWithCancellation(RunState.COMPLETED, cancellation, now);
+        assertThat(DemoRunStateProjector.effectiveRunState(terminalWithIntent)).isEqualTo("COMPLETED");
     }
 
     /** Verifies {@link CompactionOutcome} applied, skipped, failed, and cancelled status mappings. */
@@ -445,6 +508,13 @@ class DemoViewMapperTest {
 
     private static StoredRun sampleStoredRunWithState(RunState state, Instant now) {
         StoredRun base = sampleStoredRun(null, null, now);
+        return sampleStoredRunWithCancellation(state, base.cancellation(), now);
+    }
+
+    /** Creates one stored-run fixture with an explicit cancellation intent for projection checks. */
+    private static StoredRun sampleStoredRunWithCancellation(
+            RunState state, CancellationIntent cancellation, Instant now) {
+        StoredRun base = sampleStoredRun(null, null, now);
         return new StoredRun(
                 base.key(),
                 state,
@@ -466,7 +536,7 @@ class DemoViewMapperTest {
                 base.createdAt(),
                 base.updatedAt(),
                 base.completedAt(),
-                base.cancellation());
+                cancellation);
     }
 
     private static StoredRun sampleStoredRun(JsonObject resultJson, String contractId, Instant now) {

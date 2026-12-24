@@ -97,8 +97,10 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
   /** Set when a stale-epoch request must be aborted so the manager reconnects from zero (P1-03). */
   let epochReset = false;
   const requestedEpoch = typeof options.streamEpoch === 'string' && options.streamEpoch ? options.streamEpoch : null;
-  let streamEpoch: string | null = requestedEpoch ?? getRunStreamEpoch(runId);
+  const cursorEpoch = parseDualCursor(afterCursor)?.epoch ?? null;
+  let streamEpoch: string | null = requestedEpoch ?? cursorEpoch ?? getRunStreamEpoch(runId);
   if (requestedEpoch) rememberRunStreamEpoch(runId, requestedEpoch);
+  else if (cursorEpoch) rememberRunStreamEpoch(runId, cursorEpoch);
   let highWaterSequence: number | null = afterSequence > 0 ? afterSequence : null;
   let highWaterCursor: string | null = typeof afterCursor === 'string' && afterCursor.trim() ? afterCursor.trim() : null;
   const lastEventId = resolveLastEventId(highWaterCursor, streamEpoch, afterSequence);
@@ -124,8 +126,9 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     if (isMismatch) {
       // A restarted server replays from a fresh sequence space; reset local high-water first.
       highWaterSequence = null;
+      highWaterCursor = null;
       onEpochChange?.(incomingEpoch);
-      if (afterSequence > 0) {
+      if (afterSequence > 0 || Boolean(typeof afterCursor === 'string' && afterCursor.trim())) {
         // P1-03: this request was opened with the OLD epoch's afterSequence, so the server has
         // already excluded every event <= afterSequence from THIS response. Resetting local
         // bookkeeping cannot recover them — abort the stale request immediately so the manager

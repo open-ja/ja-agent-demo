@@ -28,6 +28,7 @@ export function parseDualCursor(token: string | null | undefined): DualCursor | 
   const epochPart = trimmed.slice(firstColon + 1, lastColon).trim();
   const livePart = trimmed.slice(lastColon + 1);
   if (!epochPart) return null;
+  if (!/^\d+$/.test(journalPart) || !/^\d+$/.test(livePart)) return null;
 
   const journalCursor = Number(journalPart);
   const liveSeq = Number(livePart);

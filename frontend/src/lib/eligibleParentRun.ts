@@ -8,26 +8,26 @@ import type { SessionDetail } from '../types.ts';
  * stale historical parent after later conversations or cancellations.
  */
 
-/** Run states that are genuinely eligible as a delegation parent (non-cancelled). */
+/** Run states accepted by Ja 1.0.0 as a delegation parent. */
 const ELIGIBLE_PARENT_RUN_STATES: ReadonlySet<string> = new Set([
-  'ACCEPTED',
-  'RUNNING',
-  'SUSPENDED',
   'COMPLETED',
-  'FAILED',
-  'INTERRUPTED',
+  'SUSPENDED',
+  'RUNNING',
+  'ACCEPTED',
+  'RESUME_REQUESTED',
 ]);
 
 /** Run states that are strictly active/suspended — safe for optimistic assignment. */
 const ACTIVE_OPTIMISTIC_RUN_STATES: ReadonlySet<string> = new Set([
   'ACCEPTED',
   'RUNNING',
+  'RESUME_REQUESTED',
   'SUSPENDED',
 ]);
 
 /**
- * Returns true only for genuinely eligible non-cancelled run states.
- * Strictly false for CANCELLED, CANCEL_REQUESTED, or unknown/missing states.
+ * Returns true only for the Ja 1.0.0 delegation-parent states. FAILED, CANCELLED,
+ * CANCEL_REQUESTED, interrupted, and unknown/missing states are rejected.
  *
  * Used to guard optimistic `eligibleParentRunId` assignment so a durable run already in
  * CANCEL_REQUESTED/CANCELLED is never adopted as a delegation parent.
@@ -61,6 +61,31 @@ export function resolveOptimisticEligibleParentRunId(
   return trimmedCandidate;
 }
 
+export function hasAuthoritativeEligibleParentRunId(detail: SessionDetail | null | undefined): boolean {
+  return Boolean(detail && Object.prototype.hasOwnProperty.call(detail, 'eligibleParentRunId'));
+}
+
+/** Preserves a server-selected parent value when the same run is being adopted again. */
+export function resolveEligibleParentForDetailUpdate(
+  detail: SessionDetail,
+  candidateRunId: string | null | undefined,
+  candidateState: string | null | undefined,
+): string | null {
+  const detailReferencesCandidate = Boolean(candidateRunId && (
+    detail.activeRunId === candidateRunId
+    || detail.suspendedRunId === candidateRunId
+    || detail.latestRunId === candidateRunId
+  ));
+  if (hasAuthoritativeEligibleParentRunId(detail) && detailReferencesCandidate) {
+    return detail.eligibleParentRunId ?? null;
+  }
+  return resolveOptimisticEligibleParentRunId(
+    detail.eligibleParentRunId,
+    candidateRunId,
+    candidateState,
+  );
+}
+
 /**
  * Returns the backend-provided eligible parent run ID, trimmed, or null when absent/blank.
  * Never guesses from `children[last]`.
@@ -70,6 +95,15 @@ export function resolveDelegationParentRunId(detail: SessionDetail | null | unde
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   return trimmed || null;
+}
+
+/** Uses the client snapshot only when the server has not supplied its eligible-parent field. */
+export function resolveDelegationParentOrSnapshot(
+  detail: SessionDetail | null | undefined,
+  snapshotRunId: string | null | undefined,
+): string | null {
+  return resolveDelegationParentRunId(detail)
+    ?? (hasAuthoritativeEligibleParentRunId(detail) ? null : snapshotRunId ?? null);
 }
 
 /**
@@ -82,7 +116,7 @@ export function resolveDelegationParentRunId(detail: SessionDetail | null | unde
 export function delegationDisabledReason(detail: SessionDetail | null | undefined): string | null {
   if (resolveDelegationParentRunId(detail)) return null;
   if (detail?.hasRuns === true) {
-    return '当前会话没有可委派的有效运行（已取消的运行不可作为父任务）';
+    return '当前会话没有可委派的有效运行（失败或已取消的运行不可作为父任务）';
   }
   return '请先发起至少一次对话后再委派子任务';
 }

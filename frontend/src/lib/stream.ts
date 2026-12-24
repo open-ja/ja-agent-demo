@@ -7,7 +7,7 @@ import type {
   ToolCallStatus,
 } from '../types';
 import { mergeContextUsagePayload } from './contextBudget.ts';
-import { compareDualCursor, formatDualCursor, normalizeDualCursor, parseDualCursor } from './dualCursor.ts';
+import { compareDualCursor, formatDualCursor, isStreamGapEvent, normalizeDualCursor, parseDualCursor } from './dualCursor.ts';
 import { normalizeWireBudget } from './wireDecoder.ts';
 
 /** Create a stable local identity; sequence-based IDs make replayed frames idempotent. */
@@ -215,7 +215,11 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     let next: StreamState = {
       ...state,
       suspension: effectiveBatch ?? current,
-      suspended: normalizedName === 'suspension.resolved' ? false : true,
+      suspended: normalizedName === 'suspension.resolved'
+        ? false
+        : event.deliveryMode === 'REPLAY'
+          ? state.suspended
+          : true,
       connection: event.deliveryMode === 'REPLAY'
         ? state.connection
         : normalizedName === 'suspension.resolved' ? 'connected' : 'closed',
@@ -282,7 +286,11 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
   }
 
   if (normalizedName === 'suspension.closed' || normalizedName === 'suspension.expired') {
-    return { ...state, suspension: null, suspended: false };
+    return {
+      ...state,
+      suspension: null,
+      suspended: event.deliveryMode === 'REPLAY' ? state.suspended : false,
+    };
   }
 
   if (normalizedName === 'turn.started') {
@@ -660,6 +668,10 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
  * no dual cursor is supplied.
  */
 export function reduceStreamEvent(state: StreamState, eventName: string, event: AgentStreamEvent): StreamState {
+  // Gap frames signal missing history; keep cursors and epoch unchanged until recovery completes.
+  if (isStreamGapEvent(eventName) || isStreamGapEvent(event.type)) {
+    return applyStreamEvent(state, eventName, event);
+  }
   const incomingEpoch = typeof event.streamEpoch === 'string' && event.streamEpoch ? event.streamEpoch : null;
   let working = state;
   let epochChanged = false;

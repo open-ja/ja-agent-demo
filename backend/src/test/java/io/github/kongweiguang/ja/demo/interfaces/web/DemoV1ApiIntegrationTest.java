@@ -358,6 +358,48 @@ class DemoV1ApiIntegrationTest {
         assertThat(nextCompleted.path("state").asText()).isEqualTo("COMPLETED");
     }
 
+    /** Verifies run-bound commands against a sealed run map to HTTP 409 and never surface later. */
+    @Test
+    void staleRunCommandsReturnConflictAndDoNotReachSubsequentRun() throws Exception {
+        String sessionId = createSession("stale-command-boundary");
+        ResponseEntity<JsonNode> acceptedA = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs",
+                Map.of("text", "run A", "profileId", "general-assistant",
+                        "operationKey", "boundary-a-" + UUID.randomUUID()),
+                JsonNode.class, sessionId);
+        String runA = acceptedA.getBody().path("runId").asText();
+        awaitRunState(sessionId, runA, "COMPLETED");
+
+        ResponseEntity<JsonNode> acceptedB = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs",
+                Map.of("text", "run B", "profileId", "general-assistant",
+                        "operationKey", "boundary-b-" + UUID.randomUUID()),
+                JsonNode.class, sessionId);
+        String runB = acceptedB.getBody().path("runId").asText();
+        awaitRunState(sessionId, runB, "COMPLETED");
+
+        for (String type : List.of("STEER", "FOLLOW_UP")) {
+            String text = "late " + type + " from run A";
+            ResponseEntity<JsonNode> rejected = rest.postForEntity(
+                    "/api/v1/sessions/{sid}/runs/{rid}/commands",
+                    Map.of("type", type, "text", text, "operationKey", "late-" + type + "-" + UUID.randomUUID()),
+                    JsonNode.class, sessionId, runA);
+            assertThat(rejected.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        }
+
+        ResponseEntity<JsonNode> acceptedC = rest.postForEntity(
+                "/api/v1/sessions/{sid}/runs",
+                Map.of("text", "run C", "profileId", "general-assistant",
+                        "operationKey", "boundary-c-" + UUID.randomUUID()),
+                JsonNode.class, sessionId);
+        String runC = acceptedC.getBody().path("runId").asText();
+        awaitRunState(sessionId, runC, "COMPLETED");
+        JsonNode detail = rest.getForObject("/api/v1/sessions/{sid}", JsonNode.class, sessionId);
+        assertThat(detail.toString())
+                .doesNotContain("late STEER from run A")
+                .doesNotContain("late FOLLOW_UP from run A");
+    }
+
     /** Verifies child-run spawn, wait, list, and cancel REST endpoints. */
     @Test
     void childRunRestEndpointsSpawnWaitListAndCancel() throws Exception {

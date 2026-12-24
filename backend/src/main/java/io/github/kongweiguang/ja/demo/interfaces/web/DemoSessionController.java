@@ -14,6 +14,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
 import io.github.kongweiguang.ja.demo.application.DemoObservabilityService;
 import io.github.kongweiguang.ja.demo.application.DemoOperatorContext;
+import io.github.kongweiguang.ja.demo.application.DemoRunStateProjector;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.BranchRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactRequest;
@@ -151,7 +152,10 @@ public class DemoSessionController {
         StoredRun stored = manager.findOperation(key, operationKey)
                 .orElseThrow(() -> new DemoNotFoundException("Operation not found: " + operationKey));
         return new OperationLookupResponse(
-                operationKey, stored.runId(), stored.state().name(), epochResolver.epochFor(stored.runId()));
+                operationKey,
+                stored.runId(),
+                DemoRunStateProjector.effectiveRunState(stored),
+                epochResolver.epochFor(stored.runId()));
     }
 
     /** Returns all tree nodes including inactive branches. */
