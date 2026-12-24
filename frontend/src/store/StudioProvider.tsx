@@ -19,7 +19,6 @@ import type {
   CompactOutcome,
   ComposerMode,
   ConfigTestResult,
-  ConfigUpdate,
   ConnectionState,
   LoopGuardNotice,
   OpenedChildSession,
@@ -78,10 +77,18 @@ export interface StudioContextValue {
   isCompacting: boolean;
   config: ReturnType<typeof useConfigController>['config'];
   configLoading: boolean;
+  configGeneration: ReturnType<typeof useConfigController>['configGeneration'];
   health: ReturnType<typeof useConfigController>['health'];
   settingsDraft: ReturnType<typeof useConfigController>['settingsDraft'];
   updateSettingsDraft: ReturnType<typeof useConfigController>['updateSettingsDraft'];
   resetSettingsDraft: ReturnType<typeof useConfigController>['resetSettingsDraft'];
+  lastLiveDraft: ReturnType<typeof useConfigController>['lastLiveDraft'];
+  setLastLiveDraft: ReturnType<typeof useConfigController>['setLastLiveDraft'];
+  credentialDraft: ReturnType<typeof useConfigController>['credentialDraft'];
+  updateApiKeyDraft: ReturnType<typeof useConfigController>['updateApiKeyDraft'];
+  updateClearApiKeyDraft: ReturnType<typeof useConfigController>['updateClearApiKeyDraft'];
+  clearUnsavedCredential: ReturnType<typeof useConfigController>['clearUnsavedCredential'];
+  validateConfig: ReturnType<typeof useConfigController>['validateConfig'];
   profiles: ProfileSummary[];
   selectedProfileId: string | null;
   setSelectedProfileId: (profileId: string | null) => void;
@@ -158,7 +165,7 @@ export interface StudioContextValue {
   branchTo: (targetEntryId: string) => Promise<boolean>;
   compactSession: (customInstructions?: string) => Promise<CompactOutcome>;
   refreshConfig: () => Promise<void>;
-  saveConfig: (config: ConfigUpdate, submittedDraftRevision?: number) => Promise<boolean>;
+  saveConfig: ReturnType<typeof useConfigController>['saveConfig'];
   testConfig: () => Promise<ConfigTestResult>;
 }
 
@@ -227,6 +234,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   });
 
   const configController = useConfigController();
+  const configGeneration = configController.configGeneration;
+  const configSyncGenRef = useRef(0);
   const { sessions, sessionsRef, selectedSessionId, selectedSessionIdRef, detailsRef, setDetails } = catalog;
   const attachmentsController = useAttachments(selectedSessionId, configController.config?.modelCapabilities);
 
@@ -401,28 +410,33 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    const syncGen = configSyncGenRef.current + 1;
+    configSyncGenRef.current = syncGen;
     let cancelled = false;
+    const isCurrent = (): boolean => !cancelled && configSyncGenRef.current === syncGen;
     const loadContractsAndProfiles = async (): Promise<void> => {
       const [contractsResult, capabilitiesResult, profilesResult] = await Promise.allSettled([
         api.getOutputContracts(),
         api.getCapabilities(),
         api.getProfiles(),
       ]);
-      if (cancelled) return;
+      if (!isCurrent()) return;
       if (profilesResult.status === 'fulfilled' && Array.isArray(profilesResult.value)) {
         setProfiles(profilesResult.value);
       }
       if (contractsResult.status === 'fulfilled' && Array.isArray(contractsResult.value)) {
         setOutputContracts(contractsResult.value);
-        return;
-      }
-      if (capabilitiesResult.status === 'fulfilled' && Array.isArray(capabilitiesResult.value?.outputContracts)) {
+      } else if (capabilitiesResult.status === 'fulfilled' && Array.isArray(capabilitiesResult.value?.outputContracts)) {
         setOutputContracts(capabilitiesResult.value.outputContracts ?? []);
       }
     };
     void loadContractsAndProfiles();
+    // Re-fetch active session context usage when runtime config (model/window/compact threshold) changes.
+    if (configGeneration > 0 && selectedSessionIdRef.current) {
+      void catalog.loadContextUsage(selectedSessionIdRef.current, true);
+    }
     return () => { cancelled = true; };
-  }, []);
+  }, [configGeneration]);
 
   // Load authoritative RunSnapshot whenever the selected session exposes an active, suspended, or latest run.
   useEffect(() => {

@@ -5,27 +5,29 @@
  * Keeping this pure module free of React/DOM APIs lets Node unit tests and SettingsPanel share
  * exactly one source of truth for effective URLs, default destinations, and inline errors.
  */
-import type { ConfigApi } from '../types.ts';
+import {
+  DEFAULT_MAGPIE_ENDPOINT,
+  DEFAULT_MAGPIE_MODEL,
+  LIVE_APIS,
+  PROTOCOL_LABELS,
+  connectionPlaceholders,
+  defaultEndpoint,
+  defaultModelFor,
+  defaultProviderFor,
+} from './providerCatalog.ts';
+import type { LiveApi } from './providerCatalog.ts';
 
-export const LIVE_APIS = [
-  'openai-completions',
-  'openai-responses',
-  'anthropic-messages',
-  'google-gemini',
-] as const;
-
-export type LiveApi = (typeof LIVE_APIS)[number];
-
-export const PROTOCOL_LABELS: Record<ConfigApi, string> = {
-  'openai-completions': 'OpenAI Chat',
-  'openai-responses': 'OpenAI Responses',
-  'anthropic-messages': 'Anthropic Messages',
-  'google-gemini': 'Google Gemini',
-  'demo-sim': '本地模拟',
+export {
+  DEFAULT_MAGPIE_ENDPOINT,
+  DEFAULT_MAGPIE_MODEL,
+  LIVE_APIS,
+  PROTOCOL_LABELS,
+  connectionPlaceholders,
+  defaultEndpoint,
+  defaultModelFor,
+  defaultProviderFor,
 };
-
-export const DEFAULT_MAGPIE_ENDPOINT = 'http://127.0.0.1:3425/v1';
-export const DEFAULT_MAGPIE_MODEL = 'auto/deepseek-v4.1-flash';
+export type { LiveApi };
 
 export type EndpointPreviewResult =
   | { ok: true; url: string }
@@ -44,103 +46,10 @@ const GEMINI_MODEL_ACTION = /\/models\/([^/?#:]+):streamGenerateContent$/;
 const GEMINI_PLACEHOLDER_PATH = /\/models\/(?:\{model\}|\{modelId\}):streamGenerateContent$/;
 const STREAM_GENERATE_ACTION = ':streamGenerateContent';
 
-/** Returns the default provider for a protocol, matching backend `ModelRouteSupport`. */
-export function defaultProviderFor(api: string): string {
-  switch ((api || '').trim().toLowerCase()) {
-    case 'anthropic-messages':
-      return 'anthropic';
-    case 'google-gemini':
-      return 'google';
-    case 'demo-sim':
-      return 'demo';
-    default:
-      return 'openai';
-  }
-}
-
-/** Returns the protocol-aware default model placeholder for a connection form. */
-export function defaultModelFor(provider: string, api: string): string {
-  const normalizedProvider = (provider || '').trim().toLowerCase();
-  if (normalizedProvider === 'magpie') return DEFAULT_MAGPIE_MODEL;
-  if (normalizedProvider === 'deepseek') return 'deepseek-chat';
-  switch ((api || '').trim().toLowerCase()) {
-    case 'anthropic-messages':
-      return 'claude-sonnet-4-5';
-    case 'google-gemini':
-      return 'gemini-2.5-flash';
-    case 'demo-sim':
-      return 'ja-demo-sim';
-    default:
-      return 'gpt-4.1-mini';
-  }
-}
-
-/**
- * Returns the canonical base URL for a provider/protocol, mirroring `RuntimeConfig.defaultEndpoint`.
- * Custom/unknown providers must supply an explicit Base URL.
- */
-export function defaultEndpoint(provider: string, api: string): string {
-  const normalizedProvider = (provider || '').trim().toLowerCase();
-  const normalizedApi = (api || '').trim().toLowerCase();
-  switch (normalizedProvider) {
-    case 'magpie':
-      return DEFAULT_MAGPIE_ENDPOINT;
-    case 'deepseek':
-      return normalizedApi === 'anthropic-messages'
-        ? 'https://api.deepseek.com/anthropic'
-        : 'https://api.deepseek.com/v1';
-    case 'openai':
-      return 'https://api.openai.com/v1';
-    case 'anthropic':
-      return 'https://api.anthropic.com/v1';
-    case 'google':
-    case 'gemini':
-      return 'https://generativelanguage.googleapis.com/v1beta';
-    case 'demo':
-      return '';
-    default:
-      throw new Error(`Base URL is required for custom provider: ${(provider || '').trim()}`);
-  }
-}
-
-/** Returns dynamic placeholders/notes for Model and Base URL fields. */
-export function connectionPlaceholders(
-  provider: string,
-  api: string,
-): { model: string; endpoint: string; note?: string } {
-  const normalizedProvider = (provider || '').trim().toLowerCase();
-  if (normalizedProvider === 'magpie') {
-    return {
-      model: DEFAULT_MAGPIE_MODEL,
-      endpoint: DEFAULT_MAGPIE_ENDPOINT,
-      note: 'Magpie 预设留空以使用服务端本机接入（http://127.0.0.1:3425/v1）。',
-    };
-  }
-  if (normalizedProvider === 'deepseek') {
-    return {
-      model: 'deepseek-chat',
-      endpoint: (api || '').trim().toLowerCase() === 'anthropic-messages'
-        ? 'https://api.deepseek.com/anthropic'
-        : 'https://api.deepseek.com/v1',
-    };
-  }
-  switch ((api || '').trim().toLowerCase()) {
-    case 'anthropic-messages':
-      return { model: 'claude-sonnet-4-5', endpoint: 'https://api.anthropic.com/v1' };
-    case 'google-gemini':
-      return {
-        model: 'gemini-2.5-flash',
-        endpoint: 'https://generativelanguage.googleapis.com/v1beta',
-      };
-    default:
-      return { model: 'gpt-4.1-mini', endpoint: 'https://api.openai.com/v1' };
-  }
-}
-
 /**
  * Resolves and validates an endpoint exactly like backend `RuntimeRouteFactory.endpoint`:
  * delegates protocol path expansion/templates/query rules to `ModelRouteSupport` semantics and
- * returns either the complete URL or a concise safe error message.
+ * returns either the complete URL or a concise localized error message.
  */
 export function resolveEndpointPreview(
   api: string,
@@ -183,7 +92,7 @@ export function resolveEndpointUrl(
   const normalizedApi = (api || '').trim().toLowerCase();
   const rawInput = (baseOrEndpoint || '').trim();
   if (!normalizedApi) {
-    throw new Error(`Unsupported model api: ${api}`);
+    throw new Error(`不支持的模型协议：${api}`);
   }
   if (normalizedApi === 'google-gemini') {
     const effective = rawInput || defaultForBlankEndpoint(provider, normalizedApi);
@@ -197,7 +106,7 @@ export function resolveEndpointUrl(
     const effective = rawInput || defaultForBlankEndpoint(provider, normalizedApi);
     return resolveStandardEndpoint(normalizedApi, effective);
   }
-  throw new Error(`Unsupported model api: ${api}`);
+  throw new Error(`不支持的模型协议：${api}`);
 }
 
 /** Resolves blank endpoint defaults using the provider when supplied. */
@@ -222,11 +131,11 @@ function resolveStandardEndpoint(api: string, baseOrEndpoint: string): string {
   const lowerPath = path.toLowerCase();
   for (const terminal of TERMINAL_SUFFIXES) {
     if (terminal !== suffix && lowerPath.endsWith(terminal)) {
-      throw new Error(`Endpoint path conflicts with protocol ${api}`);
+      throw new Error(`地址路径与所选协议 ${api} 冲突`);
     }
   }
   if (lowerPath.includes(':streamgeneratecontent') || lowerPath.includes(':generatecontent')) {
-    throw new Error(`Endpoint path conflicts with protocol ${api}`);
+    throw new Error(`地址路径与所选协议 ${api} 冲突`);
   }
   let resolvedPath: string;
   if (lowerPath.endsWith(suffix)) {
@@ -255,11 +164,11 @@ function resolveGeminiEndpoint(modelName: string, baseOrEndpoint: string): strin
   const rawPath = normalizeRawPath(parsed.path);
   const lowerPath = rawPath.toLowerCase();
   if (/%2f|%5c/i.test(rawPath)) {
-    throw new Error('Gemini endpoint path must not contain encoded path separators');
+    throw new Error('Gemini 服务地址路径不能包含编码的路径分隔符（%2F/%5C）');
   }
   for (const terminal of TERMINAL_SUFFIXES) {
     if (lowerPath.endsWith(terminal)) {
-      throw new Error(`Gemini endpoint path conflicts with protocol suffix ${terminal}`);
+      throw new Error(`Gemini 服务地址路径与协议后缀 ${terminal} 冲突`);
     }
   }
   if (
@@ -267,14 +176,14 @@ function resolveGeminiEndpoint(modelName: string, baseOrEndpoint: string): strin
     || (lowerPath.includes(':streamgeneratecontent')
       && !rawPath.endsWith(STREAM_GENERATE_ACTION))
   ) {
-    throw new Error('Gemini endpoint path has an invalid streaming action');
+    throw new Error('Gemini 服务地址包含无效的流式动作，应使用 :streamGenerateContent');
   }
   const streamActionIndex = rawPath.indexOf(STREAM_GENERATE_ACTION);
   if (
     streamActionIndex >= 0
     && streamActionIndex !== rawPath.length - STREAM_GENERATE_ACTION.length
   ) {
-    throw new Error('Gemini endpoint path must end with :streamGenerateContent');
+    throw new Error('Gemini 服务地址路径必须以 :streamGenerateContent 结尾');
   }
 
   const modelAction = GEMINI_MODEL_ACTION.exec(rawPath);
@@ -283,12 +192,12 @@ function resolveGeminiEndpoint(modelName: string, baseOrEndpoint: string): strin
     const segment = modelAction[1];
     if (!hasTemplate && segment !== normalizedModel) {
       throw new Error(
-        `Gemini endpoint model '${segment}' conflicts with requested model '${normalizedModel}'`,
+        `Gemini 地址中的模型「${segment}」与当前模型「${normalizedModel}」不一致`,
       );
     }
     resolvedPath = rawPath;
   } else if (hasTemplate) {
-    throw new Error('Gemini model template must end with /models/{model}:streamGenerateContent');
+    throw new Error('Gemini 模型模板路径必须以 /models/{model}:streamGenerateContent 结尾');
   } else if (rawPath.endsWith(STREAM_GENERATE_ACTION)) {
     resolvedPath = rawPath;
   } else if (endsWithVersionSegment(rawPath)) {
@@ -305,13 +214,13 @@ function normalizeGeminiModelName(modelName: string): string {
   const trimmed = (modelName || '').trim();
   const normalized = trimmed.startsWith('models/') ? trimmed.slice('models/'.length) : trimmed;
   if (!normalized) {
-    throw new Error('Gemini model name must not be blank');
+    throw new Error('Gemini 模型名称不能为空');
   }
   if (/%2f|%5c/i.test(normalized)) {
-    throw new Error(`Invalid encoded character in Gemini model name: ${normalized}`);
+    throw new Error(`Gemini 模型名称包含非法编码字符：${normalized}`);
   }
   if (/[/\\:?#\s]/.test(normalized)) {
-    throw new Error(`Invalid character in Gemini model name: ${normalized}`);
+    throw new Error(`Gemini 模型名称包含非法字符：${normalized}`);
   }
   return normalized;
 }
@@ -342,10 +251,10 @@ function validateGeminiPlaceholderPath(raw: string): void {
   const rawPlaceholders = count(raw, '{model}') + count(raw, '{modelId}');
   const pathPlaceholders = count(pathPart, '{model}') + count(pathPart, '{modelId}');
   if (rawPlaceholders !== pathPlaceholders) {
-    throw new Error('Gemini model placeholders are only allowed in the endpoint path');
+    throw new Error('Gemini 模型占位符 {model}/{modelId} 只能出现在路径中');
   }
   if (!GEMINI_PLACEHOLDER_PATH.test(normalizeRawPath(pathPart))) {
-    throw new Error('Gemini model template must end with /models/{model}:streamGenerateContent');
+    throw new Error('Gemini 模型模板路径必须以 /models/{model}:streamGenerateContent 结尾');
   }
 }
 
@@ -363,7 +272,7 @@ function normalizeGeminiQuery(query: string | null): string {
       if (name.toLowerCase() === 'alt') {
         const value = rawValue === null ? null : percentDecodeOnce(rawValue);
         if (value === null || value.toLowerCase() !== 'sse') {
-          throw new Error('Gemini endpoint alt parameter must be sse');
+          throw new Error('Gemini 地址的 alt 参数必须为 sse');
         }
         if (!altSeen) {
           params.push('alt=sse');
@@ -394,7 +303,7 @@ function percentDecodeOnce(value: string): string {
 function parseHttpUrl(raw: string): ParsedUrl {
   const value = raw.trim();
   if (!value || /\s/.test(value) || /%(?![0-9a-f]{2})/i.test(value)) {
-    throw new Error('Invalid model endpoint');
+    throw new Error('服务地址格式无效，请输入完整的 http(s) 地址');
   }
   const withoutFragment = stripFragment(value);
   const queryIndex = withoutFragment.indexOf('?');
@@ -402,34 +311,34 @@ function parseHttpUrl(raw: string): ParsedUrl {
   const query = queryIndex < 0 ? null : withoutFragment.slice(queryIndex + 1);
   const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/(.*)$/.exec(beforeQuery);
   if (!schemeMatch) {
-    throw new Error('Invalid model endpoint');
+    throw new Error('服务地址格式无效，请输入完整的 http(s) 地址');
   }
   const scheme = schemeMatch[1];
   if (scheme.toLowerCase() !== 'http' && scheme.toLowerCase() !== 'https') {
-    throw new Error('Model endpoint must be an absolute http(s) URI');
+    throw new Error('服务地址必须以 http:// 或 https:// 开头');
   }
   const rest = schemeMatch[2];
   const slash = rest.indexOf('/');
   const authority = slash >= 0 ? rest.slice(0, slash) : rest;
   const path = slash >= 0 ? rest.slice(slash) : '';
   if (!authority) {
-    throw new Error('Model endpoint must include a host');
+    throw new Error('服务地址必须包含主机名');
   }
   if (authority.includes('@')) {
-    throw new Error('Model endpoint must not contain embedded userinfo');
+    throw new Error('服务地址不能包含内嵌账号或密码（userinfo）');
   }
   let host: string;
   let portText: string | undefined;
   if (authority.startsWith('[')) {
     const closing = authority.indexOf(']');
     if (closing < 0) {
-      throw new Error('Model endpoint host is malformed');
+      throw new Error('服务地址主机名格式无效');
     }
     host = authority.slice(0, closing + 1);
     const tail = authority.slice(closing + 1);
     if (tail) {
       if (!tail.startsWith(':')) {
-        throw new Error('Model endpoint port is malformed');
+        throw new Error('服务地址端口格式无效');
       }
       portText = tail.slice(1);
     }
@@ -437,24 +346,28 @@ function parseHttpUrl(raw: string): ParsedUrl {
     const firstColon = authority.indexOf(':');
     if (firstColon >= 0) {
       if (authority.indexOf(':', firstColon + 1) >= 0) {
-        throw new Error('Model endpoint host is malformed');
+        throw new Error('服务地址主机名格式无效');
       }
       host = authority.slice(0, firstColon);
       portText = authority.slice(firstColon + 1);
     } else {
       host = authority;
     }
+    // Mirror Java URI.getHost(): DNS host labels cannot contain underscores.
+    if (host.includes('_')) {
+      throw new Error('服务地址主机名不能包含下划线（_）');
+    }
   }
   if (!host || host === '[]') {
-    throw new Error('Model endpoint must include a host');
+    throw new Error('服务地址必须包含主机名');
   }
   if (portText !== undefined) {
     if (!/^\d+$/.test(portText)) {
-      throw new Error('Model endpoint port must be between 1 and 65535');
+      throw new Error('服务地址端口必须在 1 到 65535 之间');
     }
     const port = Number(portText);
     if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
-      throw new Error('Model endpoint port must be between 1 and 65535');
+      throw new Error('服务地址端口必须在 1 到 65535 之间');
     }
   }
   return { scheme, authority, path, query };

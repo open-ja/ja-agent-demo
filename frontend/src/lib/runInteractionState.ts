@@ -49,6 +49,10 @@ export interface RunInteractionState {
   composerPlaceholder: string;
   /** Count of open items requiring attention (0 when idle/running/terminal). */
   pendingCount: number;
+  /** True when tool unknown outcomes exist while the run is not yet in authoritative `OUTCOME_UNKNOWN`. */
+  hasPendingOutcomeWarning: boolean;
+  /** Count of reported unknown outcomes while the run is still executing or cancelling. */
+  pendingOutcomeCount: number;
   /** Semantic color tone aligned with Studio design tokens. */
   tone: RunInteractionTone;
 }
@@ -95,16 +99,27 @@ function normalizeKind(kind: SuspensionItemKind | string): SuspensionItemKind {
 
 /**
  * Derives a single authoritative `RunInteractionState` for any session/run projection.
- * Priority: `OUTCOME_UNKNOWN` > open suspension items (`mixed` / `INPUT` / `APPROVAL` / `CHILD_WAIT`)
- * > legacy `pendingApproval` > bare `SUSPENDED` > active `RUNNING` > terminal states > `idle`.
+ * Priority: authoritative `OUTCOME_UNKNOWN` > open suspension items (`mixed` / `INPUT` / `APPROVAL` / `CHILD_WAIT`)
+ * > legacy `pendingApproval` > bare `SUSPENDED` > `CANCEL_REQUESTED` > active `RUNNING` > terminal states > `idle`.
+ *
+ * When `unknownOutcomes` arrive while `runState` is still `RUNNING` or `CANCEL_REQUESTED`, expose
+ * informational warning fields without blocking Cancel or opening premature reconciliation UI.
  */
 export function deriveRunInteractionState(input: DeriveRunInteractionInput): RunInteractionState {
   const runState = (input.runState ?? '').trim().toUpperCase();
   const outcomes = Array.isArray(input.unknownOutcomes) ? input.unknownOutcomes : [];
   const hasSession = input.hasSession ?? true;
+  const hasPendingOutcomeWarning = outcomes.length > 0 && runState !== 'OUTCOME_UNKNOWN';
+  const pendingOutcomeCount = hasPendingOutcomeWarning ? outcomes.length : 0;
 
-  // 1. OUTCOME_UNKNOWN always takes highest precedence to prevent duplicate side effects.
-  if (outcomes.length > 0 || runState === 'OUTCOME_UNKNOWN') {
+  const withOutcomeWarning = (state: Omit<RunInteractionState, 'hasPendingOutcomeWarning' | 'pendingOutcomeCount'>): RunInteractionState => ({
+    ...state,
+    hasPendingOutcomeWarning,
+    pendingOutcomeCount,
+  });
+
+  // 1. Authoritative OUTCOME_UNKNOWN always takes highest precedence to prevent duplicate side effects.
+  if (runState === 'OUTCOME_UNKNOWN') {
     const count = outcomes.length;
     return {
       kind: 'awaiting_reconciliation',
@@ -121,6 +136,8 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerBanner: '请先核对工具执行结果，避免重复操作',
       composerPlaceholder: '请先核对上方工具执行结果，避免重复操作…',
       pendingCount: count || 1,
+      hasPendingOutcomeWarning: false,
+      pendingOutcomeCount: 0,
       tone: 'danger',
     };
   }
@@ -137,7 +154,7 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
         : distinctKinds.has('INPUT')
           ? 'awaiting_input'
           : 'waiting_children';
-      return {
+      return withOutcomeWarning({
         kind: primaryKind,
         isBlocked: true,
         blocksComposer: true,
@@ -149,12 +166,12 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
         composerPlaceholder: `请先处理上方 ${count} 项待办事项…`,
         pendingCount: count,
         tone: 'warning',
-      };
+      });
     }
 
     const onlyKind = [...distinctKinds][0];
     if (onlyKind === 'INPUT') {
-      return {
+      return withOutcomeWarning({
         kind: 'awaiting_input',
         isBlocked: true,
         blocksComposer: true,
@@ -166,11 +183,11 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
         composerPlaceholder: '请填写上方表单，提交后将继续执行…',
         pendingCount: count,
         tone: 'accent',
-      };
+      });
     }
 
     if (onlyKind === 'CHILD_WAIT') {
-      return {
+      return withOutcomeWarning({
         kind: 'waiting_children',
         isBlocked: true,
         blocksComposer: true,
@@ -182,10 +199,10 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
         composerPlaceholder: '正在等待子任务返回结果…',
         pendingCount: count,
         tone: 'accent',
-      };
+      });
     }
 
-    return {
+    return withOutcomeWarning({
       kind: 'awaiting_approval',
       isBlocked: true,
       blocksComposer: true,
@@ -197,7 +214,7 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerPlaceholder: '请先确认上方操作是否允许执行，或取消本次运行…',
       pendingCount: count,
       tone: 'warning',
-    };
+    });
   }
 
   // 3. Legacy pendingApproval fallback.
@@ -205,7 +222,7 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
     ?? input.pendingApprovalCount
     ?? 0;
   if (legacyPendingCount > 0) {
-    return {
+    return withOutcomeWarning({
       kind: 'awaiting_approval',
       isBlocked: true,
       blocksComposer: true,
@@ -217,12 +234,12 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerPlaceholder: '请先确认上方操作是否允许执行，或取消本次运行…',
       pendingCount: legacyPendingCount,
       tone: 'warning',
-    };
+    });
   }
 
   // 4. Bare suspended run (batch snapshot may still be loading).
   if (runState === 'SUSPENDED' || (Boolean(input.suspendedRunId) && !input.activeRunId)) {
-    return {
+    return withOutcomeWarning({
       kind: 'awaiting_approval',
       isBlocked: true,
       blocksComposer: true,
@@ -234,12 +251,12 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerPlaceholder: '请先确认上方操作是否允许执行，或取消本次运行…',
       pendingCount: 0,
       tone: 'warning',
-    };
+    });
   }
 
   // 4.5. Non-terminal cooperative cancellation requested (disable duplicate cancel spam until confirmed).
   if (runState === 'CANCEL_REQUESTED') {
-    return {
+    return withOutcomeWarning({
       kind: 'cancel_requested',
       isBlocked: false,
       blocksComposer: true,
@@ -251,12 +268,12 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerPlaceholder: '正在取消当前运行，完成后可继续输入…',
       pendingCount: 0,
       tone: 'warning',
-    };
+    });
   }
 
   // 5. Active running state.
   if (input.isRunning || Boolean(input.activeRunId) || runState === 'RUNNING' || runState === 'ACCEPTED') {
-    return {
+    return withOutcomeWarning({
       kind: 'running',
       isBlocked: false,
       blocksComposer: false,
@@ -268,12 +285,12 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerPlaceholder: '输入即时引导，当前工具轮结束后注入…',
       pendingCount: 0,
       tone: 'accent',
-    };
+    });
   }
 
   // 6. Terminal states.
   if (runState === 'COMPLETED') {
-    return {
+    return withOutcomeWarning({
       kind: 'completed',
       isBlocked: false,
       blocksComposer: false,
@@ -285,10 +302,10 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerPlaceholder: hasSession ? '输入消息，让 Ja 开始工作…' : '输入第一条消息，自动创建会话…',
       pendingCount: 0,
       tone: 'success',
-    };
+    });
   }
   if (runState === 'FAILED') {
-    return {
+    return withOutcomeWarning({
       kind: 'failed',
       isBlocked: false,
       blocksComposer: false,
@@ -300,10 +317,10 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerPlaceholder: hasSession ? '输入消息重试或调整指令…' : '输入第一条消息，自动创建会话…',
       pendingCount: 0,
       tone: 'danger',
-    };
+    });
   }
   if (runState === 'CANCELLED') {
-    return {
+    return withOutcomeWarning({
       kind: 'cancelled',
       isBlocked: false,
       blocksComposer: false,
@@ -315,10 +332,10 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       composerPlaceholder: hasSession ? '输入消息，让 Ja 开始工作…' : '输入第一条消息，自动创建会话…',
       pendingCount: 0,
       tone: 'neutral',
-    };
+    });
   }
 
-  return {
+  return withOutcomeWarning({
     kind: 'idle',
     isBlocked: false,
     blocksComposer: false,
@@ -330,5 +347,5 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
     composerPlaceholder: hasSession ? '输入消息，让 Ja 开始工作…' : '输入第一条消息，自动创建会话…',
     pendingCount: 0,
     tone: 'neutral',
-  };
+  });
 }

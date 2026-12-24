@@ -265,7 +265,6 @@ class DemoObservabilityServiceTest {
             when(applicationContext.getBeanDefinitionNames()).thenReturn(new String[0]);
             manager = new DemoRuntimeManager(
                     store,
-                    null,
                     liveChannel,
                     delivery,
                     transport,
@@ -285,7 +284,9 @@ class DemoObservabilityServiceTest {
                     mcpExtension,
                     backendTools,
                     ledger,
-                    auditMiddleware);
+                    auditMiddleware,
+                    emptyProvider(),
+                    emptyProvider());
         }
 
         private DemoRuntimeManager manager() {

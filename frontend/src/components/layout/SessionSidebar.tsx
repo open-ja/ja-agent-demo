@@ -144,10 +144,10 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
           )}
           {!collapsed && (
             <>
-              <IconButton label="收起会话栏" onClick={onToggleCollapsed} className="hidden h-8 w-8 lg:inline-flex">
+              <IconButton label="收起会话栏" size="sm" onClick={onToggleCollapsed} className="hidden lg:inline-flex">
                 <PanelLeftClose className="h-4 w-4" />
               </IconButton>
-              <IconButton label="关闭会话栏" onClick={onCloseMobile} className="h-8 w-8 lg:hidden">
+              <IconButton label="关闭会话栏" size="sm" onClick={onCloseMobile} className="lg:hidden">
                 <X className="h-4 w-4" />
               </IconButton>
             </>
@@ -160,7 +160,7 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
               <IconButton label="展开会话栏" onClick={onToggleCollapsed} className="hidden lg:inline-flex">
                 <PanelLeftOpen className="h-4 w-4" />
               </IconButton>
-              <IconButton label="新建会话" onClick={() => void handleCreate()} disabled={creating} className="bg-accent text-white hover:bg-accent-hover hover:text-white">
+              <IconButton label="新建会话" variant="primary" onClick={() => void handleCreate()} disabled={creating}>
                 <Plus className="h-[18px] w-[18px]" />
               </IconButton>
             </div>
@@ -249,8 +249,12 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                       {waiting && (
                         status.pendingCount > 0 ? (
                           <span className={cn(
-                            'absolute right-0 top-0 flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white ring-2 ring-sidebar',
-                            status.tone === 'danger' ? 'bg-danger' : status.tone === 'accent' ? 'bg-accent' : 'bg-warning',
+                            'absolute right-0 top-0 flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none ring-2 ring-sidebar',
+                            status.tone === 'danger'
+                              ? 'bg-danger text-white dark:text-slate-950'
+                              : status.tone === 'accent'
+                                ? 'bg-[rgb(var(--accent-solid))] text-[rgb(var(--on-accent-solid))]'
+                                : 'bg-warning text-white dark:text-slate-950',
                           )} aria-hidden="true">
                             {status.pendingCount}
                           </span>

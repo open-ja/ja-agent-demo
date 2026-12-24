@@ -292,7 +292,6 @@ class LlmConnectionTesterTest {
             when(applicationContext.getBeanDefinitionNames()).thenReturn(new String[0]);
             manager = new DemoRuntimeManager(
                     store,
-                    null,
                     liveChannel,
                     delivery,
                     transport,
@@ -312,7 +311,9 @@ class LlmConnectionTesterTest {
                     mcpExtension,
                     backendTools,
                     ledger,
-                    auditMiddleware);
+                    auditMiddleware,
+                    emptyProvider(),
+                    emptyProvider());
             tester = new LlmConnectionTester(manager, demoProperties);
         }
 

@@ -150,3 +150,35 @@ test('P1-02C: provider/api comparison is case-insensitive', () => {
   const next = { provider: 'magpie', api: 'openai-completions', endpoint: '' };
   assert.equal(shouldClearUnsavedApiKey(prev, next), false);
 });
+
+test('authenticationMode change counts as a credential destination change', () => {
+  const apiKeyDraft = {
+    provider: 'ollama',
+    api: 'openai-completions',
+    endpoint: 'http://127.0.0.1:11434/v1',
+    authenticationMode: 'API_KEY',
+  };
+  const anonymousDraft = {
+    ...apiKeyDraft,
+    authenticationMode: 'ANONYMOUS',
+  };
+  assert.equal(shouldClearUnsavedApiKey(apiKeyDraft, anonymousDraft), true);
+  assert.equal(shouldClearUnsavedApiKey(anonymousDraft, apiKeyDraft), true);
+  assert.notEqual(buildCredentialScopeKey(apiKeyDraft), buildCredentialScopeKey(anonymousDraft));
+
+  // Omitted authenticationMode defaults to API_KEY and matches case-insensitively.
+  assert.equal(
+    shouldClearUnsavedApiKey(
+      { provider: 'openai', api: 'openai-responses', endpoint: 'https://api.openai.com/v1' },
+      { provider: 'openai', api: 'openai-responses', endpoint: 'https://api.openai.com/v1', authenticationMode: 'api_key' },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldClearUnsavedApiKey(
+      { provider: 'openai', api: 'openai-responses', endpoint: 'https://api.openai.com/v1' },
+      { provider: 'openai', api: 'openai-responses', endpoint: 'https://api.openai.com/v1', authenticationMode: 'anonymous' },
+    ),
+    true,
+  );
+});

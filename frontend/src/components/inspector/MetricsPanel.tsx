@@ -8,6 +8,7 @@ import { Button, IconButton } from '../ui/Button';
 import { MetricValue } from './MetricValue';
 import { formatLatencyMs, LatencySparkline } from './LatencySparkline';
 import { formatBudgetCost } from '../../lib/runBudget';
+import { parseDecimalAmount } from '../../lib/wireDecoder';
 
 interface MetricsPanelProps {
   visible: boolean;
@@ -238,7 +239,7 @@ export function MetricsPanel({ visible }: MetricsPanelProps) {
                   tone={summary.unknownOutcomeRuns > 0 ? 'danger' : 'neutral'}
                 />
               )}
-              {typeof summary.totalEstimatedCost === 'number' && Number.isFinite(summary.totalEstimatedCost) && (
+              {parseDecimalAmount(summary.totalEstimatedCost) !== null && (
                 <MetricValue
                   label="累计预估费用"
                   value={formatBudgetCost(summary.totalEstimatedCost, summary.totalEstimatedCostCurrency)}

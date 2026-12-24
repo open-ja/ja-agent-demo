@@ -1,10 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.application;
 
-import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
-import io.github.kongweiguang.ja.agent.context.CompactionDetails;
-import io.github.kongweiguang.ja.agent.context.CompactionPayload;
-import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ApprovalMetricsView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ObservabilitySummary;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SubRunMetricsView;
@@ -21,7 +17,6 @@ import io.micrometer.core.instrument.distribution.HistogramSnapshot;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -178,70 +173,6 @@ public class DemoObservabilityService {
                     totalEstimatedCost == null ? "0.00" : totalEstimatedCost.toPlainString());
         } catch (RuntimeException error) {
             return unavailable(capturedAt);
-        }
-    }
-
-    /** Records a manual session compaction into the shared Ja Micrometer meters. */
-    public void recordManualCompaction(CompactionOutcome outcome, String trigger) {
-        if (outcome == null || !outcome.isApplied()) {
-            return;
-        }
-        boolean metricsEnabled = middleware == null || middleware.options().metricsEnabled();
-        if (!metricsEnabled) {
-            return;
-        }
-        try {
-            CompactionPayload payload = outcome.payload();
-            CompactionDetails details = payload.details();
-            String resolvedTrigger = details != null && details.trigger() != null
-                    ? details.trigger()
-                    : trigger;
-            String strategy = details == null ? null : details.strategy();
-            String normalizedTrigger = resolvedTrigger == null || resolvedTrigger.isBlank()
-                    ? "unknown"
-                    : resolvedTrigger.toLowerCase(Locale.ROOT);
-            String normalizedStrategy = strategy == null || strategy.isBlank()
-                    ? "unknown"
-                    : strategy.toLowerCase(Locale.ROOT);
-            Counter.builder(MicrometerAgentMetrics.COMPACTIONS_TOTAL)
-                    .tag("trigger", normalizedTrigger)
-                    .tag("strategy", normalizedStrategy)
-                    .tag("outcome", "applied")
-                    .register(meterRegistry)
-                    .increment();
-            long saved = Math.max(0L, payload.tokensBefore() - payload.tokensAfter());
-            if (saved > 0L) {
-                Counter.builder(MicrometerAgentMetrics.COMPACTIONS_TOKENS_SAVED)
-                        .tag("trigger", normalizedTrigger)
-                        .tag("strategy", normalizedStrategy)
-                        .register(meterRegistry)
-                        .increment(saved);
-            }
-            Timer.builder(MicrometerAgentMetrics.COMPACTIONS_DURATION)
-                    .tag("trigger", normalizedTrigger)
-                    .tag("strategy", normalizedStrategy)
-                    .register(meterRegistry)
-                    .record(Math.max(0L, outcome.duration().toMillis()), TimeUnit.MILLISECONDS);
-            Usage summaryUsage = outcome.summaryUsage();
-            if (summaryUsage != null) {
-                recordSummaryTokens(normalizedTrigger, normalizedStrategy, "input", summaryUsage.inputTokens());
-                recordSummaryTokens(normalizedTrigger, normalizedStrategy, "output", summaryUsage.outputTokens());
-                recordSummaryTokens(normalizedTrigger, normalizedStrategy, "total", summaryUsage.totalTokens());
-            }
-        } catch (RuntimeException ignored) {
-            // Observability must never fail a committed manual compaction.
-        }
-    }
-
-    /** Records one positive summary-generation token counter without mixing with turn billing. */
-    private void recordSummaryTokens(String trigger, String strategy, String kind, long value) {
-        if (value > 0L) {
-            Counter.builder(MicrometerAgentMetrics.COMPACTIONS_SUMMARY_TOKENS)
-                    .tag("trigger", trigger)
-                    .tag("strategy", strategy)
-                    .tag("kind", kind)
-                    .register(meterRegistry)
-                    .increment(value);
         }
     }
 

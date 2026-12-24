@@ -30,9 +30,6 @@ public final class DemoRunStateProjector {
         if (state == RunState.OUTCOME_UNKNOWN) {
             return RunState.OUTCOME_UNKNOWN.name();
         }
-        if (stored.isCancelRequested()) {
-            return RunState.CANCEL_REQUESTED.name();
-        }
-        return state.name();
+        return stored.effectiveState().name();
     }
 }

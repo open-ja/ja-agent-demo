@@ -45,6 +45,7 @@ import {
   computeUsedStagedAttachments,
   getPendingSubmission,
   initialDraftTexts,
+  isAdmissionBannerVisible,
   isAdmissionOwner,
   readPendingAdmissionRecoveries,
   readPendingSubmissions,
@@ -52,7 +53,6 @@ import {
   selectSubmissionFiles,
   setPendingSubmission as setPendingSubmissionSlot,
   settleableAttachmentIds,
-  shouldClearPendingOnDismiss,
   shouldSettleDraftText,
   writePendingAdmissionRecoveries,
 } from './submissionOwnership.ts';
@@ -69,8 +69,10 @@ export interface StudioSubmitOptions {
   outputMode?: OutputMode;
   outputContractId?: string | null;
   outputStrategy?: string;
-  /** `'shortcut'` never consumes composer attachments, drafts, or output contract selections. */
+  /** `'shortcut'` never consumes composer attachments, drafts, or output contract selections unless explicitly opted in. */
   source?: SubmissionSource;
+  /** Opt-in flag allowing the Welcome multimodal shortcut to consume staged composer attachments on accept. */
+  consumeStagedAttachments?: boolean;
 }
 
 interface UseRunAdmissionParams {
@@ -129,6 +131,9 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     initialRecoveriesRef.current,
   );
   const pendingAdmissionRecoveriesRef = useRef<Record<string, PendingAdmissionRecovery>>(pendingAdmissionRecoveries);
+  /** Tracks dismissed banner `operationKey` per session independently of durable pending ownership. */
+  const [dismissedBannerKeys, setDismissedBannerKeys] = useState<Record<string, string>>({});
+  const dismissedBannerKeysRef = useRef<Record<string, string>>(dismissedBannerKeys);
   const [sessionDraftTexts, setSessionDraftTexts] = useState<Record<string, string>>(
     () => initialDraftTexts(initialPendingRef.current!, draftStorageKey),
   );
@@ -173,6 +178,20 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     pendingAdmissionRecoveriesRef.current = next;
     setPendingAdmissionRecoveries(next);
     writePendingAdmissionRecoveries(next);
+  }
+
+  function clearDismissedBanner(sessionId: string): void {
+    if (!(sessionId in dismissedBannerKeysRef.current)) return;
+    const next = { ...dismissedBannerKeysRef.current };
+    delete next[sessionId];
+    dismissedBannerKeysRef.current = next;
+    setDismissedBannerKeys(next);
+  }
+
+  function markBannerDismissed(sessionId: string, operationKey: string): void {
+    const next = { ...dismissedBannerKeysRef.current, [sessionId]: operationKey };
+    dismissedBannerKeysRef.current = next;
+    setDismissedBannerKeys(next);
   }
 
   function bumpTitleRevision(sessionId: string): number {
@@ -321,17 +340,20 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     submittedAttachmentIds: string[],
     submittedRevision: number,
     expectedOperationKey?: string,
+    consumeStagedAttachments = false,
   ): void {
     const currentPending = getPendingSubmission(pendingSubmitsRef.current, sessionId, source);
     const currentRecovery = pendingAdmissionRecoveriesRef.current[sessionId];
     if (expectedOperationKey && !isAdmissionOwner(currentRecovery, currentPending, expectedOperationKey)) {
       return;
     }
+    const effectiveConsumeStaged = consumeStagedAttachments || Boolean(currentPending?.consumeStagedAttachments);
     if (!expectedOperationKey || currentPending?.operationKey === expectedOperationKey) {
       setPendingSubmission(sessionId, source, null);
     }
     if (!expectedOperationKey || currentRecovery?.operationKey === expectedOperationKey) {
       setAdmissionRecovery(sessionId, null);
+      clearDismissedBanner(sessionId);
     }
     setDrafts((current) => {
       if (!(sessionId in current)) return current;
@@ -339,7 +361,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       delete next[sessionId];
       return next;
     });
-    const removableIds = settleableAttachmentIds(source, submittedAttachmentIds);
+    const removableIds = settleableAttachmentIds(source, submittedAttachmentIds, effectiveConsumeStaged);
     if (removableIds.length > 0) {
       paramsRef.current.attachmentsController.removeAttachmentsByIds(sessionId, removableIds);
     }
@@ -393,6 +415,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       ...(options.fingerprint !== undefined ? { fingerprint: options.fingerprint } : {}),
       ...(options.contractId !== undefined ? { contractId: options.contractId } : {}),
     };
+    clearDismissedBanner(sessionId);
     setAdmissionRecovery(sessionId, {
       sessionId,
       operationKey,
@@ -538,21 +561,16 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     }
   }
 
-  /** Explicitly clears an unresolved admission-recovery marker when the user chooses to move on. */
+  /**
+   * Hides the uncertain-admission notice banner while preserving durable `operationKey` ownership
+   * so an identical retry reuses the original key until reconciled, rejected, or abandoned.
+   */
   function dismissPendingAdmission(sessionIdParam?: string): void {
     const sessionId = sessionIdParam ?? paramsRef.current.selectedSessionIdRef.current;
     if (!sessionId) return;
     const recovery = pendingAdmissionRecoveriesRef.current[sessionId];
-    if (
-      recovery
-      && shouldClearPendingOnDismiss(
-        recovery,
-        getPendingSubmission(pendingSubmitsRef.current, sessionId, recovery.source),
-      )
-    ) {
-      setPendingSubmission(sessionId, recovery.source, null);
-    }
-    setAdmissionRecovery(sessionId, null);
+    if (!recovery) return;
+    markBannerDismissed(sessionId, recovery.operationKey);
   }
 
   async function submit(text: string, mode: ComposerMode = 'steer', options: StudioSubmitOptions = {}): Promise<boolean> {
@@ -771,7 +789,13 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         return false;
       }
 
-      const usedStagedAttachments = computeUsedStagedAttachments(source, options.files, staged.map((item) => item.file));
+      const consumeStaged = Boolean(options.consumeStagedAttachments);
+      const usedStagedAttachments = computeUsedStagedAttachments(
+        source,
+        options.files,
+        staged.map((item) => item.file),
+        consumeStaged,
+      );
       const submittedAttachmentIds = usedStagedAttachments ? staged.map((item) => item.id) : [];
 
       const existingPending = getPendingSubmission(pendingSubmitsRef.current, effectiveTarget, source);
@@ -788,6 +812,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         submittedRevision,
         contractId,
         source,
+        ...(consumeStaged ? { consumeStagedAttachments: true } : {}),
       });
 
       const optimistic: ChatMessage = {
@@ -830,7 +855,14 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         }), effectiveTarget, operationKey);
         if (drillEnabled) setDrillForSession(effectiveTarget, false);
 
-        settleAcceptedSubmission(effectiveTarget, source, submittedAttachmentIds, submittedRevision);
+        settleAcceptedSubmission(
+          effectiveTarget,
+          source,
+          submittedAttachmentIds,
+          submittedRevision,
+          undefined,
+          consumeStaged,
+        );
 
         // Adopt through the SINGLE shared dispatcher (P1 #4): handles ACCEPTED, RUNNING,
         // CANCEL_REQUESTED, SUSPENDED, OUTCOME_UNKNOWN, COMPLETED, FAILED, CANCELLED uniformly!
@@ -860,6 +892,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
         if (!requiresAdmissionRecovery) {
           setPendingSubmission(effectiveTarget, source, null);
           setAdmissionRecovery(effectiveTarget, null);
+          clearDismissedBanner(effectiveTarget);
           rollbackOptimisticTitle();
           p.notifyError(error);
           return false;
@@ -899,6 +932,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     if (Object.keys(nextPending).length > 0) sessionStorageSet(PENDING_SUBMISSIONS_KEY, JSON.stringify(nextPending));
     else sessionStorageRemove(PENDING_SUBMISSIONS_KEY);
     setAdmissionRecovery(sessionId, null);
+    clearDismissedBanner(sessionId);
 
     const nextOutput = removeSessionOutputSelection(sessionOutputSelectionsRef.current, sessionId);
     if (nextOutput !== sessionOutputSelectionsRef.current) {
@@ -933,8 +967,14 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
   const selectedProfileKey = draftStorageKey(params.selectedSessionId);
   const selectedProfileId = sessionProfiles[selectedProfileKey] ?? null;
   const drillOutcomeUnknown = params.configMode !== 'live' && Boolean(drillBySession[selectedProfileKey]);
-  const pendingAdmissionRecovery = params.selectedSessionId
+  const rawPendingAdmissionRecovery = params.selectedSessionId
     ? (pendingAdmissionRecoveries[params.selectedSessionId] ?? null)
+    : null;
+  const dismissedKey = params.selectedSessionId
+    ? (dismissedBannerKeys[params.selectedSessionId] ?? null)
+    : null;
+  const pendingAdmissionRecovery = isAdmissionBannerVisible(rawPendingAdmissionRecovery, dismissedKey)
+    ? rawPendingAdmissionRecovery
     : null;
   const pendingDraft = params.selectedSessionId
     ? getPendingSubmission(pendingSubmits, params.selectedSessionId, 'composer')?.text ?? null

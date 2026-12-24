@@ -76,6 +76,7 @@ public final class DemoApiModels {
             String systemPrompt,
             String toolExecutionMode,
             int maxTurns,
+            String authenticationMode,
             ModelCapabilitiesView modelCapabilities,
             boolean autoCompactEnabled,
             int contextWindowTokens,
@@ -102,6 +103,7 @@ public final class DemoApiModels {
             @Size(max = 4_096)
             @JsonProperty(access = JsonProperty.Access.WRITE_ONLY) String apiKey,
             Boolean clearApiKey,
+            @Size(max = 32) String authenticationMode,
             Boolean autoCompactEnabled,
             @Min(1) Integer contextWindowTokens,
             @Min(0) Integer outputReserveTokens,
@@ -118,8 +120,18 @@ public final class DemoApiModels {
                     + ", provider=" + provider
                     + ", api=" + api
                     + ", model=" + model
+                    + ", authenticationMode=" + authenticationMode
                     + ", apiKey=<redacted>)";
         }
+    }
+
+    /** Side-effect-free route preview and validation response. */
+    public record ConfigValidateResponse(
+            boolean valid,
+            String resolvedEndpoint,
+            String normalizedOrigin,
+            String authenticationMode,
+            String error) {
     }
 
     /** Connection-probe outcome. */

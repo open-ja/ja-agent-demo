@@ -5,12 +5,14 @@ import {
   computeUsedStagedAttachments,
   getPendingSubmission,
   initialDraftTexts,
+  isAdmissionBannerVisible,
   parsePendingSlotKey,
   pendingSlotKey,
   readPendingSubmissions,
   selectSubmissionFiles,
   setPendingSubmission,
   settleableAttachmentIds,
+  shouldClearPendingOnDismiss,
   shouldSettleDraftText,
 } from '../submissionOwnership.ts';
 import type { PendingSubmissions } from '../submissionOwnership.ts';
@@ -221,4 +223,33 @@ test('P1-04: readPendingSubmissions returns empty object when storage is unavail
   // In Node test env, sessionStorage is undefined — sessionStorageGet returns null.
   const result = readPendingSubmissions();
   assert.deepEqual(result, {});
+});
+
+test('Codex P1-05: dismissing admission banner hides only that operationKey while preserving pending ownership', () => {
+  const recovery = {
+    sessionId: 'sess-1',
+    operationKey: 'op-uncertain-1',
+    text: 'retry me',
+    source: 'composer' as const,
+    errorMessage: 'timeout',
+    lastCheckedAt: null,
+    status: 'NOT_FOUND_UNCERTAIN' as const,
+  };
+  const pending = {
+    operationKey: 'op-uncertain-1',
+    text: 'retry me',
+    source: 'composer' as const,
+  };
+  assert.equal(isAdmissionBannerVisible(recovery, null), true);
+  assert.equal(isAdmissionBannerVisible(recovery, 'op-uncertain-1'), false);
+  assert.equal(isAdmissionBannerVisible(recovery, 'op-other-2'), true);
+  assert.equal(isAdmissionBannerVisible(null, null), false);
+  assert.equal(shouldClearPendingOnDismiss(recovery, pending), false);
+});
+
+test('FE P1-5: shortcut opts into consumeStagedAttachments without clearing unsent draft text', () => {
+  const staged = [fakeFileA, fakeFileB];
+  assert.equal(computeUsedStagedAttachments('shortcut', staged, staged, true), true);
+  assert.deepEqual(settleableAttachmentIds('shortcut', ['att-1', 'att-2'], true), ['att-1', 'att-2']);
+  assert.equal(shouldSettleDraftText('shortcut', true), false);
 });

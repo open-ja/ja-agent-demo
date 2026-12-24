@@ -42,8 +42,11 @@ function childStateMeta(state: string): ChildStateMeta {
   if (normalized === 'CANCEL_REQUESTED') {
     return { kind: 'cancel_requested', label: '正在取消…', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: true };
   }
-  if (normalized === 'SUSPENDED' || normalized === 'PENDING_APPROVAL' || normalized === 'WAITING') {
+  if (normalized === 'PENDING_APPROVAL') {
     return { kind: 'waiting', label: '等待审批', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: true };
+  }
+  if (normalized === 'SUSPENDED' || normalized === 'WAITING') {
+    return { kind: 'waiting', label: '等待人工处理', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: true };
   }
   if (normalized === 'COMPLETED' || normalized === 'SUCCEEDED' || normalized === 'SUCCESS') {
     return { kind: 'completed', label: '已完成', badgeClassName: 'bg-success/10 text-success', dotClassName: 'bg-success', pulse: false };
@@ -207,13 +210,13 @@ export function ChildRunCard({ child, onOpenSession, onOpenChildSession, onCance
               {!isTerminal && onCancel && (
                 <Button
                   type="button"
-                  size="sm"
+                  size="xs"
                   variant={isCancelRequested ? 'secondary' : 'danger'}
                   loading={cancelPending}
                   disabled={cancelPending}
                   onClick={() => void handleCancel()}
                   title={isCancelRequested ? '取消请求已提交，等待安全收口' : '取消子任务'}
-                  className="h-7 min-w-[92px] px-2.5 text-[11px]"
+                  className="min-w-[92px]"
                 >
                   {!cancelPending && <Square className="h-3 w-3" aria-hidden="true" />}
                   {isCancelRequested ? '正在取消…' : '取消子任务'}
@@ -221,26 +224,25 @@ export function ChildRunCard({ child, onOpenSession, onOpenChildSession, onCance
               )}
               <Button
                 type="button"
-                size="sm"
+                size="xs"
                 variant="soft"
                 onClick={() => {
                   if (onOpenChildSession) onOpenChildSession(child);
                   else onOpenSession?.(child.childSessionId);
                 }}
                 disabled={!onOpenChildSession && !onOpenSession}
-                className="h-7 px-2.5 text-[11px]"
               >
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                 查看独立会话
               </Button>
               <Button
                 type="button"
-                size="sm"
+                size="xs"
                 variant="ghost"
                 onClick={() => void handleCopy()}
                 disabled={!copyPayload}
                 title={copyPayload ? '复制子任务结果' : '暂无可复制的结果'}
-                className={cn('h-7 px-2.5 text-[11px]', copyState === 'copied' && 'text-success', copyState === 'error' && 'text-danger')}
+                className={cn(copyState === 'copied' && 'text-success', copyState === 'error' && 'text-danger')}
               >
                 {copyState === 'copied' ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : copyState === 'error' ? <CircleAlert className="h-3.5 w-3.5" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
                 {copyState === 'copied' ? '已复制' : copyState === 'error' ? '复制失败' : '复制结果'}

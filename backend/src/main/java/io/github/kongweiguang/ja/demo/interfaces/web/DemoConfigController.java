@@ -11,6 +11,7 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CapabilitiesR
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigTestResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigUpdateRequest;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigValidateResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillDetailResponse;
 import io.github.kongweiguang.ja.agent.skills.SkillDocument;
 import jakarta.validation.Valid;
@@ -49,7 +50,27 @@ public class DemoConfigController {
     /** Applies a validated partial configuration change and hot-swaps the runtime generation. */
     @PutMapping("/config")
     public ConfigResponse updateConfig(@Valid @RequestBody ConfigUpdateRequest request) {
-        RuntimeConfigUpdate update = new RuntimeConfigUpdate(
+        DemoRuntimeManager.RuntimeSnapshot snapshot =
+                manager.updateConfigSnapshot(toConfigUpdate(request));
+        return toConfigResponse(snapshot);
+    }
+
+    /** Previews and validates a route change without mutating state or retaining secrets. */
+    @PostMapping("/config/validate")
+    public ConfigValidateResponse validateConfig(@Valid @RequestBody ConfigUpdateRequest request) {
+        DemoRuntimeManager.ConfigPreview preview = manager.validateConfig(toConfigUpdate(request));
+        String safeError = preview.error() == null ? null : SafeText.clean(preview.error(), 300);
+        return new ConfigValidateResponse(
+                preview.valid(),
+                preview.resolvedEndpoint(),
+                preview.normalizedOrigin(),
+                preview.authenticationMode(),
+                safeError);
+    }
+
+    /** Converts a REST config payload into the application-layer partial update record. */
+    private static RuntimeConfigUpdate toConfigUpdate(ConfigUpdateRequest request) {
+        return new RuntimeConfigUpdate(
                 request.mode(),
                 request.provider(),
                 request.api(),
@@ -61,6 +82,7 @@ public class DemoConfigController {
                 request.maxTurns(),
                 request.apiKey(),
                 request.clearApiKey(),
+                request.authenticationMode(),
                 request.autoCompactEnabled(),
                 request.contextWindowTokens(),
                 request.outputReserveTokens(),
@@ -70,8 +92,6 @@ public class DemoConfigController {
                 request.summaryMode(),
                 request.observationPruningEnabled(),
                 request.overflowRecoveryEnabled());
-        DemoRuntimeManager.RuntimeSnapshot snapshot = manager.updateConfigSnapshot(update);
-        return toConfigResponse(snapshot);
     }
 
     /** Projects one immutable generation snapshot so config, credentials, and capabilities agree. */

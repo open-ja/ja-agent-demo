@@ -79,18 +79,15 @@ public class DemoRunV1Controller {
     private final DemoRuntimeManager manager;
     private final AgentSseBridge sseBridge;
     private final DemoOperatorPrincipalResolver principalResolver;
-    private final DemoStreamEpochResolver epochResolver;
 
     /** Creates the controller around the shared runtime, SSE bridge, and principal resolver. */
     public DemoRunV1Controller(
             DemoRuntimeManager manager,
             AgentSseBridge sseBridge,
-            DemoOperatorPrincipalResolver principalResolver,
-            DemoStreamEpochResolver epochResolver) {
+            DemoOperatorPrincipalResolver principalResolver) {
         this.manager = manager;
         this.sseBridge = sseBridge;
         this.principalResolver = principalResolver;
-        this.epochResolver = epochResolver;
     }
 
     /** Lists server-registered run profiles and their budget/tool ceilings. */
@@ -149,7 +146,7 @@ public class DemoRunV1Controller {
         DemoOperatorContext operator = principalResolver.resolve(request);
         StoredRun stored = manager.requireRun(sid, rid, operator);
         DeliveryCursor cursor = resolveCursor(lastEventId, afterCursor);
-        response.setHeader(STREAM_EPOCH_HEADER, epochResolver.epoch());
+        response.setHeader(STREAM_EPOCH_HEADER, streamEpoch());
         return sseBridge.bridge(stored.key(), cursor, SSE_TIMEOUT);
     }
 
@@ -212,7 +209,7 @@ public class DemoRunV1Controller {
                 batch.state().name(),
                 result.item().state().name(),
                 result.becameReady(),
-                epochResolver.epochFor(rid),
+                streamEpoch(),
                 DemoViewMapper.suspensionBatch(batch)));
     }
 
@@ -383,8 +380,8 @@ public class DemoRunV1Controller {
                 run.sessionId(),
                 run.runId(),
                 result.state(),
-                epochResolver.epochFor(run.runId()),
-                manager.lastCursor(run.key()),
+                streamEpoch(),
+                DeliveryCursor.START.journalCursor(),
                 result.operationKey(),
                 run.profile().profileId()));
     }
@@ -402,7 +399,7 @@ public class DemoRunV1Controller {
                 manager.contextUsageSnapshot(sessionId, operator);
         return DemoViewMapper.runSnapshotWithProjections(
                 stored,
-                epochResolver.epochFor(runId),
+                streamEpoch(),
                 manager.lastCursor(stored.key()),
                 suspension,
                 children,
@@ -418,24 +415,17 @@ public class DemoRunV1Controller {
                 outputMeta);
     }
 
+    /** Returns the authoritative process-wide live stream epoch from {@link AgentSseBridge}. */
+    private String streamEpoch() {
+        return String.valueOf(sseBridge.streamEpoch());
+    }
+
     private static DeliveryCursor resolveCursor(String lastEventId, String afterCursor) {
         if (lastEventId != null && !lastEventId.isBlank()) {
             return EventDelivery.parseCursor(lastEventId);
         }
         if (afterCursor != null && !afterCursor.isBlank()) {
-            String trimmed = afterCursor.strip();
-            if (trimmed.indexOf(':') >= 0) {
-                return EventDelivery.parseCursor(trimmed);
-            }
-            try {
-                long parsed = Long.parseLong(trimmed);
-                if (parsed < 0L) {
-                    throw JaException.invalidArgument("afterCursor must be non-negative");
-                }
-                return new DeliveryCursor(parsed, 0L, 0L);
-            } catch (NumberFormatException error) {
-                throw JaException.invalidArgument("afterCursor must be a valid cursor or non-negative integer");
-            }
+            return EventDelivery.parseCursor(afterCursor.strip());
         }
         return DeliveryCursor.START;
     }

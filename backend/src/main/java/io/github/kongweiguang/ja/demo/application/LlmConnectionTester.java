@@ -71,7 +71,8 @@ public class LlmConnectionTester {
         if (configuredTimeout == null || configuredTimeout.isZero() || configuredTimeout.isNegative()) {
             throw new IllegalArgumentException("ja.demo.connection-test-timeout must be positive");
         }
-        ModelRef model = RuntimeRouteFactory.modelRef(config, properties);
+        ResolvedRoute route = RuntimeRouteFactory.resolveRoute(config);
+        ModelRef model = RuntimeRouteFactory.modelRef(route, properties);
         CompletionRequest request = CompletionRequest.builder()
                 .model(model)
                 .systemPrompt("Connectivity probe only. Reply with exactly OK.")

@@ -12,6 +12,8 @@ import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
@@ -26,6 +28,7 @@ import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
 import io.github.kongweiguang.ja.agent.skills.SkillCatalog;
 import io.github.kongweiguang.ja.agent.skills.SkillsExtension;
 import io.github.kongweiguang.ja.agent.skills.source.ClasspathSkillSource;
+import io.github.kongweiguang.ja.agent.spring.actuator.JaAgentHealthIndicator;
 import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaToolBeanScanner;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
 import io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentSchema;
@@ -151,7 +154,6 @@ public class DemoConfiguration {
     @Bean(destroyMethod = "close")
     public DemoRuntimeManager demoRuntimeManager(
             AgentStore agentStore,
-            DataSource dataSource,
             LiveEventChannel liveEventChannel,
             EventDelivery eventDelivery,
             HttpTransport httpTransport,
@@ -171,10 +173,11 @@ public class DemoConfiguration {
             McpExtension mcpExtension,
             DemoBackendTools backendTools,
             DemoRefundLedger refundLedger,
-            AuditMiddleware auditMiddleware) {
+            AuditMiddleware auditMiddleware,
+            ObjectProvider<OperationalMetrics> operationalMetrics,
+            ObjectProvider<ExecutionTraceBridge> traceBridge) {
         return new DemoRuntimeManager(
                 agentStore,
-                dataSource,
                 liveEventChannel,
                 eventDelivery,
                 httpTransport,
@@ -194,12 +197,28 @@ public class DemoConfiguration {
                 mcpExtension,
                 backendTools,
                 refundLedger,
-                auditMiddleware);
+                auditMiddleware,
+                operationalMetrics,
+                traceBridge);
     }
 
     /** Exposes the startup generation without letting the Starter build a competing runtime. */
     @Bean(destroyMethod = "")
     public AgentRuntime agentRuntime(DemoRuntimeManager manager) {
         return manager.currentRuntime();
+    }
+
+    /**
+     * Tracks the live hot-swappable runtime via supplier so {@code /actuator/health} remains UP
+     * after configuration swaps close the startup generation.
+     */
+    @Bean
+    public JaAgentHealthIndicator jaAgentHealthIndicator(
+            DemoRuntimeManager manager, DataSource dataSource) {
+        return new JaAgentHealthIndicator(
+                manager::currentRuntime,
+                JaAgentProperties.StoreType.JDBC.name(),
+                manager.currentRuntime().autoRecovery(),
+                dataSource);
     }
 }

@@ -67,6 +67,7 @@ test('deriveRunInteractionState maps INPUT, APPROVAL, CHILD_WAIT, and OUTCOME_UN
 
   const unknownState = deriveRunInteractionState({
     suspendedRunId: 'run-1',
+    runState: 'OUTCOME_UNKNOWN',
     unknownOutcomes: [SAMPLE_OUTCOME],
     suspension: makeBatch([{
       itemId: 'a1', callIndex: 0, kind: 'APPROVAL', state: 'PENDING',
@@ -78,6 +79,8 @@ test('deriveRunInteractionState maps INPUT, APPROVAL, CHILD_WAIT, and OUTCOME_UN
   assert.equal(unknownState.sidebarLabel, '待核对');
   assert.equal(unknownState.composerBanner, '请先核对工具执行结果，避免重复操作');
   assert.equal(unknownState.tone, 'danger');
+  assert.equal(unknownState.hasPendingOutcomeWarning, false);
+  assert.equal(unknownState.pendingOutcomeCount, 0);
 });
 
 test('deriveRunInteractionState labels mixed suspension batches cleanly', () => {
@@ -168,4 +171,40 @@ test('CANCEL_REQUESTED displays non-terminal pending cancel state and transition
   assert.equal(cancelled.blocksComposer, false);
   assert.equal(cancelled.headerLabel, '已取消');
   assert.equal(isSubscribableRunState('CANCELLED'), false);
+});
+
+test('Codex P2-14: unknownOutcomes during RUNNING or CANCEL_REQUESTED emit warning without awaiting_reconciliation', () => {
+  const running = deriveRunInteractionState({
+    activeRunId: 'run-1',
+    runState: 'RUNNING',
+    isRunning: true,
+    unknownOutcomes: [SAMPLE_OUTCOME],
+  });
+  assert.equal(running.kind, 'running');
+  assert.equal(running.isBlocked, false);
+  assert.equal(running.canCancel, true);
+  assert.equal(running.hasPendingOutcomeWarning, true);
+  assert.equal(running.pendingOutcomeCount, 1);
+
+  const cancelling = deriveRunInteractionState({
+    activeRunId: 'run-1',
+    runState: 'CANCEL_REQUESTED',
+    isRunning: true,
+    unknownOutcomes: [SAMPLE_OUTCOME, { ...SAMPLE_OUTCOME, intentId: 'intent-2' }],
+  });
+  assert.equal(cancelling.kind, 'cancel_requested');
+  assert.equal(cancelling.isBlocked, false);
+  assert.equal(cancelling.hasPendingOutcomeWarning, true);
+  assert.equal(cancelling.pendingOutcomeCount, 2);
+
+  const authoritative = deriveRunInteractionState({
+    activeRunId: 'run-1',
+    runState: 'OUTCOME_UNKNOWN',
+    unknownOutcomes: [SAMPLE_OUTCOME],
+  });
+  assert.equal(authoritative.kind, 'awaiting_reconciliation');
+  assert.equal(authoritative.isBlocked, true);
+  assert.equal(authoritative.canCancel, false);
+  assert.equal(authoritative.hasPendingOutcomeWarning, false);
+  assert.equal(authoritative.pendingOutcomeCount, 0);
 });

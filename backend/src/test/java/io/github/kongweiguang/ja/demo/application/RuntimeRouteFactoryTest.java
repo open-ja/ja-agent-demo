@@ -590,6 +590,27 @@ class RuntimeRouteFactoryTest {
                 .endpoint().toString())
                 .isEqualTo("https://generativelanguage.googleapis.com/v1beta/models/"
                         + "gemini-2.5-flash:streamGenerateContent?alt=sse");
+
+        // Gemini {model} and {modelId} templates resolve once and keep official origin + multimodal caps.
+        for (String placeholder : new String[] {"{model}", "{modelId}"}) {
+            RuntimeConfig geminiTemplate = live(
+                    "google",
+                    ModelApi.GOOGLE_GEMINI,
+                    "gemini-2.5-flash",
+                    "https://generativelanguage.googleapis.com/v1beta/models/"
+                            + placeholder + ":streamGenerateContent?alt=sse");
+            ResolvedRoute resolved = RuntimeRouteFactory.resolveRoute(geminiTemplate);
+            assertThat(resolved.normalizedOrigin())
+                    .isEqualTo("https://generativelanguage.googleapis.com:443");
+            ModelRef geminiRef = RuntimeRouteFactory.modelRef(resolved, null);
+            assertThat(geminiRef.endpoint().toString())
+                    .isEqualTo("https://generativelanguage.googleapis.com/v1beta/models/"
+                            + "gemini-2.5-flash:streamGenerateContent?alt=sse");
+            assertThat(geminiRef.capabilities().nativeJsonSchema()).isTrue();
+            assertThat(geminiRef.capabilities().inputModalities())
+                    .contains(MediaModality.TEXT, MediaModality.IMAGE, MediaModality.PDF,
+                            MediaModality.TEXT_DOCUMENT);
+        }
         assertThat(RuntimeRouteFactory.modelRef(live(
                 "custom-provider",
                 ModelApi.OPENAI_COMPLETIONS,

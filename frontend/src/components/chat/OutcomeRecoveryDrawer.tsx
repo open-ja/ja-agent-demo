@@ -14,6 +14,7 @@ import type { OutcomeRecoveryDraft } from '../../lib/outcomeRecovery.ts';
 import { formatMoneyExact } from '../../lib/moneyFormat.ts';
 import { cn, copyText, createOperationKey, prettyValue } from '../../lib/utils';
 import { Button, IconButton } from '../ui/Button';
+import { useFocusTrap } from '../ui/useFocusTrap';
 import { useOverlay } from '../ui/useOverlay';
 
 export interface OutcomeRecoveryDrawerProps {
@@ -24,7 +25,6 @@ export interface OutcomeRecoveryDrawerProps {
 
 const MAX_REASON_LENGTH = 500;
 const MAX_CONFIRMED_RESULT_LENGTH = 4000;
-const focusableSelector = 'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
  * Slide-over reconciliation drawer for Ja 1.0.0 `OUTCOME_UNKNOWN` tool executions.
@@ -49,10 +49,11 @@ export function OutcomeRecoveryDrawer({ outcome, onClose, onResolve }: OutcomeRe
   const titleId = useId();
   onCloseRef.current = onClose;
 
-  useOverlay(Boolean(outcome), () => onCloseRef.current(), {
+  const overlayId = useOverlay(Boolean(outcome), () => onCloseRef.current(), {
     canDismiss: !submitting,
     capture: true,
   });
+  useFocusTrap(Boolean(outcome), panelRef, overlayId);
 
   useEffect(() => () => {
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -74,38 +75,13 @@ export function OutcomeRecoveryDrawer({ outcome, onClose, onResolve }: OutcomeRe
     }
   }, [outcome]);
 
-  // Focus trap + focus restoration matching Modal.tsx.
+  // Lock background scroll while the reconciliation drawer is open.
   useEffect(() => {
     if (!outcome) return;
-    const previousFocus = document.activeElement as HTMLElement | null;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    const panel = panelRef.current;
-    const focusTimer = window.setTimeout(() => {
-      const first = panel?.querySelector<HTMLElement>(focusableSelector);
-      (first ?? panel)?.focus();
-    }, 0);
-
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Tab' || !panel) return;
-      const focusable = Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector));
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
     return () => {
-      window.clearTimeout(focusTimer);
-      document.removeEventListener('keydown', onKeyDown, true);
       document.body.style.overflow = previousOverflow;
-      previousFocus?.focus();
     };
   }, [Boolean(outcome)]);
 
@@ -193,8 +169,11 @@ export function OutcomeRecoveryDrawer({ outcome, onClose, onResolve }: OutcomeRe
         setConfirming(false);
         // Preserve user's chosen disposition, reason, and confirmedResultText across 409 resync.
         setDraft((current) => applyOutcomeConflict(current, result.message));
-      } else if (result.message) {
-        setError(result.message);
+      } else {
+        setConfirming(false);
+        if (result.message) {
+          setError(result.message);
+        }
       }
     } finally {
       setSubmitting(false);

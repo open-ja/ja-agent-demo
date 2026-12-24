@@ -24,6 +24,8 @@ export interface PendingSubmission {
   contractId?: string | null;
   /** P1-04: shortcut submissions never settle the composer's draft/attachments. */
   source?: SubmissionSource;
+  /** Opt-in flag allowing a multimodal shortcut card to consume staged composer attachments on accept. */
+  consumeStagedAttachments?: boolean;
 }
 
 /**
@@ -70,6 +72,7 @@ export function readPendingSubmissions(): PendingSubmissions {
         submittedRevision?: unknown;
         contractId?: unknown;
         source?: unknown;
+        consumeStagedAttachments?: unknown;
       };
       if (typeof candidate.operationKey === 'string' && candidate.operationKey && typeof candidate.text === 'string') {
         next[slotKey] = {
@@ -86,6 +89,7 @@ export function readPendingSubmissions(): PendingSubmissions {
             ? { contractId: candidate.contractId }
             : {}),
           ...(candidate.source === 'shortcut' ? { source: 'shortcut' as const } : { source: 'composer' as const }),
+          ...(candidate.consumeStagedAttachments === true ? { consumeStagedAttachments: true } : {}),
         };
       }
     }
@@ -329,10 +333,14 @@ export function shouldSettleDraftText(source: SubmissionSource, revisionMatches:
 
 /**
  * P1-04: decides which staged attachment IDs a submission acceptance may remove.
- * Shortcuts never remove the composer's staged attachments.
+ * Shortcuts only remove staged attachments when explicitly opted in (`consumeStagedAttachments`).
  */
-export function settleableAttachmentIds(source: SubmissionSource, submittedIds: string[]): string[] {
-  if (source === 'shortcut') return [];
+export function settleableAttachmentIds(
+  source: SubmissionSource,
+  submittedIds: string[],
+  consumeStagedAttachments = false,
+): string[] {
+  if (source === 'shortcut' && !consumeStagedAttachments) return [];
   return submittedIds;
 }
 
@@ -357,26 +365,41 @@ export function isAdmissionOwner(
 }
 
 /**
- * Guards `dismissPendingAdmission` so dismissing a recovery banner only clears the matching
- * pending submission slot and never drops a newer operation that replaced it.
+ * Decides whether the admission recovery banner should remain visible for a session.
+ * Dismissing the banner hides it for that specific `operationKey` without discarding durable
+ * `pendingSubmission` / recovery ownership so identical retries reuse the original key.
+ */
+export function isAdmissionBannerVisible(
+  recovery: PendingAdmissionRecovery | null | undefined,
+  dismissedOperationKey: string | null | undefined,
+): boolean {
+  if (!recovery) return false;
+  return dismissedOperationKey !== recovery.operationKey;
+}
+
+/**
+ * Dismissing the uncertain-admission notice must NEVER drop durable `operationKey` ownership;
+ * clearing happens strictly on reconciliation, definitive rejection, or explicit abandon.
  */
 export function shouldClearPendingOnDismiss(
-  recovery: PendingAdmissionRecovery | null | undefined,
-  currentPending: PendingSubmission | null | undefined,
+  _recovery: PendingAdmissionRecovery | null | undefined,
+  _currentPending: PendingSubmission | null | undefined,
 ): boolean {
-  return Boolean(recovery && currentPending && currentPending.operationKey === recovery.operationKey);
+  return false;
 }
 
 /**
  * P1-04: computes whether the composer's staged attachments were actually consumed by this
- * submission. Shortcuts never claim staged attachments even when explicit files match.
+ * submission. Shortcuts only claim staged attachments when explicitly opted in via
+ * `consumeStagedAttachments`.
  */
 export function computeUsedStagedAttachments(
   source: SubmissionSource,
   explicitFiles: File[] | undefined,
   stagedFiles: File[],
+  consumeStagedAttachments = false,
 ): boolean {
-  if (source === 'shortcut') return false;
+  if (source === 'shortcut' && !consumeStagedAttachments) return false;
   return explicitFiles === undefined
     || (stagedFiles.length > 0
       && explicitFiles.length === stagedFiles.length

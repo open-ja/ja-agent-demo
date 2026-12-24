@@ -14,14 +14,17 @@
   --subtle: 245 244 240;
   --ink: 27 28 33;
   --muted: 96 99 108;
-  --faint: 110 113 122;
+  --faint: 92 95 104;
   --line: 226 224 217;
   --accent: 79 70 229;
   --accent-hover: 67 56 202;
+  --accent-solid: 79 70 229;
+  --accent-solid-hover: 67 56 202;
+  --on-accent-solid: 255 255 255;
   --cyan: 6 148 162;
   --success: 21 128 61;
   --danger: 220 38 38;
-  --warning: 180 83 9;
+  --warning: 133 77 14;
 }
 
 .dark {
@@ -35,6 +38,9 @@
   --line: 52 54 61;
   --accent: 129 140 248;
   --accent-hover: 165 180 252;
+  --accent-solid: 67 56 202;
+  --accent-solid-hover: 79 70 229;
+  --on-accent-solid: 255 255 255;
   --cyan: 34 211 238;
   --success: 74 222 128;
   --danger: 248 113 113;

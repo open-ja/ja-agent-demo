@@ -30,6 +30,33 @@ export function shouldRestoreDesktopPopoverFocus(options: {
     || Boolean(options.activeElement && options.panel?.contains(options.activeElement));
 }
 
+/** Returns whether a candidate element is keyboard-focusable and currently visible.
+ *
+ * Excludes roving-tabindex controls (`tabIndex < 0`, which still match `button:not([disabled])`)
+ * and elements hidden via CSS or responsive breakpoints such as `hidden lg:inline-flex`.
+ *
+ * @author kongweiguang
+ */
+function isElementFocusable(element: HTMLElement): boolean {
+  if (element.tabIndex < 0) return false;
+  if (element.getAttribute('aria-hidden') === 'true') return false;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      return false;
+    }
+  }
+  return element.offsetParent !== null || element.getClientRects().length > 0;
+}
+
+/** Collects visible, tab-reachable elements inside the trap container in DOM order.
+ *
+ * @author kongweiguang
+ */
+export function getFocusableElements(panel: HTMLElement): HTMLElement[] {
+  return Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector)).filter(isElementFocusable);
+}
+
 /** Keeps keyboard focus inside the topmost modal surface and restores its trigger on close.
  *
  * @author kongweiguang
@@ -48,13 +75,13 @@ export function useFocusTrap(
       ? null
       : restoreFocusRef?.current ?? document.activeElement as HTMLElement | null;
     const focusTimer = window.setTimeout(() => {
-      const first = panel.querySelector<HTMLElement>(focusableSelector);
+      const first = getFocusableElements(panel)[0];
       (first ?? panel).focus();
     }, 0);
 
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Tab' || !isTopOverlay(overlayId)) return;
-      const focusable = Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector));
+      const focusable = getFocusableElements(panel);
       if (!focusable.length) {
         event.preventDefault();
         panel.focus();

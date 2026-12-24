@@ -21,7 +21,15 @@ import {
 } from 'lucide-react';
 import { api, errorMessage, errorTitle } from '../../lib/api';
 import { cn, prettyValue } from '../../lib/utils';
-import type { Capabilities, McpServerCapability, ProfileSummary, RuntimeDiagnostics, SkillDetail, ToolCapability } from '../../types';
+import type {
+  Capabilities,
+  McpServerCapability,
+  ProfileSummary,
+  RuntimeDiagnostics,
+  RuntimeValidationIssue,
+  SkillDetail,
+  ToolCapability,
+} from '../../types';
 import { useToast } from '../ui/ToastProvider';
 import { Button, IconButton } from '../ui/Button';
 import { Modal } from '../ui/Modal';
@@ -264,37 +272,89 @@ export function CapabilitiesPanel() {
             {!filtered.mcpServers.length && <EmptyCapability text="没有匹配的 MCP Servers" />}
           </CapabilitySection>
 
-          {diagnostics && (
-            <CapabilitySection
-              title="运行诊断 (只读)"
-              count={diagnostics.validationIssues?.length ?? 0}
-              icon={Activity}
-            >
-              <div className="rounded-xl border border-line/80 bg-surface/70 p-3 text-[11px]">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className={cn(
-                    'rounded-md px-1.5 py-0.5 text-[10px] font-semibold',
-                    diagnostics.validationIssues?.length ? 'bg-warning/10 text-warning' : 'bg-success/10 text-success',
-                  )}>
-                    {diagnostics.validationIssues?.length ? `发现 ${diagnostics.validationIssues.length} 项校验提示` : '校验正常'}
-                  </span>
-                  {diagnostics.frameworkVersion && (
-                    <span className="font-mono text-[10px] text-faint">Ja {diagnostics.frameworkVersion}</span>
+          {diagnostics && (() => {
+            const runtimeVersion = diagnostics.version ?? diagnostics.frameworkVersion ?? diagnostics.runtimeVersion;
+            const issues = Array.isArray(diagnostics.validationIssues) ? diagnostics.validationIssues : [];
+            return (
+              <CapabilitySection
+                title="运行诊断 (只读)"
+                count={issues.length}
+                icon={Activity}
+              >
+                <div className="rounded-xl border border-line/80 bg-surface/70 p-3 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={cn(
+                      'rounded-md px-1.5 py-0.5 text-[10px] font-semibold',
+                      issues.length ? 'bg-warning/10 text-warning' : 'bg-success/10 text-success',
+                    )}>
+                      {issues.length ? `发现 ${issues.length} 项校验提示` : '校验正常'}
+                    </span>
+                    {runtimeVersion && (
+                      <span className="font-mono text-[10px] text-faint">Ja {runtimeVersion}</span>
+                    )}
+                  </div>
+                  {issues.length > 0 && (
+                    <ul className="mt-2.5 space-y-1.5">
+                      {issues.map((rawIssue, idx) => {
+                        const issue = normalizeValidationIssue(rawIssue);
+                        const isError = issue.severity === 'ERROR' || issue.severity === 'DANGER' || issue.severity === 'CRITICAL';
+                        const isInfo = issue.severity === 'INFO';
+                        return (
+                          <li
+                            key={`${issue.code ?? 'issue'}-${issue.field ?? idx}-${idx}`}
+                            className={cn(
+                              'flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[10.5px] leading-4',
+                              isError
+                                ? 'bg-danger/[0.08] text-danger'
+                                : isInfo
+                                  ? 'bg-accent/[0.07] text-accent'
+                                  : 'bg-warning/[0.07] text-warning',
+                            )}
+                          >
+                            <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {issue.severity && (
+                                  <span
+                                    className={cn(
+                                      'rounded px-1 py-0.5 font-mono text-[9px] font-semibold uppercase leading-none',
+                                      isError
+                                        ? 'bg-danger/15 text-danger'
+                                        : isInfo
+                                          ? 'bg-accent/15 text-accent'
+                                          : 'bg-warning/15 text-warning',
+                                    )}
+                                  >
+                                    {issue.severity}
+                                  </span>
+                                )}
+                                {issue.code && (
+                                  <span className="rounded bg-surface/80 px-1 py-0.5 font-mono text-[9px] text-muted">
+                                    {issue.code}
+                                  </span>
+                                )}
+                                {issue.field && (
+                                  <span className="rounded bg-surface/80 px-1 py-0.5 font-mono text-[9px] text-faint">
+                                    {issue.field}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="break-words">{issue.message}</p>
+                              {issue.suggestion && (
+                                <p className="break-words text-[10px] text-muted">
+                                  建议：{issue.suggestion}
+                                </p>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
                   )}
                 </div>
-                {diagnostics.validationIssues?.length > 0 && (
-                  <ul className="mt-2.5 space-y-1.5">
-                    {diagnostics.validationIssues.map((issue, idx) => (
-                      <li key={idx} className="flex items-start gap-1.5 rounded-lg bg-warning/[0.07] px-2.5 py-1.5 text-[10.5px] leading-4 text-warning">
-                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-                        <span className="break-words">{issue}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </CapabilitySection>
-          )}
+              </CapabilitySection>
+            );
+          })()}
         </div>
       )}
 
@@ -343,4 +403,33 @@ function CapabilityBadge({ icon: Icon, label, warning }: { icon: typeof Eye; lab
 
 function EmptyCapability({ text }: { text: string }) {
   return <div className="rounded-xl border border-dashed border-line px-3 py-5 text-center text-[11px] text-faint">{text}</div>;
+}
+
+interface NormalizedValidationIssue {
+  severity: string | null;
+  code: string | null;
+  field: string | null;
+  message: string;
+  suggestion: string | null;
+}
+
+/** Normalizes both legacy string issues and structured RuntimeValidationIssue objects safely for rendering. */
+function normalizeValidationIssue(issue: string | RuntimeValidationIssue | unknown): NormalizedValidationIssue {
+  if (typeof issue === 'string') {
+    return { severity: null, code: null, field: null, message: issue, suggestion: null };
+  }
+  if (issue && typeof issue === 'object') {
+    const record = issue as RuntimeValidationIssue;
+    const message = typeof record.message === 'string' && record.message.trim()
+      ? record.message.trim()
+      : prettyValue(record);
+    return {
+      severity: typeof record.severity === 'string' && record.severity.trim() ? record.severity.trim().toUpperCase() : null,
+      code: typeof record.code === 'string' && record.code.trim() ? record.code.trim() : null,
+      field: typeof record.field === 'string' && record.field.trim() ? record.field.trim() : null,
+      message,
+      suggestion: typeof record.suggestion === 'string' && record.suggestion.trim() ? record.suggestion.trim() : null,
+    };
+  }
+  return { severity: null, code: null, field: null, message: String(issue ?? ''), suggestion: null };
 }

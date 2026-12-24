@@ -288,7 +288,7 @@ class DemoViewMapperTest {
                 .thenReturn(java.util.Optional.of(stored));
         when(epochResolver.epochFor(stored.runId())).thenReturn("1001");
         DemoSessionController controller = new DemoSessionController(
-                manager, principalResolver, epochResolver, (DemoObservabilityService) null);
+                manager, principalResolver, epochResolver);
         assertThat(controller.operation(stored.sessionId(), "operation-1", request).state())
                 .isEqualTo("CANCEL_REQUESTED");
 

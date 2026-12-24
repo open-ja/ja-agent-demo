@@ -25,12 +25,13 @@ public class DemoHealthController {
     /** Returns safe runtime health including active, waiting, and unknown-outcome run counts. */
     @GetMapping("/health")
     public HealthResponse health() {
+        DemoRuntimeManager.RunStateCounts counts = manager.runStateCounts();
         return new HealthResponse(
                 "UP",
                 System.getProperty("java.version", "unknown"),
                 "jdbc",
-                manager.activeRunCount(),
-                manager.waitingRunCount(),
-                manager.unknownOutcomeRunCount());
+                counts.activeRuns(),
+                counts.waitingRuns(),
+                counts.unknownOutcomeRuns());
     }
 }

@@ -727,9 +727,9 @@ test('P1-D5: isGapRecoveryRunOwned rejects cross-run stream, snapshot, activeRun
   assert.equal(isGapRecoveryRunOwned(null, null, null, ''), false);
 });
 
-// --- P2-D3: Dismissing admission recovery only clears matching pending slot ---
+// --- P1-05: Dismissing admission recovery banner preserves durable pending ownership ---
 
-test('P2-D3: shouldClearPendingOnDismiss only clears pending slot owned by the dismissed recovery', () => {
+test('P1-05: shouldClearPendingOnDismiss never discards durable pending operationKey ownership', () => {
   const recoveryA: PendingAdmissionRecovery = {
     sessionId: 'sess-1',
     operationKey: 'op-A',
@@ -750,7 +750,7 @@ test('P2-D3: shouldClearPendingOnDismiss only clears pending slot owned by the d
     source: 'composer',
   };
 
-  assert.equal(shouldClearPendingOnDismiss(recoveryA, pendingA), true);
+  assert.equal(shouldClearPendingOnDismiss(recoveryA, pendingA), false);
   assert.equal(shouldClearPendingOnDismiss(recoveryA, pendingB), false);
   assert.equal(shouldClearPendingOnDismiss(recoveryA, undefined), false);
   assert.equal(shouldClearPendingOnDismiss(recoveryA, null), false);

@@ -303,10 +303,12 @@ function InputSuspensionItem({
   item,
   batch,
   onSubmitItem,
+  onExpired,
 }: {
   item: SuspensionItem;
   batch: SuspensionBatch;
   onSubmitItem: SuspensionCardProps['onSubmitItem'];
+  onExpired?: () => void | Promise<void>;
 }) {
   const input = item.input;
   const fields = useMemo(() => parseSuspensionInputSchema(input?.schema), [input?.schema]);
@@ -351,7 +353,7 @@ function InputSuspensionItem({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (submitting) return;
+    if (submitting || expiredLocally) return;
     const validation = validateSuspensionForm(fields, values);
     if (!validation.valid) {
       setErrors(validation.errors);
@@ -390,7 +392,7 @@ function InputSuspensionItem({
 
   return (
     <div className="overflow-hidden rounded-xl border border-accent/25 bg-surface shadow-soft">
-      <header className="flex items-center gap-2 border-b border-accent/15 bg-accent/[0.05] px-3 py-2.5">
+      <header className="flex flex-wrap items-center gap-2 border-b border-accent/15 bg-accent/[0.05] px-3 py-2.5">
         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
           <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
         </span>
@@ -401,13 +403,23 @@ function InputSuspensionItem({
         <span className="shrink-0 rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] font-semibold text-accent">
           需要补充信息
         </span>
+        {item.expiresAt && (
+          <ApprovalCountdown
+            expiresAt={item.expiresAt}
+            serverTime={batch.serverTime}
+            subjectLabel="表单"
+            onExpired={onExpired}
+            onExpiryReached={() => setExpiredLocally(true)}
+            className="ml-auto"
+          />
+        )}
       </header>
 
       <form id={formId} onSubmit={(event) => void handleSubmit(event)} className="space-y-3.5 p-3.5" noValidate>
         {expiredLocally && (
           <div role="status" className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/[0.08] px-3 py-2 text-[11px] leading-5 text-warning">
             <LoaderCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
-            <span>{expiredMessage ?? '该审批项已到达截止时间，正在重新同步权威状态…'}</span>
+            <span>{expiredMessage ?? '该表单已到达截止时间，正在重新同步权威状态…'}</span>
           </div>
         )}
         {conflictMessage && !expiredLocally && (
@@ -443,11 +455,12 @@ function InputSuspensionItem({
                   ref={(el) => { fieldRefs.current[field.key] = el; }}
                   id={controlId}
                   rows={3}
+                  disabled={submitting || expiredLocally}
                   value={String(value ?? '')}
                   onChange={(event) => updateValue(field.key, event.target.value)}
                   placeholder={field.placeholder}
                   aria-invalid={Boolean(error)}
-                  className={cn(commonInputClass, 'resize-y py-2 leading-5')}
+                  className={cn(commonInputClass, 'resize-y py-2 leading-5 disabled:cursor-not-allowed disabled:opacity-60')}
                 />
               )}
 
@@ -456,11 +469,12 @@ function InputSuspensionItem({
                   ref={(el) => { fieldRefs.current[field.key] = el; }}
                   id={controlId}
                   type="text"
+                  disabled={submitting || expiredLocally}
                   value={String(value ?? '')}
                   onChange={(event) => updateValue(field.key, event.target.value)}
                   placeholder={field.placeholder}
                   aria-invalid={Boolean(error)}
-                  className={cn(commonInputClass, 'h-9')}
+                  className={cn(commonInputClass, 'h-9 disabled:cursor-not-allowed disabled:opacity-60')}
                 />
               )}
 
@@ -469,6 +483,7 @@ function InputSuspensionItem({
                   ref={(el) => { fieldRefs.current[field.key] = el; }}
                   id={controlId}
                   type="number"
+                  disabled={submitting || expiredLocally}
                   step={field.integerOnly ? 1 : 'any'}
                   min={field.min}
                   max={field.max}
@@ -476,7 +491,7 @@ function InputSuspensionItem({
                   onChange={(event) => updateValue(field.key, event.target.value)}
                   placeholder={field.placeholder}
                   aria-invalid={Boolean(error)}
-                  className={cn(commonInputClass, 'h-9 font-mono tabular-nums')}
+                  className={cn(commonInputClass, 'h-9 font-mono tabular-nums disabled:cursor-not-allowed disabled:opacity-60')}
                 />
               )}
 
@@ -484,10 +499,11 @@ function InputSuspensionItem({
                 <select
                   ref={(el) => { fieldRefs.current[field.key] = el; }}
                   id={controlId}
+                  disabled={submitting || expiredLocally}
                   value={String(value ?? '')}
                   onChange={(event) => updateValue(field.key, event.target.value)}
                   aria-invalid={Boolean(error)}
-                  className={cn(commonInputClass, 'h-9')}
+                  className={cn(commonInputClass, 'h-9 disabled:cursor-not-allowed disabled:opacity-60')}
                 >
                   <option value="">请选择…</option>
                   {field.options.map((opt) => (
@@ -714,6 +730,7 @@ export function SuspensionCard({ batch, onSubmitItem, onExpired, onAbort, classN
                 item={item}
                 batch={batch}
                 onSubmitItem={onSubmitItem}
+                onExpired={onExpired}
               />
             );
           }

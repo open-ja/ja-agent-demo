@@ -165,6 +165,7 @@ final class DemoViewMapper {
                 config.systemPrompt(),
                 config.toolExecutionMode().name(),
                 config.maxTurns(),
+                config.authenticationMode(),
                 modelCapabilities(capabilities),
                 config.autoCompactEnabled(),
                 config.contextWindowTokens(),

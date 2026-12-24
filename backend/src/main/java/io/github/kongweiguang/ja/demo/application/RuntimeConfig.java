@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.demo.application;
 
 import io.github.kongweiguang.ja.ai.model.ModelApi;
+import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
@@ -28,6 +29,7 @@ public record RuntimeConfig(
         ToolExecutionMode toolExecutionMode,
         int maxTurns,
         String credentialId,
+        String authenticationMode,
         boolean autoCompactEnabled,
         int contextWindowTokens,
         int outputReserveTokens,
@@ -41,9 +43,12 @@ public record RuntimeConfig(
     public static final String LIVE_MODE = "live";
     public static final String DEMO_API = "demo-sim";
     public static final String DEMO_MODEL = "ja-demo-sim";
+    public static final String AUTH_API_KEY = "API_KEY";
+    public static final String AUTH_ANONYMOUS = "ANONYMOUS";
     public static final String DEFAULT_PROMPT = "You are Ja, a reliable Java 21 backend agent assistant.";
     public static final String DEFAULT_MAGPIE_MODEL = "auto/deepseek-v4.1-flash";
     public static final String DEFAULT_MAGPIE_ENDPOINT = "http://127.0.0.1:3425/v1";
+    public static final String DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434/v1";
     public static final boolean DEFAULT_AUTO_COMPACT_ENABLED = true;
     public static final int DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
     public static final int DEFAULT_OUTPUT_RESERVE_TOKENS = 8_192;
@@ -62,7 +67,7 @@ public record RuntimeConfig(
     private static final Set<String> SUPPORTED_SUMMARY_MODES = Set.of(
             "auto", "model", "deterministic");
 
-    /** Backward-compatible constructor applying default context-compaction settings. */
+    /** Backward-compatible constructor deriving authenticationMode and default compaction settings. */
     public RuntimeConfig(
             String mode,
             String provider,
@@ -85,6 +90,7 @@ public record RuntimeConfig(
                 toolExecutionMode,
                 maxTurns,
                 credentialId,
+                deriveAuthenticationMode(credentialId),
                 DEFAULT_AUTO_COMPACT_ENABLED,
                 DEFAULT_CONTEXT_WINDOW_TOKENS,
                 DEFAULT_OUTPUT_RESERVE_TOKENS,
@@ -94,6 +100,50 @@ public record RuntimeConfig(
                 DEFAULT_SUMMARY_MODE,
                 DEFAULT_OBSERVATION_PRUNING_ENABLED,
                 DEFAULT_OVERFLOW_RECOVERY_ENABLED);
+    }
+
+    /** Backward-compatible constructor deriving authenticationMode from credentialId. */
+    public RuntimeConfig(
+            String mode,
+            String provider,
+            String api,
+            String model,
+            String endpoint,
+            ThinkingLevel thinkingLevel,
+            String systemPrompt,
+            ToolExecutionMode toolExecutionMode,
+            int maxTurns,
+            String credentialId,
+            boolean autoCompactEnabled,
+            int contextWindowTokens,
+            int outputReserveTokens,
+            double autoCompactThreshold,
+            int keepRecentTokens,
+            int keepRecentTurns,
+            String summaryMode,
+            boolean observationPruningEnabled,
+            boolean overflowRecoveryEnabled) {
+        this(
+                mode,
+                provider,
+                api,
+                model,
+                endpoint,
+                thinkingLevel,
+                systemPrompt,
+                toolExecutionMode,
+                maxTurns,
+                credentialId,
+                deriveAuthenticationMode(credentialId),
+                autoCompactEnabled,
+                contextWindowTokens,
+                outputReserveTokens,
+                autoCompactThreshold,
+                keepRecentTokens,
+                keepRecentTurns,
+                summaryMode,
+                observationPruningEnabled,
+                overflowRecoveryEnabled);
     }
 
     /** Normalizes and validates every non-secret value at the application boundary. */
@@ -113,6 +163,17 @@ public record RuntimeConfig(
         systemPrompt = systemPrompt == null ? DEFAULT_PROMPT : systemPrompt;
         toolExecutionMode = Objects.requireNonNull(toolExecutionMode, "toolExecutionMode");
         credentialId = requireText(credentialId, "credentialId", 128);
+        authenticationMode = authenticationMode == null || authenticationMode.isBlank()
+                ? deriveAuthenticationMode(credentialId)
+                : normalizeAuthenticationMode(authenticationMode);
+        if (DEMO_MODE.equals(mode)) {
+            authenticationMode = AUTH_API_KEY;
+        } else if (AUTH_ANONYMOUS.equals(authenticationMode)) {
+            credentialId = ModelRef.ANONYMOUS_CREDENTIAL_ID;
+        } else if (ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(credentialId)) {
+            throw new IllegalArgumentException(
+                    "API_KEY authenticationMode cannot use " + ModelRef.ANONYMOUS_CREDENTIAL_ID);
+        }
         if (maxTurns <= 0 || maxTurns > 100) {
             throw new IllegalArgumentException("maxTurns must be between 1 and 100");
         }
@@ -160,7 +221,7 @@ public record RuntimeConfig(
         return from(properties, demoProperties, null);
     }
 
-    /** Maps Starter, demo, and extra compaction properties from the Spring environment. */
+    /** Maps Starter and demo properties into one validated route. */
     public static RuntimeConfig from(
             JaAgentProperties properties,
             DemoProperties demoProperties,
@@ -169,24 +230,19 @@ public record RuntimeConfig(
         Objects.requireNonNull(demoProperties, "demoProperties");
         JaAgentProperties.ModelProperties model = properties.getModel();
         JaAgentProperties.CompactionProperties compaction = properties.getCompaction();
-        boolean autoCompactEnabled = envBoolean(
-                environment, "ja.agent.compaction.enabled", DEFAULT_AUTO_COMPACT_ENABLED);
+        boolean autoCompactEnabled = compaction.isEnabled();
         int contextWindowTokens = compaction.getContextWindowTokens();
         int outputReserveTokens = compaction.getOutputReserveTokens();
         double autoCompactThreshold = compaction.getAutoCompactThreshold();
-        int keepRecentTokens = envInt(
-                environment, "ja.agent.compaction.keep-recent-tokens", DEFAULT_KEEP_RECENT_TOKENS);
+        int keepRecentTokens = Math.max(1, compaction.getKeepRecentTokens());
         int keepRecentTurns = Math.max(1, compaction.getKeepRecentTurns());
-        String summaryMode = normalizeSummaryMode(envString(
-                environment, "ja.agent.compaction.summary.mode", DEFAULT_SUMMARY_MODE));
-        boolean observationPruningEnabled = envBoolean(
-                environment,
-                "ja.agent.compaction.pruning.enabled",
-                DEFAULT_OBSERVATION_PRUNING_ENABLED);
-        boolean overflowRecoveryEnabled = envBoolean(
-                environment,
-                "ja.agent.compaction.overflow-recovery.enabled",
-                DEFAULT_OVERFLOW_RECOVERY_ENABLED);
+        JaAgentProperties.CompactionProperties.SummaryMode boundSummaryMode =
+                compaction.getSummary().getMode();
+        String summaryMode = boundSummaryMode == null
+                ? DEFAULT_SUMMARY_MODE
+                : normalizeSummaryMode(boundSummaryMode.name());
+        boolean observationPruningEnabled = compaction.getPruning().isEnabled();
+        boolean overflowRecoveryEnabled = compaction.getOverflowRecovery().isEnabled();
 
         String requestedMode = demoProperties.getMode();
         String configuredApi = model.getApi() == null || model.getApi().isBlank()
@@ -208,6 +264,7 @@ public record RuntimeConfig(
                     properties.getToolExecutionMode(),
                     properties.getMaxTurns() <= 0 ? 12 : properties.getMaxTurns(),
                     "DEMO_API_KEY",
+                    AUTH_API_KEY,
                     autoCompactEnabled,
                     contextWindowTokens,
                     outputReserveTokens,
@@ -246,9 +303,14 @@ public record RuntimeConfig(
         ToolExecutionMode executionMode = properties.getToolExecutionMode() == null
                 ? ToolExecutionMode.PARALLEL
                 : properties.getToolExecutionMode();
-        String credentialId = model.getCredentialId() == null || model.getCredentialId().isBlank()
-                ? defaultCredentialId(provider)
-                : model.getCredentialId();
+        boolean anonymous = model.isAnonymous()
+                || ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(model.getCredentialId());
+        String authMode = anonymous ? AUTH_ANONYMOUS : AUTH_API_KEY;
+        String credentialId = anonymous
+                ? ModelRef.ANONYMOUS_CREDENTIAL_ID
+                : (model.getCredentialId() == null || model.getCredentialId().isBlank()
+                        ? defaultCredentialId(provider)
+                        : model.getCredentialId());
         return new RuntimeConfig(
                 LIVE_MODE,
                 provider,
@@ -260,6 +322,7 @@ public record RuntimeConfig(
                 executionMode,
                 properties.getMaxTurns() <= 0 ? 12 : properties.getMaxTurns(),
                 credentialId,
+                authMode,
                 autoCompactEnabled,
                 contextWindowTokens,
                 outputReserveTokens,
@@ -274,6 +337,30 @@ public record RuntimeConfig(
     /** Returns whether this configuration selects the local simulated provider. */
     public boolean isDemo() {
         return DEMO_MODE.equals(mode) || DEMO_API.equals(api);
+    }
+
+    /** Returns whether this live route intentionally sends no credential. */
+    public boolean isAnonymous() {
+        return AUTH_ANONYMOUS.equals(authenticationMode)
+                || ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(credentialId);
+    }
+
+    /** Derives the canonical authentication mode from a credential identifier. */
+    public static String deriveAuthenticationMode(String credentialId) {
+        return ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(credentialId) ? AUTH_ANONYMOUS : AUTH_API_KEY;
+    }
+
+    /** Normalizes and validates the explicit authentication mode wire value. */
+    public static String normalizeAuthenticationMode(String value) {
+        if (value == null || value.isBlank()) {
+            return AUTH_API_KEY;
+        }
+        String normalized = value.trim().toUpperCase(Locale.ROOT);
+        if (!AUTH_API_KEY.equals(normalized) && !AUTH_ANONYMOUS.equals(normalized)) {
+            throw new IllegalArgumentException(
+                    "Unsupported authenticationMode: " + value + " (expected API_KEY or ANONYMOUS)");
+        }
+        return normalized;
     }
 
     /** Returns the route-scoped environment credential name for a provider. */
@@ -310,7 +397,7 @@ public record RuntimeConfig(
             return "deepseek-chat";
         }
         if (ModelApi.ANTHROPIC_MESSAGES.equals(api)) {
-            return "claude-3-5-sonnet-latest";
+            return "claude-sonnet-4-5";
         }
         if (ModelApi.GOOGLE_GEMINI.equals(api)) {
             return "gemini-2.5-flash";
@@ -328,6 +415,7 @@ public record RuntimeConfig(
         String normalizedProvider = provider == null ? "" : provider.trim().toLowerCase(Locale.ROOT);
         return switch (normalizedProvider) {
             case "magpie" -> DEFAULT_MAGPIE_ENDPOINT;
+            case "ollama" -> DEFAULT_OLLAMA_ENDPOINT;
             case "deepseek" -> ModelApi.ANTHROPIC_MESSAGES.equals(api)
                     ? "https://api.deepseek.com/anthropic"
                     : "https://api.deepseek.com/v1";
@@ -372,24 +460,6 @@ public record RuntimeConfig(
                     "Unsupported summaryMode: " + value + " (expected auto, model, or deterministic)");
         }
         return normalized;
-    }
-
-    /** Reads a boolean property from the optional Spring environment without failing when absent. */
-    private static boolean envBoolean(
-            org.springframework.core.env.Environment environment, String key, boolean fallback) {
-        return environment == null ? fallback : environment.getProperty(key, Boolean.class, fallback);
-    }
-
-    /** Reads an integer property from the optional Spring environment without failing when absent. */
-    private static int envInt(
-            org.springframework.core.env.Environment environment, String key, int fallback) {
-        return environment == null ? fallback : environment.getProperty(key, Integer.class, fallback);
-    }
-
-    /** Reads a string property from the optional Spring environment without failing when absent. */
-    private static String envString(
-            org.springframework.core.env.Environment environment, String key, String fallback) {
-        return environment == null ? fallback : environment.getProperty(key, String.class, fallback);
     }
 
     /** Returns a required trimmed value with a transport-specific size bound. */

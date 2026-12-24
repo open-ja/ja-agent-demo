@@ -63,7 +63,7 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
             <RoleIcon className={cn('h-3.5 w-3.5 shrink-0', isCompactionNode ? 'text-success' : 'text-faint')} />
             <span className={cn('text-[11px] font-medium', isCompactionNode ? 'text-success' : 'text-muted')}>{roleLabel(displayRole)}</span>
             <span className="font-mono text-[9px] text-faint">r{node.revision}</span>
-            {isTip && <span className="rounded bg-accent px-1.5 py-0.5 font-mono text-[9px] font-semibold text-white">当前</span>}
+            {isTip && <span className="rounded bg-[rgb(var(--accent-solid))] px-1.5 py-0.5 font-mono text-[9px] font-semibold text-[rgb(var(--on-accent-solid))]">当前</span>}
             {branchingId === node.id && <LoaderCircle className="h-3 w-3 animate-spin text-accent" />}
           </span>
           <span className="mt-1 line-clamp-2 block text-[11px] leading-[1.55] text-muted group-hover:text-ink">{truncate(node.preview, 120) || '（空消息）'}</span>
@@ -101,7 +101,7 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
 
 /** Tree actions use the same branch/compact commands as the message canvas and header. */
 export function SessionTreePanel() {
-  const { tree, treeLoading, treeError, detail, isRunning, isWaitingApproval, isCompacting, refreshTree, branchTo, compactSession, selectedSessionId } = useStudio();
+  const { tree, treeLoading, treeError, detail, isRunning, isWaitingApproval, interactionState, isCompacting, refreshTree, branchTo, compactSession, selectedSessionId } = useStudio();
   const [branchingId, setBranchingId] = useState<string | null>(null);
   const childrenMap = useMemo(() => {
     const map = new Map<string, SessionTreeNode[]>();
@@ -155,8 +155,8 @@ export function SessionTreePanel() {
           <p className="mt-2 text-center text-[11px] text-warning">
             {isCompacting
               ? '上下文压缩中，完成后可切换分支'
-              : isWaitingApproval
-                ? '等待审批决策完成后可切换分支或压缩'
+              : interactionState.isBlocked
+                ? `${interactionState.headerLabel}，完成后可切换分支或压缩`
                 : '运行结束后可切换分支或压缩'}
           </p>
         )}

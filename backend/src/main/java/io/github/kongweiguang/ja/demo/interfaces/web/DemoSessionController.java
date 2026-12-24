@@ -12,7 +12,6 @@ import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.suspension.ItemState;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
-import io.github.kongweiguang.ja.demo.application.DemoObservabilityService;
 import io.github.kongweiguang.ja.demo.application.DemoOperatorContext;
 import io.github.kongweiguang.ja.demo.application.DemoRunStateProjector;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
@@ -32,8 +31,6 @@ import jakarta.validation.Valid;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -56,32 +53,15 @@ public class DemoSessionController {
     private final DemoRuntimeManager manager;
     private final DemoOperatorPrincipalResolver principalResolver;
     private final DemoStreamEpochResolver epochResolver;
-    private final DemoObservabilityService observabilityService;
 
-    /** Creates the session controller with optional observability recording. */
-    @Autowired
+    /** Creates the session controller around the shared runtime, principal, and epoch resolvers. */
     public DemoSessionController(
             DemoRuntimeManager manager,
             DemoOperatorPrincipalResolver principalResolver,
-            DemoStreamEpochResolver epochResolver,
-            ObjectProvider<DemoObservabilityService> observabilityProvider) {
-        this(
-                manager,
-                principalResolver,
-                epochResolver,
-                observabilityProvider == null ? null : observabilityProvider.getIfAvailable());
-    }
-
-    /** Creates the session controller with explicit dependencies for unit testing. */
-    public DemoSessionController(
-            DemoRuntimeManager manager,
-            DemoOperatorPrincipalResolver principalResolver,
-            DemoStreamEpochResolver epochResolver,
-            DemoObservabilityService observabilityService) {
+            DemoStreamEpochResolver epochResolver) {
         this.manager = manager;
         this.principalResolver = principalResolver;
         this.epochResolver = epochResolver;
-        this.observabilityService = observabilityService;
     }
 
     /** Lists durable session summaries owned by the resolved operator. */
@@ -187,10 +167,7 @@ public class DemoSessionController {
                 ? CompactionRequest.manual()
                 : new CompactionRequest(
                         CompactionTrigger.MANUAL, body.customInstructions(), body.operationKey());
-        CompactionOutcome outcome = manager.session(sessionId, operator).compact(compactionRequest);
-        if (observabilityService != null) {
-            observabilityService.recordManualCompaction(outcome, compactionRequest.trigger().name());
-        }
+        CompactionOutcome outcome = manager.compactSession(sessionId, compactionRequest, operator);
         return DemoViewMapper.compactionOutcome(outcome, compactionRequest.trigger().name());
     }
 

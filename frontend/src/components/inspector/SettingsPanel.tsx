@@ -10,37 +10,61 @@ import {
   RefreshCw,
   Save,
   ShieldCheck,
+  ShieldOff,
   XCircle,
   Zap,
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
-import type { AgentConfig, ConfigApi, ConfigTestResult, ConfigUpdate, ContextSummaryMode } from '../../types';
-import { normalizeConfigApi, normalizeContextSummaryMode, normalizeToolExecutionMode } from '../../types';
-import { cn } from '../../lib/utils';
-import { shouldClearUnsavedApiKey } from '../../lib/credentialScope.ts';
+import { readScopedCredentialDraft } from '../../store/useConfigController';
+import type { LiveConnectionDraft, useConfigController } from '../../store/useConfigController';
+import type {
+  AgentConfig,
+  AuthenticationMode,
+  ConfigApi,
+  ConfigTestResult,
+  ConfigUpdate,
+  ConfigValidateRequest,
+  ConfigValidateResult,
+  ContextSummaryMode,
+} from '../../types';
 import {
+  normalizeAuthenticationMode,
+  normalizeConfigApi,
+  normalizeContextSummaryMode,
+  normalizeToolExecutionMode,
+} from '../../types';
+import { cn } from '../../lib/utils';
+import { buildCredentialScopeKey, shouldClearUnsavedApiKey } from '../../lib/credentialScope.ts';
+import {
+  DEFAULT_MAGPIE_MODEL,
   LIVE_APIS,
   PROTOCOL_LABELS,
+  PROVIDER_PRESETS,
+  buildProtocolTransitionPatch,
   connectionPlaceholders,
-  defaultModelFor,
-  normalizeEffectiveEndpoint,
-  resolveEndpointPreview,
-} from '../../lib/endpointPreview.ts';
+  formatApiKeySource,
+  presetMatchesForm,
+} from '../../lib/providerCatalog.ts';
+import type { ProviderPreset } from '../../lib/providerCatalog.ts';
+import { normalizeEffectiveEndpoint, resolveEndpointPreview } from '../../lib/endpointPreview.ts';
 import { resolveProbeResult } from '../../lib/probeGuard.ts';
 import { errorMessage, errorTitle } from '../../lib/api';
 import { useToast } from '../ui/ToastProvider';
 import { Button } from '../ui/Button';
 import { MarkdownView } from '../chat/MarkdownView';
 
+type ExtendedConfigController = ReturnType<typeof useConfigController>;
+
 const DEFAULT_FORM: ConfigUpdate = {
   mode: 'live',
   provider: 'magpie',
   api: 'openai-completions',
-  model: 'auto/deepseek-v4.1-flash',
+  model: DEFAULT_MAGPIE_MODEL,
   endpoint: '',
+  authenticationMode: 'API_KEY',
   thinkingLevel: 'medium',
   systemPrompt: '',
-  toolExecutionMode: 'SEQUENTIAL',
+  toolExecutionMode: 'PARALLEL',
   maxTurns: 20,
   autoCompactEnabled: true,
   summaryMode: 'auto',
@@ -50,193 +74,20 @@ const DEFAULT_FORM: ConfigUpdate = {
   overflowRecoveryEnabled: true,
 };
 
-interface Preset {
-  id: string;
-  label: string;
-  provider: string;
-  api: ConfigApi;
-  model: string;
-  endpoint: string;
-}
-
-// Quick-fill presets populate provider/protocol/model/base URL; they never add protocol types.
-const presets: Preset[] = [
-  {
-    id: 'magpie',
-    label: 'Magpie',
-    provider: 'magpie',
-    api: 'openai-completions',
-    model: 'auto/deepseek-v4.1-flash',
-    endpoint: '',
-  },
-  {
-    id: 'openai',
-    label: 'OpenAI',
-    provider: 'openai',
-    api: 'openai-responses',
-    model: 'gpt-4.1-mini',
-    endpoint: 'https://api.openai.com/v1',
-  },
-  {
-    id: 'anthropic',
-    label: 'Anthropic',
-    provider: 'anthropic',
-    api: 'anthropic-messages',
-    model: 'claude-sonnet-4-5',
-    endpoint: 'https://api.anthropic.com/v1',
-  },
-  {
-    id: 'gemini',
-    label: 'Gemini',
-    provider: 'google',
-    api: 'google-gemini',
-    model: 'gemini-2.5-flash',
-    endpoint: 'https://generativelanguage.googleapis.com/v1beta',
-  },
-  {
-    id: 'deepseek',
-    label: 'DeepSeek',
-    provider: 'deepseek',
-    api: 'openai-completions',
-    model: 'deepseek-chat',
-    endpoint: 'https://api.deepseek.com/v1',
-  },
-];
-
-interface ProtocolDefault {
-  provider: string;
-  model: string;
-  endpoint: string;
-}
-
-const PROTOCOL_DEFAULTS: Record<string, ProtocolDefault> = {
-  'openai-completions': {
-    provider: 'openai',
-    model: defaultModelFor('openai', 'openai-completions'),
-    endpoint: 'https://api.openai.com/v1',
-  },
-  'openai-responses': {
-    provider: 'openai',
-    model: defaultModelFor('openai', 'openai-responses'),
-    endpoint: 'https://api.openai.com/v1',
-  },
-  'anthropic-messages': {
-    provider: 'anthropic',
-    model: defaultModelFor('anthropic', 'anthropic-messages'),
-    endpoint: 'https://api.anthropic.com/v1',
-  },
-  'google-gemini': {
-    provider: 'google',
-    model: defaultModelFor('google', 'google-gemini'),
-    endpoint: 'https://generativelanguage.googleapis.com/v1beta',
-  },
-};
-
-const KNOWN_MODELS_BY_API: Partial<Record<ConfigApi, Set<string>>> = {
-  'openai-completions': new Set(['auto/deepseek-v4.1-flash', 'gpt-4.1-mini', 'deepseek-chat']),
-  'openai-responses': new Set(['gpt-4.1-mini']),
-  'anthropic-messages': new Set(['claude-sonnet-4-5', 'claude-3-5-sonnet-latest']),
-  'google-gemini': new Set(['gemini-2.5-flash']),
-};
-
-const KNOWN_ENDPOINT_KEYS = new Set(
-  [
-    '',
-    'http://127.0.0.1:3425/v1',
-    'https://api.openai.com/v1',
-    'https://api.anthropic.com/v1',
-    'https://api.anthropic.com',
-    'https://generativelanguage.googleapis.com/v1beta',
-    'https://generativelanguage.googleapis.com',
-    'https://api.deepseek.com',
-    'https://api.deepseek.com/v1',
-    'https://api.deepseek.com/anthropic',
-  ].map((value) => value.trim().replace(/\/+$/, '').toLowerCase()),
-);
-
-type LiveConnectionDraft = Pick<ConfigUpdate, 'provider' | 'api' | 'model' | 'endpoint'>;
+const MAX_PROVIDER_LENGTH = 64;
+const MAX_MODEL_LENGTH = 512;
+const MAX_ENDPOINT_LENGTH = 2048;
+const MAX_API_KEY_LENGTH = 4096;
+const MAX_SYSTEM_PROMPT_LENGTH = 20000;
+const MIN_MAX_TURNS = 1;
+const MAX_MAX_TURNS = 100;
+const MIN_KEEP_RECENT_TOKENS = 1;
+const MAX_KEEP_RECENT_TOKENS = 2_147_483_647;
+const VALIDATE_DEBOUNCE_MS = 250;
 
 const inputClass = 'h-10 w-full rounded-xl border border-line bg-surface px-3 text-xs text-ink outline-none transition placeholder:text-faint focus:border-accent/45 focus:ring-2 focus:ring-accent/10';
+const inputErrorClass = 'border-danger/60 focus:border-danger focus:ring-danger/15';
 const labelClass = 'mb-1.5 block text-[11px] font-medium text-muted';
-
-function normalizeProviderValue(value: string): string {
-  return value.trim().toLowerCase();
-}
-
-function isKnownProviderFor(provider: string, api: ConfigApi): boolean {
-  const normalized = normalizeProviderValue(provider);
-  if (!normalized) return true;
-  switch (api) {
-    case 'openai-completions':
-      return normalized === 'magpie' || normalized === 'deepseek' || normalized === 'openai';
-    case 'openai-responses':
-      return normalized === 'openai';
-    case 'anthropic-messages':
-      return normalized === 'anthropic';
-    case 'google-gemini':
-      return normalized === 'google' || normalized === 'gemini';
-    default:
-      return false;
-  }
-}
-
-function isKnownEndpointValue(endpoint: string): boolean {
-  return KNOWN_ENDPOINT_KEYS.has(endpoint.trim().replace(/\/+$/, '').toLowerCase());
-}
-
-/**
- * Computes one atomic protocol transition patch: default/preset values from the previous
- * protocol move to the new protocol's coherent defaults, while custom compatible values stay.
- */
-function buildProtocolTransitionPatch(
-  current: ConfigUpdate,
-  nextApi: ConfigApi,
-): Partial<Omit<ConfigUpdate, 'apiKey'>> {
-  if (nextApi === current.api) return {};
-  const nextDefaults = PROTOCOL_DEFAULTS[nextApi];
-  if (!nextDefaults) return { api: nextApi };
-  const oldProvider = current.provider.trim();
-  const oldModel = current.model.trim();
-  const oldEndpoint = current.endpoint.trim();
-  const nextProvider = isKnownProviderFor(oldProvider, current.api)
-    ? nextDefaults.provider
-    : oldProvider;
-  const knownModels = KNOWN_MODELS_BY_API[current.api];
-  const nextModel = !oldModel || knownModels?.has(oldModel)
-    ? nextDefaults.model
-    : oldModel;
-  const nextEndpoint = isKnownEndpointValue(oldEndpoint)
-    ? nextDefaults.endpoint
-    : oldEndpoint;
-  return {
-    api: nextApi,
-    provider: nextProvider,
-    model: nextModel,
-    endpoint: nextEndpoint,
-  };
-}
-
-function presetMatchesForm(preset: Preset, form: ConfigUpdate): boolean {
-  if (form.mode !== 'live') return false;
-  if (normalizeProviderValue(form.provider) !== normalizeProviderValue(preset.provider)) return false;
-  if (form.api !== preset.api) return false;
-  if (form.model.trim() !== preset.model) return false;
-  const currentEndpoint = normalizeEffectiveEndpoint(
-    form.provider,
-    form.api,
-    form.model,
-    form.endpoint,
-  );
-  const presetEndpoint = normalizeEffectiveEndpoint(
-    preset.provider,
-    preset.api,
-    preset.model,
-    preset.endpoint,
-  );
-  return currentEndpoint !== null
-    && presetEndpoint !== null
-    && currentEndpoint === presetEndpoint;
-}
 
 function configToForm(config: AgentConfig): ConfigUpdate {
   return {
@@ -245,6 +96,7 @@ function configToForm(config: AgentConfig): ConfigUpdate {
     api: normalizeConfigApi(config.api),
     model: config.model,
     endpoint: config.endpoint,
+    authenticationMode: normalizeAuthenticationMode(config.authenticationMode),
     thinkingLevel: (config.thinkingLevel || 'medium').toLowerCase(),
     systemPrompt: config.systemPrompt,
     toolExecutionMode: normalizeToolExecutionMode(config.toolExecutionMode),
@@ -262,38 +114,149 @@ function configToForm(config: AgentConfig): ConfigUpdate {
   };
 }
 
-/** Settings never persists credentials locally; only non-secret form fields are sent on explicit save. */
+function buildLiveValidationKey(
+  form: Pick<ConfigUpdate, 'mode' | 'provider' | 'api' | 'model' | 'endpoint' | 'authenticationMode'>,
+): string {
+  return JSON.stringify([
+    form.mode,
+    form.provider.trim().toLowerCase(),
+    form.api,
+    form.model.trim(),
+    form.endpoint.trim(),
+    normalizeAuthenticationMode(form.authenticationMode),
+  ]);
+}
+
+/** Translates common English backend endpoint validation errors into friendly Chinese copy. */
+function localizeServerValidationError(message?: string | null): string {
+  const trimmed = (message || '').trim();
+  if (!trimmed) return '服务端校验未通过';
+  if (/[\u4e00-\u9fff]/.test(trimmed)) return trimmed;
+  const customProviderMatch = /base url is required for custom provider:\s*(.+)$/i.exec(trimmed);
+  if (customProviderMatch) {
+    return `自定义服务商「${customProviderMatch[1].trim()}」必须填写服务地址（Base URL）`;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('base url is required')) {
+    return '请填写服务地址（Base URL）';
+  }
+  if (lower.includes('userinfo')) {
+    return '服务地址不能包含内嵌账号或密码（userinfo）';
+  }
+  if (lower.includes('conflicts with protocol') || lower.includes('conflict')) {
+    return '服务地址路径与当前所选协议冲突';
+  }
+  if (lower.includes('missing origin')) {
+    return '服务地址缺少有效的主机来源（origin）';
+  }
+  if (lower.includes('unsupported api')) {
+    return '不支持的模型协议';
+  }
+  if (lower.includes('unsupported authenticationmode')) {
+    return '不支持的身份验证方式';
+  }
+  if (lower.includes('apikey cannot be supplied') && lower.includes('anonymous')) {
+    return '免鉴权模式（ANONYMOUS）下不能填写 API Key';
+  }
+  if (lower.includes('apikey cannot be supplied') && lower.includes('demo')) {
+    return 'Demo 模式下不能填写 API Key';
+  }
+  if (lower.includes('endpoint is too long')) {
+    return '服务地址长度超出限制';
+  }
+  return `连接配置校验未通过：${trimmed}`;
+}
+
+function parseStrictInteger(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+/** Settings keeps secrets strictly in memory; only validated edits are sent on explicit save. */
 export function SettingsPanel() {
+  const studio = useStudio();
   const {
     config,
     configLoading,
     health,
+    profiles,
     settingsDraft,
     updateSettingsDraft,
     resetSettingsDraft,
     refreshConfig,
-    saveConfig,
     testConfig,
-  } = useStudio();
+  } = studio;
+  // Access newly added controller fields safely while StudioContextValue catches up.
+  const configExtras = studio as Partial<ExtendedConfigController>;
+  const saveConfigWithGuards = studio.saveConfig as ExtendedConfigController['saveConfig'];
   const { pushToast } = useToast();
+
   const baseForm = useMemo(() => (config ? configToForm(config) : DEFAULT_FORM), [config]);
-  const form = useMemo<ConfigUpdate>(() => ({ ...baseForm, ...settingsDraft.draft }), [baseForm, settingsDraft.draft]);
-  const [apiKey, setApiKey] = useState('');
-  const [clearApiKey, setClearApiKey] = useState(false);
+  const form = useMemo<ConfigUpdate>(() => ({
+    ...baseForm,
+    ...settingsDraft.draft,
+    authenticationMode: normalizeAuthenticationMode(
+      settingsDraft.draft.authenticationMode ?? baseForm.authenticationMode,
+    ),
+  }), [baseForm, settingsDraft.draft]);
+
+  // Fallback ephemeral refs when mounted against an older StudioContextValue shape.
+  const [localApiKey, setLocalApiKey] = useState('');
+  const [localClearApiKey, setLocalClearApiKey] = useState(false);
+  const [localSaving, setLocalSaving] = useState(false);
+  const localCredRevRef = useRef(0);
+  const localCredScopeRef = useRef('');
+  const localLiveDraftRef = useRef<LiveConnectionDraft | null>(null);
+
   const [showApiKey, setShowApiKey] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const saving = configExtras.saving ?? localSaving;
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConfigTestResult | null>(null);
-  /** Preserves the previous Live connection draft across Live -> Demo -> Live switches. */
-  const liveDraftRef = useRef<LiveConnectionDraft | null>(null);
-  /**
-   * P2 + 10.5: monotonic probe revision combining saved config version and local draft revision.
-   * A connection-test response is only applied when the revision captured at probe start still matches.
-   */
+  const [maxTurnsText, setMaxTurnsText] = useState(() => String(form.maxTurns));
+  const [keepRecentTokensText, setKeepRecentTokensText] = useState(
+    () => String(form.keepRecentTokens ?? 16384),
+  );
+  const [validating, setValidating] = useState(false);
+  const [serverValidationState, setServerValidationState] = useState<{
+    key: string;
+    result: ConfigValidateResult;
+  } | null>(null);
+
+  const testResultRef = useRef<HTMLDivElement | null>(null);
   const configRevisionRef = useRef(0);
+  const validationRevisionRef = useRef(0);
   const lastConfigRef = useRef<AgentConfig | null>(null);
   const formRef = useRef(form);
   formRef.current = form;
+
+  const authMode = normalizeAuthenticationMode(form.authenticationMode);
+  const isAnonymous = authMode === 'ANONYMOUS';
+
+  const currentScopeKey = useMemo(() => buildCredentialScopeKey({
+    provider: form.provider,
+    api: form.api,
+    endpoint: form.endpoint,
+    authenticationMode: authMode,
+  }), [form.provider, form.api, form.endpoint, authMode]);
+
+  const scopedCredential = useMemo(() => {
+    if (configExtras.credentialDraft) {
+      return readScopedCredentialDraft(configExtras.credentialDraft, currentScopeKey);
+    }
+    const matches = localCredScopeRef.current === currentScopeKey;
+    return {
+      apiKey: matches ? localApiKey : '',
+      clearApiKey: matches ? localClearApiKey : false,
+      revision: matches ? localCredRevRef.current : undefined,
+      matches,
+    };
+  }, [configExtras.credentialDraft, currentScopeKey, localApiKey, localClearApiKey]);
+
+  const apiKey = scopedCredential.apiKey;
+  const clearApiKey = scopedCredential.clearApiKey;
+  const trimmedApiKey = apiKey.trim();
 
   const placeholders = useMemo(
     () => connectionPlaceholders(form.provider, form.api),
@@ -303,37 +266,262 @@ export function SettingsPanel() {
     () => resolveEndpointPreview(form.api, form.model, form.endpoint, form.provider),
     [form.api, form.model, form.endpoint, form.provider],
   );
-  const credentialDestinationChanged = useMemo(() => shouldClearUnsavedApiKey(
-    { provider: config?.provider ?? '', api: config?.api ?? '', endpoint: config?.endpoint ?? '' },
-    { provider: form.provider, api: form.api, endpoint: form.endpoint },
-  ), [config?.provider, config?.api, config?.endpoint, form.provider, form.api, form.endpoint]);
+  const baseLiveValidationKey = useMemo(() => buildLiveValidationKey(baseForm), [baseForm]);
+  const liveValidationKey = useMemo(() => buildLiveValidationKey(form), [form]);
+  const connectionFieldsChanged = form.mode === 'live' && liveValidationKey !== baseLiveValidationKey;
+  const activeServerValidation = serverValidationState?.key === liveValidationKey
+    ? serverValidationState.result
+    : null;
+  const awaitingServerValidation = Boolean(
+    configExtras.validateConfig
+    && connectionFieldsChanged
+    && validating,
+  );
 
-  // Clear stale probe results whenever authoritative config updates, while preserving any
-  // newer non-sensitive draft edits stored in useConfigController.settingsDraft.
+  const credentialDestinationChanged = useMemo(() => shouldClearUnsavedApiKey(
+    {
+      provider: config?.provider ?? '',
+      api: config?.api ?? '',
+      endpoint: config?.endpoint ?? '',
+      authenticationMode: config?.authenticationMode,
+    },
+    {
+      provider: form.provider,
+      api: form.api,
+      endpoint: form.endpoint,
+      authenticationMode: authMode,
+    },
+  ), [config?.provider, config?.api, config?.endpoint, config?.authenticationMode, form.provider, form.api, form.endpoint, authMode]);
+
+  // Keep raw numeric editing strings aligned when external config or draft resets change values.
+  useEffect(() => {
+    const parsed = parseStrictInteger(maxTurnsText);
+    if (parsed !== form.maxTurns && (parsed !== null || maxTurnsText.trim() !== '')) {
+      setMaxTurnsText(String(form.maxTurns));
+    }
+    // Intentionally sync only when authoritative form.maxTurns changes externally.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.maxTurns]);
+
+  useEffect(() => {
+    const target = form.keepRecentTokens ?? 16384;
+    const parsed = parseStrictInteger(keepRecentTokensText);
+    if (parsed !== target && (parsed !== null || keepRecentTokensText.trim() !== '')) {
+      setKeepRecentTokensText(String(target));
+    }
+    // Intentionally sync only when authoritative form.keepRecentTokens changes externally.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.keepRecentTokens]);
+
+  // Clear stale probe results whenever authoritative config updates, while preserving drafts.
   useEffect(() => {
     if (lastConfigRef.current === config) return;
     lastConfigRef.current = config;
     configRevisionRef.current += 1;
     setTestResult(null);
-  }, [config]);
+    if (config) {
+      const nextBase = configToForm(config);
+      if (settingsDraft.draft.maxTurns === undefined) setMaxTurnsText(String(nextBase.maxTurns));
+      if (settingsDraft.draft.keepRecentTokens === undefined) {
+        setKeepRecentTokensText(String(nextBase.keepRecentTokens ?? 16384));
+      }
+    }
+  }, [config, settingsDraft.draft.maxTurns, settingsDraft.draft.keepRecentTokens]);
 
+  // Scroll the connection test card into view when clicking the fixed-footer Test button.
+  useEffect(() => {
+    if (testResult) {
+      testResultRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [testResult]);
+
+  // Debounced server-side route validation; sends connection fields only so unrelated edits
+  // (e.g. systemPrompt) never trigger redundant checks or send stale non-connection fields.
+  useEffect(() => {
+    const validateFn = configExtras.validateConfig;
+    const reqRev = validationRevisionRef.current + 1;
+    validationRevisionRef.current = reqRev;
+    if (
+      !validateFn
+      || form.mode !== 'live'
+      || !form.provider.trim()
+      || form.provider.trim().length > MAX_PROVIDER_LENGTH
+      || !form.model.trim()
+      || form.model.trim().length > MAX_MODEL_LENGTH
+      || form.endpoint.trim().length > MAX_ENDPOINT_LENGTH
+      || !endpointPreview.ok
+    ) {
+      setValidating(false);
+      return;
+    }
+
+    const reqKey = liveValidationKey;
+    const payload: ConfigValidateRequest = {
+      mode: form.mode,
+      provider: form.provider.trim(),
+      api: form.api,
+      model: form.model.trim(),
+      endpoint: form.endpoint.trim(),
+      authenticationMode: authMode,
+    };
+    setValidating(true);
+
+    const timer = window.setTimeout(() => {
+      void validateFn(payload)
+        .then((result) => {
+          if (validationRevisionRef.current !== reqRev) return;
+          setValidating(false);
+          if (result) {
+            setServerValidationState({ key: reqKey, result });
+          }
+        })
+        .catch(() => {
+          if (validationRevisionRef.current === reqRev) setValidating(false);
+        });
+    }, VALIDATE_DEBOUNCE_MS);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+    // Depend only on connection fields and local endpoint validity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.mode, liveValidationKey, endpointPreview.ok, configExtras.validateConfig]);
+
+  const formValidation = useMemo(() => {
+    const errors: Record<string, string> = {};
+    if (form.mode === 'live') {
+      const provider = form.provider.trim();
+      if (!provider) {
+        errors.provider = '请输入服务商（Provider）';
+      } else if (provider.length > MAX_PROVIDER_LENGTH) {
+        errors.provider = `服务商长度不能超过 ${MAX_PROVIDER_LENGTH} 个字符`;
+      }
+
+      const model = form.model.trim();
+      if (!model) {
+        errors.model = '请输入模型名称';
+      } else if (model.length > MAX_MODEL_LENGTH) {
+        errors.model = `模型名称长度不能超过 ${MAX_MODEL_LENGTH} 个字符`;
+      }
+
+      const endpoint = form.endpoint.trim();
+      if (endpoint.length > MAX_ENDPOINT_LENGTH) {
+        errors.endpoint = `服务地址长度不能超过 ${MAX_ENDPOINT_LENGTH} 个字符`;
+      } else if (!endpointPreview.ok) {
+        errors.endpoint = endpointPreview.error;
+      } else if (activeServerValidation && !activeServerValidation.valid) {
+        errors.endpoint = localizeServerValidationError(activeServerValidation.error);
+      }
+
+      if (!isAnonymous && trimmedApiKey.length > MAX_API_KEY_LENGTH) {
+        errors.apiKey = `API Key 长度不能超过 ${MAX_API_KEY_LENGTH} 个字符`;
+      }
+    }
+
+    if (form.systemPrompt.length > MAX_SYSTEM_PROMPT_LENGTH) {
+      errors.systemPrompt = `系统提示词长度不能超过 ${MAX_SYSTEM_PROMPT_LENGTH} 个字符`;
+    }
+
+    const parsedMaxTurns = parseStrictInteger(maxTurnsText);
+    if (parsedMaxTurns === null || parsedMaxTurns < MIN_MAX_TURNS || parsedMaxTurns > MAX_MAX_TURNS) {
+      errors.maxTurns = `请输入 ${MIN_MAX_TURNS} 到 ${MAX_MAX_TURNS} 之间的整数`;
+    }
+
+    const parsedKeepRecent = parseStrictInteger(keepRecentTokensText);
+    if (
+      parsedKeepRecent === null
+      || parsedKeepRecent < MIN_KEEP_RECENT_TOKENS
+      || parsedKeepRecent > MAX_KEEP_RECENT_TOKENS
+    ) {
+      errors.keepRecentTokens = `请输入 ${MIN_KEEP_RECENT_TOKENS} 到 ${MAX_KEEP_RECENT_TOKENS} 之间的整数`;
+    }
+
+    const keys = Object.keys(errors);
+    return {
+      valid: keys.length === 0,
+      canSave: keys.length === 0 && !awaitingServerValidation,
+      errors,
+      summary: keys.length > 0 ? errors[keys[0]] : null,
+    };
+  }, [
+    form,
+    endpointPreview,
+    activeServerValidation,
+    awaitingServerValidation,
+    isAnonymous,
+    trimmedApiKey,
+    maxTurnsText,
+    keepRecentTokensText,
+  ]);
+
+  const baseMaxTurnsStr = String(baseForm.maxTurns);
+  const baseKeepRecentStr = String(baseForm.keepRecentTokens ?? 16384);
+  const hasCredentialChange = form.mode === 'live'
+    && !isAnonymous
+    && (Boolean(trimmedApiKey) || clearApiKey);
   const dirty = useMemo(() => (
-    JSON.stringify(form) !== JSON.stringify(baseForm) || Boolean(apiKey) || clearApiKey
-  ), [form, baseForm, apiKey, clearApiKey]);
+    JSON.stringify(form) !== JSON.stringify(baseForm)
+    || maxTurnsText.trim() !== baseMaxTurnsStr
+    || keepRecentTokensText.trim() !== baseKeepRecentStr
+    || hasCredentialChange
+  ), [form, baseForm, maxTurnsText, baseMaxTurnsStr, keepRecentTokensText, baseKeepRecentStr, hasCredentialChange]);
 
-  /** Clears the ephemeral unsaved secret whenever credential destination identity changes. */
-  function clearUnsavedCredential(): void {
-    setApiKey('');
-    setClearApiKey(false);
+  function clearUnsavedCredential(submittedRev?: number, submittedScope?: string): void {
+    if (configExtras.clearUnsavedCredential) {
+      configExtras.clearUnsavedCredential(submittedRev, submittedScope);
+      return;
+    }
+    if (submittedRev !== undefined && localCredRevRef.current !== submittedRev) return;
+    if (submittedScope !== undefined && localCredScopeRef.current && localCredScopeRef.current !== submittedScope) {
+      return;
+    }
+    localCredRevRef.current += 1;
+    localCredScopeRef.current = '';
+    setLocalApiKey('');
+    setLocalClearApiKey(false);
   }
 
-  /**
-   * Applies a persistent non-sensitive draft patch via `useConfigController`, clearing any
-   * unsaved API key whenever the credential destination scope changes.
-   */
+  function setApiKeyValue(value: string): void {
+    configRevisionRef.current += 1;
+    setTestResult(null);
+    if (configExtras.updateApiKeyDraft) {
+      configExtras.updateApiKeyDraft(value, currentScopeKey);
+      return;
+    }
+    localCredRevRef.current += 1;
+    localCredScopeRef.current = currentScopeKey;
+    setLocalApiKey(value);
+    setLocalClearApiKey(false);
+  }
+
+  function setClearApiKeyValue(checked: boolean): void {
+    configRevisionRef.current += 1;
+    setTestResult(null);
+    if (configExtras.updateClearApiKeyDraft) {
+      configExtras.updateClearApiKeyDraft(checked, currentScopeKey);
+      return;
+    }
+    localCredRevRef.current += 1;
+    localCredScopeRef.current = currentScopeKey;
+    setLocalClearApiKey(checked);
+    if (checked) setLocalApiKey('');
+  }
+
+  function saveLastLiveDraft(draft: LiveConnectionDraft | null): void {
+    if (configExtras.setLastLiveDraft) {
+      configExtras.setLastLiveDraft(draft);
+      return;
+    }
+    localLiveDraftRef.current = draft;
+  }
+
+  function readLastLiveDraft(): LiveConnectionDraft | null {
+    return configExtras.lastLiveDraft ?? localLiveDraftRef.current;
+  }
+
   function update<K extends keyof ConfigUpdate>(key: K, value: ConfigUpdate[K]): void {
     const current = formRef.current;
-    const next = { ...current, [key]: value };
+    const next: ConfigUpdate = { ...current, [key]: value };
     if (shouldClearUnsavedApiKey(current, next)) {
       clearUnsavedCredential();
     }
@@ -342,20 +530,35 @@ export function SettingsPanel() {
     setTestResult(null);
   }
 
+  function changeAuthMode(nextAuthMode: AuthenticationMode): void {
+    if (nextAuthMode === authMode) return;
+    clearUnsavedCredential();
+    configRevisionRef.current += 1;
+    updateSettingsDraft({ authenticationMode: nextAuthMode });
+    setTestResult(null);
+  }
+
   function changeApi(nextApi: ConfigApi): void {
     const current = formRef.current;
     if (nextApi === current.api) return;
     const patch = buildProtocolTransitionPatch(current, nextApi);
-    const next: ConfigUpdate = { ...current, ...patch };
+    // Leaving the anonymous Ollama preset for another built-in provider restores API_KEY mode.
+    const nextPatch: Partial<Omit<ConfigUpdate, 'apiKey'>> =
+      current.provider.trim().toLowerCase() === 'ollama'
+      && patch.provider
+      && patch.provider.toLowerCase() !== 'ollama'
+        ? { ...patch, authenticationMode: 'API_KEY' }
+        : patch;
+    const next: ConfigUpdate = { ...current, ...nextPatch };
     if (shouldClearUnsavedApiKey(current, next)) {
       clearUnsavedCredential();
     }
     configRevisionRef.current += 1;
-    updateSettingsDraft(patch);
+    updateSettingsDraft(nextPatch);
     setTestResult(null);
   }
 
-  function applyPreset(preset: Preset): void {
+  function applyPreset(preset: ProviderPreset): void {
     const current = formRef.current;
     const patch: Partial<Omit<ConfigUpdate, 'apiKey'>> = {
       mode: 'live',
@@ -363,6 +566,7 @@ export function SettingsPanel() {
       api: preset.api,
       model: preset.model,
       endpoint: preset.endpoint,
+      authenticationMode: preset.authenticationMode,
     };
     const next: ConfigUpdate = { ...current, ...patch };
     if (shouldClearUnsavedApiKey(current, next)) {
@@ -378,22 +582,38 @@ export function SettingsPanel() {
     const current = formRef.current;
     let patch: Partial<Omit<ConfigUpdate, 'apiKey'>>;
     if (mode === 'demo') {
-      liveDraftRef.current = {
+      saveLastLiveDraft({
         provider: current.provider,
         api: current.api,
         model: current.model,
         endpoint: current.endpoint,
-      };
+        authenticationMode: normalizeAuthenticationMode(current.authenticationMode),
+      });
       patch = { mode: 'demo' };
       clearUnsavedCredential();
     } else {
-      const restored: LiveConnectionDraft = liveDraftRef.current ?? {
-        provider: DEFAULT_FORM.provider,
-        api: DEFAULT_FORM.api,
-        model: DEFAULT_FORM.model,
-        endpoint: DEFAULT_FORM.endpoint,
-      };
-      patch = { mode: 'live', ...restored };
+      // Restore priority: controller lastLiveDraft -> non-demo current -> live baseForm -> DEFAULT_FORM.
+      const fallbackLive: LiveConnectionDraft = readLastLiveDraft()
+        ?? (current.mode !== 'demo' ? {
+          provider: current.provider,
+          api: current.api,
+          model: current.model,
+          endpoint: current.endpoint,
+          authenticationMode: normalizeAuthenticationMode(current.authenticationMode),
+        } : baseForm.mode === 'live' ? {
+          provider: baseForm.provider,
+          api: baseForm.api,
+          model: baseForm.model,
+          endpoint: baseForm.endpoint,
+          authenticationMode: normalizeAuthenticationMode(baseForm.authenticationMode),
+        } : {
+          provider: DEFAULT_FORM.provider,
+          api: DEFAULT_FORM.api,
+          model: DEFAULT_FORM.model,
+          endpoint: DEFAULT_FORM.endpoint,
+          authenticationMode: DEFAULT_FORM.authenticationMode,
+        });
+      patch = { mode: 'live', ...fallbackLive };
       const next: ConfigUpdate = { ...current, ...patch };
       if (shouldClearUnsavedApiKey(current, next)) {
         clearUnsavedCredential();
@@ -404,26 +624,77 @@ export function SettingsPanel() {
     setTestResult(null);
   }
 
+  function handleMaxTurnsChange(raw: string): void {
+    setMaxTurnsText(raw);
+    const parsed = parseStrictInteger(raw);
+    if (parsed !== null && parsed >= MIN_MAX_TURNS && parsed <= MAX_MAX_TURNS) {
+      update('maxTurns', parsed);
+    } else {
+      configRevisionRef.current += 1;
+      setTestResult(null);
+    }
+  }
+
+  function handleKeepRecentTokensChange(raw: string): void {
+    setKeepRecentTokensText(raw);
+    const parsed = parseStrictInteger(raw);
+    if (
+      parsed !== null
+      && parsed >= MIN_KEEP_RECENT_TOKENS
+      && parsed <= MAX_KEEP_RECENT_TOKENS
+    ) {
+      update('keepRecentTokens', parsed);
+    } else {
+      configRevisionRef.current += 1;
+      setTestResult(null);
+    }
+  }
+
   function handleDiscardDraft(): void {
     clearUnsavedCredential();
-    liveDraftRef.current = null;
+    saveLastLiveDraft(null);
     configRevisionRef.current += 1;
     resetSettingsDraft();
+    setMaxTurnsText(String(baseForm.maxTurns));
+    setKeepRecentTokensText(String(baseForm.keepRecentTokens ?? 16384));
+    setServerValidationState(null);
     setTestResult(null);
   }
 
   async function handleSave(): Promise<void> {
+    if (saving || !dirty || !formValidation.canSave) return;
     const submittedDraftRevision = settingsDraft.revision;
-    setSaving(true);
-    const success = await saveConfig({
+    const submittedScopeKey = currentScopeKey;
+    const latestCredential = configExtras.credentialDraft
+      ? readScopedCredentialDraft(configExtras.credentialDraft, submittedScopeKey)
+      : scopedCredential;
+    const safeApiKey = latestCredential.matches ? latestCredential.apiKey.trim() : '';
+    const safeClearApiKey = latestCredential.matches ? latestCredential.clearApiKey : false;
+    const submittedCredentialRevision = latestCredential.matches ? latestCredential.revision : undefined;
+    const payload: ConfigUpdate = {
       ...form,
-      ...(apiKey ? { apiKey } : {}),
-      ...(clearApiKey ? { clearApiKey: true } : {}),
-    }, submittedDraftRevision);
-    if (success) {
-      clearUnsavedCredential();
+      provider: form.provider.trim(),
+      model: form.model.trim(),
+      endpoint: form.endpoint.trim(),
+      authenticationMode: authMode,
+      maxTurns: parseStrictInteger(maxTurnsText) ?? form.maxTurns,
+      keepRecentTokens: parseStrictInteger(keepRecentTokensText) ?? (form.keepRecentTokens ?? 16384),
+      ...(form.mode === 'live' && !isAnonymous && safeApiKey ? { apiKey: safeApiKey } : {}),
+      ...(form.mode === 'live' && !isAnonymous && safeClearApiKey ? { clearApiKey: true } : {}),
+    };
+    const controllerOwnsSaving = configExtras.saving !== undefined;
+    if (!controllerOwnsSaving) setLocalSaving(true);
+    const success = await saveConfigWithGuards(
+      payload,
+      submittedDraftRevision,
+      submittedCredentialRevision,
+      submittedScopeKey,
+    );
+    // Fallback cleanup only when using local refs; useConfigController owns guarded settlement.
+    if (success && !configExtras.clearUnsavedCredential) {
+      clearUnsavedCredential(submittedCredentialRevision, submittedScopeKey);
     }
-    setSaving(false);
+    if (!controllerOwnsSaving) setLocalSaving(false);
   }
 
   /**
@@ -437,7 +708,6 @@ export function SettingsPanel() {
     const reqRevision = configRevisionRef.current;
     try {
       const result = await testConfig();
-      // 10.5: discard BOTH inline result AND toast when the revision advanced mid-flight.
       const applied = resolveProbeResult(reqRevision, configRevisionRef.current, result);
       if (applied !== undefined) {
         setTestResult(applied);
@@ -469,13 +739,22 @@ export function SettingsPanel() {
           <KeyRound className="mx-auto h-7 w-7 text-faint" />
           <h3 className="mt-3 text-sm font-semibold text-ink">暂时无法读取配置</h3>
           <p className="mt-2 text-xs leading-5 text-muted">请确认后端已启动，且 /api/v1/config 可访问。</p>
-          <Button variant="secondary" size="sm" className="mt-4" onClick={() => void refreshConfig()}><RefreshCw className="h-3.5 w-3.5" />重新加载</Button>
+          <Button type="button" variant="secondary" size="sm" className="mt-4" onClick={() => void refreshConfig()}><RefreshCw className="h-3.5 w-3.5" />重新加载</Button>
         </div>
       </div>
     );
   }
 
-  const showManualClearOption = config.apiKeySource === 'manual';
+  const showDestinationWarning = credentialDestinationChanged && config.hasApiKey && !isAnonymous;
+  const showManualClearOption = config.apiKeySource === 'manual' && !credentialDestinationChanged && !isAnonymous;
+  const apiKeyPlaceholder = credentialDestinationChanged && config.hasApiKey
+    ? '目标已变更，请输入新目标的 API Key'
+    : config.hasApiKey
+      ? '留空则保持服务端已有 Key'
+      : '输入新的 API Key';
+  const profileHint = profiles.length > 0
+    ? `保存后会与内置角色指令组合生效，对全部 ${profiles.length} 个对话或子任务 Profile 均有效。`
+    : '保存后会与内置角色指令组合生效，对所有对话和子任务 Profile 均有效。';
 
   return (
     <form className="flex h-full min-h-0 flex-col" onSubmit={(event) => { event.preventDefault(); void handleSave(); }}>
@@ -505,15 +784,7 @@ export function SettingsPanel() {
         <section className="space-y-4 border-t border-line/70 pt-4">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-[11px] font-semibold text-ink">模型连接</h3>
-            <Button
-              type="button"
-              variant="soft"
-              size="sm"
-              onClick={() => void handleTest()}
-              loading={testing}
-              disabled={dirty || testing}
-              title={dirty ? '请先保存配置后再测试连接' : '测试服务端已保存配置'}
-            >{!testing && <Zap className="h-3.5 w-3.5" />}测试连接</Button>
+            <span className="text-[10px] text-faint">{dirty ? '有未保存修改' : '与服务端已同步'}</span>
           </div>
 
           {form.mode === 'live' ? (
@@ -524,8 +795,8 @@ export function SettingsPanel() {
                   <span className="text-[9px] text-faint">填入表单，保存后生效</span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {presets.map((preset) => {
-                    const active = presetMatchesForm(preset, form);
+                  {PROVIDER_PRESETS.map((preset) => {
+                    const active = presetMatchesForm(preset, form, normalizeEffectiveEndpoint);
                     return (
                       <button
                         key={preset.id}
@@ -535,11 +806,14 @@ export function SettingsPanel() {
                         className={cn(
                           'rounded-full border px-2.5 py-1 text-[10px] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
                           active
-                            ? 'border-accent/30 bg-accent/[0.08] text-accent'
+                            ? 'border-accent/30 bg-accent/[0.08] font-medium text-accent'
                             : 'border-line bg-surface/60 text-muted hover:border-accent/20 hover:text-ink',
                         )}
                       >
                         {preset.label}
+                        {preset.authenticationMode === 'ANONYMOUS' && (
+                          <span className="ml-1 opacity-75">免鉴权</span>
+                        )}
                       </button>
                     );
                   })}
@@ -547,9 +821,22 @@ export function SettingsPanel() {
               </div>
 
               <label className="block">
-                <span className={labelClass}>Provider</span>
-                <input value={form.provider} onChange={(event) => update('provider', event.target.value)} className={cn(inputClass, 'font-mono')} autoCapitalize="none" spellCheck={false} />
+                <span className={labelClass}>服务商（Provider）</span>
+                <input
+                  value={form.provider}
+                  onChange={(event) => update('provider', event.target.value)}
+                  className={cn(inputClass, 'font-mono', formValidation.errors.provider && inputErrorClass)}
+                  aria-invalid={Boolean(formValidation.errors.provider)}
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+                {formValidation.errors.provider && (
+                  <span className="mt-1 block text-[10px] leading-4 text-danger" role="alert">
+                    {formValidation.errors.provider}
+                  </span>
+                )}
               </label>
+
               <label className="block">
                 <span className={labelClass}>协议（API）</span>
                 <select
@@ -562,69 +849,156 @@ export function SettingsPanel() {
                   ))}
                 </select>
               </label>
+
               <label className="block">
-                <span className={labelClass}>Model</span>
-                <input value={form.model} onChange={(event) => update('model', event.target.value)} className={cn(inputClass, 'font-mono')} placeholder={placeholders.model} autoCapitalize="none" spellCheck={false} />
-              </label>
-              <label className="block">
-                <span className={labelClass}>Base URL / Endpoint</span>
-                <input value={form.endpoint} onChange={(event) => update('endpoint', event.target.value)} className={cn(inputClass, 'font-mono text-[11px]')} placeholder={placeholders.endpoint} inputMode="url" autoCapitalize="none" spellCheck={false} />
-                {endpointPreview.ok ? (
-                  <span className="mt-1.5 block break-all font-mono text-[10px] leading-4 text-faint">
-                    将请求：{endpointPreview.url}
-                  </span>
-                ) : (
-                  <span className="mt-1.5 block break-words font-mono text-[10px] leading-4 text-danger" role="alert">
-                    {endpointPreview.error}
+                <span className={labelClass}>模型名称（Model）</span>
+                <input
+                  value={form.model}
+                  onChange={(event) => update('model', event.target.value)}
+                  className={cn(inputClass, 'font-mono', formValidation.errors.model && inputErrorClass)}
+                  aria-invalid={Boolean(formValidation.errors.model)}
+                  placeholder={placeholders.model}
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+                {formValidation.errors.model && (
+                  <span className="mt-1 block text-[10px] leading-4 text-danger" role="alert">
+                    {formValidation.errors.model}
                   </span>
                 )}
+              </label>
+
+              <label className="block">
+                <span className={labelClass}>服务地址（Base URL / Endpoint）</span>
+                <input
+                  value={form.endpoint}
+                  onChange={(event) => update('endpoint', event.target.value)}
+                  className={cn(inputClass, 'font-mono text-[11px]', formValidation.errors.endpoint && inputErrorClass)}
+                  aria-invalid={Boolean(formValidation.errors.endpoint)}
+                  placeholder={placeholders.endpoint}
+                  inputMode="url"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+                {formValidation.errors.endpoint ? (
+                  <span className="mt-1.5 block break-words font-mono text-[10px] leading-4 text-danger" role="alert">
+                    {formValidation.errors.endpoint}
+                  </span>
+                ) : endpointPreview.ok ? (
+                  <span className="mt-1.5 block break-all font-mono text-[10px] leading-4 text-faint">
+                    将请求：{activeServerValidation?.valid && activeServerValidation.resolvedEndpoint
+                      ? activeServerValidation.resolvedEndpoint
+                      : endpointPreview.url}
+                    {validating && <span className="ml-1.5 text-muted">· 正在向服务端校验…</span>}
+                    {!validating && activeServerValidation?.valid && (
+                      <span className="ml-1.5 text-success">· 已通过服务端校验</span>
+                    )}
+                  </span>
+                ) : null}
                 {placeholders.note && (
                   <span className="mt-1 block text-[10px] leading-4 text-faint">{placeholders.note}</span>
                 )}
                 <span className="mt-1 block text-[10px] leading-4 text-faint">可填写服务根地址、版本化 Base URL 或完整协议端点，服务端会按所选协议自动补全。</span>
               </label>
 
-              <div>
-                <label className={labelClass} htmlFor="agent-api-key">API Key</label>
-                <div className="relative">
-                  <KeyRound className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
-                  <input
-                    id="agent-api-key"
-                    type={showApiKey ? 'text' : 'password'}
-                    value={apiKey}
-                    onChange={(event) => {
-                      configRevisionRef.current += 1;
-                      setApiKey(event.target.value);
-                      setClearApiKey(false);
-                      setTestResult(null);
-                    }}
-                    className={cn(inputClass, 'pl-9 pr-10 font-mono')}
-                    placeholder={config.hasApiKey ? '留空则保持服务端已有 Key' : '输入新的 API Key'}
-                    autoComplete="new-password"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                  />
-                  <button type="button" onClick={() => setShowApiKey((current) => !current)} className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-faint hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}>
-                    {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              <section className="space-y-3 border-t border-line/70 pt-4">
+                <h4 className="text-[11px] font-semibold text-ink">身份验证</h4>
+                <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-line bg-subtle/50 p-1" role="group" aria-label="身份验证方式">
+                  <button
+                    type="button"
+                    aria-pressed={!isAnonymous}
+                    onClick={() => changeAuthMode('API_KEY')}
+                    className={cn(
+                      'flex h-8 items-center justify-center gap-1.5 rounded-lg text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                      !isAnonymous ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink',
+                    )}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                    API Key 认证
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={isAnonymous}
+                    onClick={() => changeAuthMode('ANONYMOUS')}
+                    className={cn(
+                      'flex h-8 items-center justify-center gap-1.5 rounded-lg text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                      isAnonymous ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink',
+                    )}
+                  >
+                    <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
+                    无需认证
                   </button>
                 </div>
-                <div className="mt-2 rounded-lg bg-subtle/70 px-2.5 py-2 font-mono text-[10px] leading-4 text-faint">
-                  <div>来源 · {config.apiKeySource || (config.hasApiKey ? '服务端已配置' : '未配置')}</div>
-                  <div className="mt-0.5">掩码 · {config.apiKeyMask || (config.hasApiKey ? '••••••••' : '—')}</div>
-                </div>
-                {credentialDestinationChanged && (
-                  <p className="mt-2 rounded-lg bg-warning/10 px-2 py-1.5 text-[10px] leading-4 text-warning" role="status">
-                    目标地址或协议已变更，保存后不会复用原目标的已保存 Key。
-                  </p>
+
+                {isAnonymous ? (
+                  <div className="flex items-start gap-2 rounded-xl border border-line/80 bg-surface/60 px-3 py-2.5 text-[10px] leading-4 text-muted">
+                    <ShieldOff className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                    <div>
+                      <p className="font-medium text-ink">本地免鉴权模式</p>
+                      <p className="mt-0.5 text-faint">适用于 Ollama、vLLM、LM Studio 等无需 API Key 的本地或内网服务，请求不会携带鉴权头。</p>
+                    </div>
+                  </div>
+                ) : (
+                  <div>
+                    <label className={labelClass} htmlFor="agent-api-key">API Key</label>
+                    <div className="relative">
+                      <KeyRound className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
+                      <input
+                        id="agent-api-key"
+                        type={showApiKey ? 'text' : 'password'}
+                        value={apiKey}
+                        onChange={(event) => setApiKeyValue(event.target.value)}
+                        className={cn(inputClass, 'pl-9 pr-10 font-mono', formValidation.errors.apiKey && inputErrorClass)}
+                        aria-invalid={Boolean(formValidation.errors.apiKey)}
+                        placeholder={apiKeyPlaceholder}
+                        autoComplete="new-password"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKey((current) => !current)}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-faint hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                        aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                      >
+                        {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                    {formValidation.errors.apiKey && (
+                      <span className="mt-1 block text-[10px] leading-4 text-danger" role="alert">
+                        {formValidation.errors.apiKey}
+                      </span>
+                    )}
+                    <div className="mt-2 rounded-lg bg-subtle/70 px-2.5 py-2 font-mono text-[10px] leading-4 text-faint">
+                      <div className="font-sans text-[10px] font-medium text-muted">
+                        {dirty ? '当前已保存凭据' : '已保存凭据'}
+                      </div>
+                      <div className="mt-1">来源 · {formatApiKeySource(config.apiKeySource, config.hasApiKey)}</div>
+                      <div className="mt-0.5">掩码 · {config.apiKeyMask || (config.hasApiKey ? '••••••••' : '—')}</div>
+                    </div>
+                    {showDestinationWarning && (
+                      <p className="mt-2 rounded-lg bg-warning/10 px-2 py-1.5 text-[10px] leading-4 text-warning" role="status">
+                        目标地址、协议或认证方式已变更，保存后不会复用原目标的已保存 Key。
+                      </p>
+                    )}
+                    {showManualClearOption && (
+                      <label className="mt-2 flex cursor-pointer items-center gap-2 text-[11px] text-muted">
+                        <input
+                          type="checkbox"
+                          checked={clearApiKey}
+                          onChange={(event) => setClearApiKeyValue(event.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-line accent-[rgb(var(--accent))]"
+                        />
+                        清除手动配置的密钥，保留环境配置
+                      </label>
+                    )}
+                    <p className="mt-2 flex items-start gap-1.5 text-[10px] leading-4 text-faint">
+                      <ShieldCheck className="mt-0.5 h-3 w-3 shrink-0" />
+                      API Key 仅随本次保存请求发送，绝不写入 localStorage。
+                    </p>
+                  </div>
                 )}
-                {showManualClearOption && (
-                  <label className="mt-2 flex cursor-pointer items-center gap-2 text-[11px] text-muted">
-                    <input type="checkbox" checked={clearApiKey} onChange={(event) => { configRevisionRef.current += 1; setClearApiKey(event.target.checked); if (event.target.checked) setApiKey(''); setTestResult(null); }} className="h-3.5 w-3.5 rounded border-line accent-[rgb(var(--accent))]" />
-                    保存时清除服务端已有 Key
-                  </label>
-                )}
-                <p className="mt-2 flex items-start gap-1.5 text-[10px] leading-4 text-faint"><ShieldCheck className="mt-0.5 h-3 w-3 shrink-0" />API Key 仅随本次保存请求发送，绝不写入 localStorage。</p>
-              </div>
+              </section>
             </>
           ) : (
             <div className="flex items-start gap-2.5 rounded-xl border border-line/80 bg-surface/60 px-3 py-3">
@@ -636,14 +1010,12 @@ export function SettingsPanel() {
             </div>
           )}
 
-          {dirty && (
-            <p className="rounded-lg bg-warning/10 px-2 py-1.5 text-[10px] leading-4 text-warning">
-              请先保存配置后再测试连接；当前有未保存修改。
-            </p>
-          )}
-          <p className="text-[10px] leading-4 text-muted">测试服务端<span className="font-medium">已保存</span>配置并返回真实延迟与模型回复。</p>
           {testResult && (
-            <div className={cn('animate-fade-slide rounded-xl border bg-surface p-3', testResult.ok ? 'border-success/20' : 'border-danger/20')} role="status">
+            <div
+              ref={testResultRef}
+              className={cn('animate-fade-slide rounded-xl border bg-surface p-3', testResult.ok ? 'border-success/20' : 'border-danger/20')}
+              role="status"
+            >
               <div className="flex items-center gap-2">
                 {testResult.ok ? <CheckCircle2 className="h-4 w-4 text-success" /> : <XCircle className="h-4 w-4 text-danger" />}
                 <span className={cn('text-xs font-semibold', testResult.ok ? 'text-success' : 'text-danger')}>{testResult.ok ? '连接成功' : '测试失败'}</span>
@@ -657,9 +1029,10 @@ export function SettingsPanel() {
         </section>
 
         <section className="space-y-3.5 border-t border-line/70 pt-4">
+          <h3 className="text-[11px] font-semibold text-ink">运行参数</h3>
           <div className="grid grid-cols-2 gap-3">
             <label>
-              <span className={labelClass}>Thinking Level</span>
+              <span className={labelClass}>推理强度</span>
               <select
                 value={(form.thinkingLevel || 'medium').toLowerCase()}
                 onChange={(event) => update('thinkingLevel', event.target.value)}
@@ -673,7 +1046,7 @@ export function SettingsPanel() {
               </select>
             </label>
             <label>
-              <span className={labelClass}>Tool Execution Mode</span>
+              <span className={labelClass}>工具执行方式</span>
               <select
                 value={form.toolExecutionMode}
                 onChange={(event) => update('toolExecutionMode', normalizeToolExecutionMode(event.target.value))}
@@ -685,13 +1058,41 @@ export function SettingsPanel() {
             </label>
           </div>
           <label className="block">
-            <span className={labelClass}>Max Turns</span>
-            <input type="number" min={1} max={100} step={1} value={form.maxTurns} onChange={(event) => update('maxTurns', Number(event.target.value))} className={cn(inputClass, 'font-mono tabular-nums')} />
+            <span className={labelClass}>最大轮次</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={maxTurnsText}
+              onChange={(event) => handleMaxTurnsChange(event.target.value)}
+              className={cn(inputClass, 'font-mono tabular-nums', formValidation.errors.maxTurns && inputErrorClass)}
+              aria-invalid={Boolean(formValidation.errors.maxTurns)}
+              placeholder="1 - 100"
+            />
+            {formValidation.errors.maxTurns && (
+              <span className="mt-1 block text-[10px] leading-4 text-danger" role="alert">
+                {formValidation.errors.maxTurns}
+              </span>
+            )}
           </label>
           <label className="block">
-            <span className={labelClass}>System Prompt</span>
-            <textarea value={form.systemPrompt} onChange={(event) => update('systemPrompt', event.target.value)} rows={5} className="w-full resize-y rounded-xl border border-line bg-surface p-3 text-xs leading-5 text-ink outline-none transition placeholder:text-faint focus:border-accent/45 focus:ring-2 focus:ring-accent/10" placeholder="可选：为当前模型指定角色、约束与输出风格…" />
-            <span className="mt-1 block text-[10px] leading-4 text-faint">保存后会与内置角色指令组合生效，对全部 3 个对话或子任务 Profile 均有效。</span>
+            <span className={labelClass}>系统提示词</span>
+            <textarea
+              value={form.systemPrompt}
+              onChange={(event) => update('systemPrompt', event.target.value)}
+              rows={5}
+              className={cn(
+                'w-full resize-y rounded-xl border border-line bg-surface p-3 text-xs leading-5 text-ink outline-none transition placeholder:text-faint focus:border-accent/45 focus:ring-2 focus:ring-accent/10',
+                formValidation.errors.systemPrompt && inputErrorClass,
+              )}
+              aria-invalid={Boolean(formValidation.errors.systemPrompt)}
+              placeholder="可选：为当前模型指定角色、约束与输出风格…"
+            />
+            {formValidation.errors.systemPrompt && (
+              <span className="mt-1 block text-[10px] leading-4 text-danger" role="alert">
+                {formValidation.errors.systemPrompt}
+              </span>
+            )}
+            <span className="mt-1 block text-[10px] leading-4 text-faint">{profileHint}</span>
           </label>
         </section>
 
@@ -736,13 +1137,19 @@ export function SettingsPanel() {
               <label>
                 <span className={labelClass}>保留近期 Token</span>
                 <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={form.keepRecentTokens ?? 16384}
-                  onChange={(event) => update('keepRecentTokens', Math.max(1, Math.floor(Number(event.target.value) || 1)))}
-                  className={cn(inputClass, 'font-mono tabular-nums')}
+                  type="text"
+                  inputMode="numeric"
+                  value={keepRecentTokensText}
+                  onChange={(event) => handleKeepRecentTokensChange(event.target.value)}
+                  className={cn(inputClass, 'font-mono tabular-nums', formValidation.errors.keepRecentTokens && inputErrorClass)}
+                  aria-invalid={Boolean(formValidation.errors.keepRecentTokens)}
+                  placeholder=">= 1"
                 />
+                {formValidation.errors.keepRecentTokens && (
+                  <span className="mt-1 block text-[10px] leading-4 text-danger" role="alert">
+                    {formValidation.errors.keepRecentTokens}
+                  </span>
+                )}
               </label>
             </div>
 
@@ -800,16 +1207,51 @@ export function SettingsPanel() {
         </details>
       </div>
 
-      <footer className="safe-bottom flex shrink-0 items-center gap-2 border-t border-line bg-sidebar/95 px-4 py-3 backdrop-blur">
+      <footer className="safe-bottom flex shrink-0 flex-wrap items-center gap-2 border-t border-line bg-sidebar/95 px-4 py-3 backdrop-blur">
         <div className="min-w-0 flex-1 text-[11px] leading-4 text-faint">
-          {dirty ? <span className="flex items-center gap-1.5 text-warning"><span className="h-1.5 w-1.5 rounded-full bg-warning" />有未保存修改</span> : '配置已同步'}
+          {!formValidation.valid ? (
+            <span className="flex items-center gap-1.5 text-danger" role="alert">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
+              <span className="truncate">{formValidation.summary}</span>
+            </span>
+          ) : awaitingServerValidation ? (
+            <span className="flex items-center gap-1.5 text-muted" role="status">
+              <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
+              正在校验连接配置…
+            </span>
+          ) : dirty ? (
+            <span className="flex items-center gap-1.5 text-warning">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+              有未保存修改
+            </span>
+          ) : (
+            '配置已同步'
+          )}
         </div>
+        <Button
+          type="button"
+          variant="soft"
+          size="sm"
+          onClick={() => void handleTest()}
+          loading={testing}
+          disabled={dirty || testing}
+          title={dirty ? '请先保存配置后再测试连接' : '测试服务端已保存配置'}
+        >
+          {!testing && <Zap className="h-3.5 w-3.5" />}测试连接
+        </Button>
         {dirty && (
           <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={handleDiscardDraft}>
             放弃
           </Button>
         )}
-        <Button type="submit" variant="primary" size="sm" loading={saving} disabled={saving || !dirty} className="min-w-[96px]">
+        <Button
+          type="submit"
+          variant="primary"
+          size="sm"
+          loading={saving}
+          disabled={saving || !dirty || !formValidation.canSave}
+          className="min-w-[88px]"
+        >
           {!saving && <Save className="h-3.5 w-3.5" />}保存配置
         </Button>
       </footer>

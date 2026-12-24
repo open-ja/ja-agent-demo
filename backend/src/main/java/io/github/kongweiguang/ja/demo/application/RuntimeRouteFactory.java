@@ -62,35 +62,71 @@ final class RuntimeRouteFactory {
                 compaction.getKeepRecentTurns());
     }
 
+    /**
+     * Resolves a {@link RuntimeConfig} once into an immutable {@link ResolvedRoute} carrying the
+     * expanded endpoint URI and canonical {@code scheme://host:port} origin.
+     *
+     * <p>Resolving once guarantees credential scoping, {@code ModelRef} construction, and
+     * capability lookup agree even when the user supplies Gemini {@code {model}} /
+     * {@code {modelId}} template URLs.
+     */
+    static ResolvedRoute resolveRoute(RuntimeConfig config) {
+        java.util.Objects.requireNonNull(config, "config");
+        if (config.isDemo()) {
+            return new ResolvedRoute(config, URI.create("http://localhost/demo-sim"), null);
+        }
+        String configured = config.endpoint();
+        if (configured == null || configured.isBlank()) {
+            configured = RuntimeConfig.defaultEndpoint(config.provider(), config.api());
+        }
+        String trimmed = configured.trim();
+        URI resolved = endpoint(config, trimmed);
+        String origin = ModelRouteSupport.normalizedOrigin(resolved);
+        if (origin == null || origin.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Invalid model endpoint " + ModelRouteSupport.redactEndpoint(trimmed)
+                            + ": missing origin");
+        }
+        return new ResolvedRoute(config, resolved, origin);
+    }
+
     /** Converts public settings to a provider-neutral model route with truthful vendor defaults. */
     static ModelRef modelRef(RuntimeConfig config) {
-        return modelRef(config, null);
+        return modelRef(resolveRoute(config), null);
     }
 
     /**
      * Converts public settings to a provider-neutral model route with truthful capability resolution.
+     */
+    static ModelRef modelRef(RuntimeConfig config, DemoProperties demoProperties) {
+        return modelRef(resolveRoute(config), demoProperties);
+    }
+
+    /**
+     * Converts a pre-resolved route to a provider-neutral {@link ModelRef} without re-parsing URLs.
      *
      * <p>Capabilities are resolved from an explicit route+model matrix keyed by exact normalized
      * origin and verified model family. Demo mode declares full simulated capabilities; verified
-     * OpenAI/Anthropic official origins with known multimodal model families advertise image/PDF;
-     * DeepSeek, Magpie, unknown models, and arbitrary gateways stay conservative so backend
-     * validation, structured-output strategy, and the capabilities endpoint all share one truthful
-     * source. Explicit route-scoped overrides in {@link DemoProperties} take precedence.
+     * OpenAI/Anthropic/Gemini official origins with known multimodal model families advertise
+     * image/PDF; DeepSeek, Magpie, unknown models, and arbitrary gateways stay conservative so
+     * backend validation, structured-output strategy, and the capabilities endpoint all share one
+     * truthful source. Explicit route-scoped overrides in {@link DemoProperties} take precedence.
      */
-    static ModelRef modelRef(RuntimeConfig config, DemoProperties demoProperties) {
+    static ModelRef modelRef(ResolvedRoute route, DemoProperties demoProperties) {
+        RuntimeConfig config = route.config();
         if (config.isDemo()) {
             return new ModelRef(
                     "demo", config.model(), DemoSimulatedProvider.API,
-                    URI.create("http://localhost/demo-sim"), null,
+                    route.endpoint(), null,
                     CompatibilityProfile.standard(),
                     demoCapabilities(demoProperties));
         }
         String api = config.api();
         String provider = config.provider();
-        URI endpoint = endpoint(config);
+        URI endpoint = route.endpoint();
+        String origin = route.normalizedOrigin();
         CompatibilityProfile compatibility;
-        if (ModelApi.OPENAI_COMPLETIONS.equals(api)
-                && DEEPSEEK_ORIGIN.equals(DemoCredentialResolver.normalizedOrigin(config))) {
+        if (ModelApi.OPENAI_COMPLETIONS.equals(api) && DEEPSEEK_ORIGIN.equals(origin)) {
             compatibility = CompatibilityProfile.builder()
                     .supportsStreamUsage(true)
                     .supportsReasoningEffort(false)
@@ -99,7 +135,7 @@ final class RuntimeRouteFactory {
         } else {
             compatibility = ModelRouteSupport.defaultCompatibility(api, endpoint);
         }
-        ModelCapabilities capabilities = resolveCapabilities(config, endpoint, demoProperties);
+        ModelCapabilities capabilities = resolveCapabilities(route, demoProperties);
         ModelRef modelRef = new ModelRef(
                 provider,
                 config.model(),
@@ -108,7 +144,7 @@ final class RuntimeRouteFactory {
                 config.credentialId(),
                 compatibility,
                 capabilities);
-        return ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(config.credentialId())
+        return config.isAnonymous()
                 ? modelRef.withoutCredential()
                 : modelRef;
     }
@@ -121,8 +157,9 @@ final class RuntimeRouteFactory {
      * defaults for everything else (unknown models, arbitrary gateways, DeepSeek, Magpie).
      */
     private static ModelCapabilities resolveCapabilities(
-            RuntimeConfig config, URI endpoint, DemoProperties demoProperties) {
-        String origin = DemoCredentialResolver.normalizedOrigin(config);
+            ResolvedRoute route, DemoProperties demoProperties) {
+        RuntimeConfig config = route.config();
+        String origin = route.normalizedOrigin();
         DemoProperties.CapabilityOverride override = demoProperties == null
                 ? null
                 : demoProperties.findCapabilityOverride(
@@ -130,7 +167,6 @@ final class RuntimeRouteFactory {
         if (override != null) {
             return override.toCapabilities();
         }
-        String provider = config.provider();
         String model = config.model() == null ? "" : config.model().toLowerCase(Locale.ROOT);
 
         if (OPENAI_ORIGIN.equals(origin)) {
@@ -379,11 +415,20 @@ final class RuntimeRouteFactory {
                 ? current.overflowRecoveryEnabled()
                 : update.overflowRecoveryEnabled();
 
+        String requestedAuthMode = update.authenticationMode() == null
+                || update.authenticationMode().isBlank()
+                ? null
+                : RuntimeConfig.normalizeAuthenticationMode(update.authenticationMode());
+
         // Disabled live-form values must not leak into a deliberately selected demo route.
         if (requestedMode != null && RuntimeConfig.DEMO_MODE.equalsIgnoreCase(requestedMode)) {
+            if (update.apiKey() != null) {
+                throw new IllegalArgumentException("apiKey cannot be supplied in demo mode");
+            }
             return new RuntimeConfig(
                     RuntimeConfig.DEMO_MODE, "demo", DemoSimulatedProvider.API, RuntimeConfig.DEMO_MODEL,
                     "", thinking, prompt, executionMode, maxTurns, "DEMO_API_KEY",
+                    RuntimeConfig.AUTH_API_KEY,
                     autoCompactEnabled, contextWindowTokens, outputReserveTokens, autoCompactThreshold,
                     keepRecentTokens, keepRecentTurns, summaryMode,
                     observationPruningEnabled, overflowRecoveryEnabled);
@@ -415,6 +460,9 @@ final class RuntimeRouteFactory {
                 && !ModelApi.GOOGLE_GEMINI.equals(api)) {
             throw new IllegalArgumentException("Unsupported api: " + api);
         }
+        if (demoRequested && update.apiKey() != null) {
+            throw new IllegalArgumentException("apiKey cannot be supplied in demo mode");
+        }
         boolean routeChanged = !api.equals(current.api());
         String provider = update.provider() == null || update.provider().isBlank()
                 ? routeChanged ? RuntimeConfig.defaultProvider(api) : current.provider()
@@ -423,16 +471,41 @@ final class RuntimeRouteFactory {
             provider = "demo";
         }
         boolean providerChanged = !provider.equals(current.provider());
+        String authenticationMode;
+        if (demoRequested) {
+            authenticationMode = RuntimeConfig.AUTH_API_KEY;
+        } else if (requestedAuthMode != null) {
+            authenticationMode = requestedAuthMode;
+        } else if (routeChanged || providerChanged || current.isDemo()) {
+            authenticationMode = RuntimeConfig.AUTH_API_KEY;
+        } else {
+            authenticationMode = current.authenticationMode();
+        }
+        if (!demoRequested
+                && RuntimeConfig.AUTH_ANONYMOUS.equals(authenticationMode)
+                && update.apiKey() != null) {
+            throw new IllegalArgumentException(
+                    "apiKey cannot be supplied when authenticationMode is ANONYMOUS");
+        }
         String model = demoRequested ? RuntimeConfig.DEMO_MODEL
                 : update.model() == null || update.model().isBlank()
                         ? routeChanged || providerChanged
                                 ? RuntimeConfig.defaultModel(provider, api)
                                 : current.model()
                         : update.model().trim();
-        String credentialId = demoRequested ? "DEMO_API_KEY"
-                : routeChanged || providerChanged
-                        ? RuntimeConfig.defaultCredentialId(provider)
-                        : current.credentialId();
+        String credentialId;
+        if (demoRequested) {
+            credentialId = "DEMO_API_KEY";
+        } else if (RuntimeConfig.AUTH_ANONYMOUS.equals(authenticationMode)) {
+            credentialId = ModelRef.ANONYMOUS_CREDENTIAL_ID;
+        } else if (routeChanged
+                || providerChanged
+                || current.isAnonymous()
+                || ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(current.credentialId())) {
+            credentialId = RuntimeConfig.defaultCredentialId(provider);
+        } else {
+            credentialId = current.credentialId();
+        }
         String endpoint = demoRequested ? "" : update.endpoint() == null
                 ? routeChanged || providerChanged
                         ? RuntimeConfig.defaultEndpoint(provider, api)
@@ -444,18 +517,14 @@ final class RuntimeRouteFactory {
         return new RuntimeConfig(
                 demoRequested ? RuntimeConfig.DEMO_MODE : RuntimeConfig.LIVE_MODE,
                 provider, api, model, endpoint, thinking, prompt, executionMode, maxTurns, credentialId,
+                authenticationMode,
                 autoCompactEnabled, contextWindowTokens, outputReserveTokens, autoCompactThreshold,
                 keepRecentTokens, keepRecentTurns, summaryMode,
                 observationPruningEnabled, overflowRecoveryEnabled);
     }
 
     /** Resolves a complete endpoint, delegating validation and expansion to Ja's route support. */
-    private static URI endpoint(RuntimeConfig config) {
-        String configured = config.endpoint();
-        if (configured == null || configured.isBlank()) {
-            configured = RuntimeConfig.defaultEndpoint(config.provider(), config.api());
-        }
-        String trimmed = configured.trim();
+    private static URI endpoint(RuntimeConfig config, String trimmed) {
         try {
             return ModelRouteSupport.resolveEndpoint(config.api(), config.model(), trimmed);
         } catch (IllegalArgumentException | JaException error) {

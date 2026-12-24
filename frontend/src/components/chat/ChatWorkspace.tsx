@@ -70,6 +70,7 @@ interface WorkspaceSubmitOptions {
   outputContractId?: string | null;
   outputStrategy?: string;
   source?: 'composer' | 'shortcut';
+  consumeStagedAttachments?: boolean;
 }
 
 type SessionDetailWithDelegation = SessionDetail & {
@@ -191,7 +192,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     nodes.some((node) => node.parentId === branchTipId)
     || (latestNode && latestNode.id !== branchTipId && !latestNode.onActivePath)
   ));
-  const activeOutcome = activeOutcomeIntentId
+  const authoritativeOutcomeUnknown = interactionState.kind === 'awaiting_reconciliation';
+  const activeOutcome = authoritativeOutcomeUnknown && activeOutcomeIntentId
     ? unknownOutcomes.find((item) => item.intentId === activeOutcomeIntentId) ?? null
     : null;
 
@@ -314,6 +316,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   }
 
   function handleInspectOutcome(call: ToolCall): void {
+    if (!authoritativeOutcomeUnknown) return;
     const matched = unknownOutcomes.find((item) =>
       (call.intentId && item.intentId === call.intentId)
       || item.toolCallId === call.id);
@@ -392,7 +395,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
           onBranch={branchTo}
           onPreviewAttachment={setPreviewAttachment}
           onJumpToEntry={handleJumpToEntry}
-          onInspectOutcome={handleInspectOutcome}
+          onInspectOutcome={interactionState.kind === 'awaiting_reconciliation' ? handleInspectOutcome : undefined}
         />
       </div>
     );
@@ -685,18 +688,18 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
             <Button
               type="button"
               variant="secondary"
-              size="sm"
+              size="xs"
               loading={reconcilingAdmission || pendingAdmissionRecovery.status === 'CHECKING'}
               disabled={reconcilingAdmission || pendingAdmissionRecovery.status === 'CHECKING'}
               onClick={() => void handleReconcileAdmission()}
-              className="h-7 px-2.5 text-[11px]"
             >
               核对提交状态
             </Button>
             <IconButton
               label="忽略提交核对提示"
+              size="xs"
+              variant="warning-ghost"
               onClick={() => dismissPendingAdmission()}
-              className="h-7 w-7 text-warning/80 hover:bg-warning/15 hover:text-warning"
             >
               <X className="h-3.5 w-3.5" />
             </IconButton>
@@ -863,17 +866,17 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                         <Button
                           type="button"
                           variant="secondary"
-                          size="sm"
+                          size="xs"
                           onClick={() => void handleCopyFailureDiagnostic()}
-                          className="h-7 px-2.5 text-[11px]"
                         >
                           {failureCopied ? <Check className="h-3 w-3 text-success" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
                           {failureCopied ? '已复制' : '复制诊断'}
                         </Button>
                         <IconButton
                           label="关闭失败提示"
+                          size="xs"
+                          variant="danger-ghost"
                           onClick={() => dismissTerminalFailure()}
-                          className="h-7 w-7 text-danger/80 hover:bg-danger/10 hover:text-danger"
                         >
                           <X className="h-3.5 w-3.5" />
                         </IconButton>
@@ -881,7 +884,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                     </div>
                   </div>
                 )}
-                {unknownOutcomes.length > 0 && (
+                {authoritativeOutcomeUnknown && unknownOutcomes.length > 0 && (
                   <div className="space-y-2">
                     {unknownOutcomes.map((item) => (
                       <div
@@ -905,6 +908,18 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                         </Button>
                       </div>
                     ))}
+                  </div>
+                )}
+                {!authoritativeOutcomeUnknown && interactionState.hasPendingOutcomeWarning && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex items-start gap-2 rounded-xl border border-warning/30 bg-warning/[0.08] px-4 py-2.5 text-xs text-warning"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 leading-5">
+                      检测到 {interactionState.pendingOutcomeCount} 项工具执行结果待确认，当前运行仍在收口中，请等待进入核对状态后再人工处置。
+                    </span>
                   </div>
                 )}
                 {loopGuardNotices.length > 0 && (
@@ -947,8 +962,22 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
               className="absolute bottom-4 left-1/2 flex h-9 -translate-x-1/2 animate-toast-in items-center gap-2 rounded-full border border-line bg-surface/95 px-3.5 text-xs font-medium text-muted shadow-float backdrop-blur transition-colors hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               <ArrowDown className="h-4 w-4" /> 回到底部
-              {pendingApproval && <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-warning" title="有待审批事项" />}
-              {isRunning && !pendingApproval && <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" />}
+              {interactionState.isBlocked && (
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 animate-soft-pulse rounded-full',
+                    interactionState.tone === 'danger'
+                      ? 'bg-danger'
+                      : interactionState.tone === 'accent'
+                        ? 'bg-accent'
+                        : 'bg-warning',
+                  )}
+                  title={interactionState.headerLabel}
+                />
+              )}
+              {!interactionState.isBlocked && isRunning && (
+                <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" title={interactionState.headerLabel} />
+              )}
             </button>
           )}
         </div>

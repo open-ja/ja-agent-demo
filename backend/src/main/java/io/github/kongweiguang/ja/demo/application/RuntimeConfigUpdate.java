@@ -23,6 +23,7 @@ public record RuntimeConfigUpdate(
         Integer maxTurns,
         @JsonIgnore String apiKey,
         Boolean clearApiKey,
+        String authenticationMode,
         Boolean autoCompactEnabled,
         Integer contextWindowTokens,
         Integer outputReserveTokens,
@@ -32,7 +33,7 @@ public record RuntimeConfigUpdate(
         String summaryMode,
         Boolean observationPruningEnabled,
         Boolean overflowRecoveryEnabled) {
-    /** Backward-compatible partial update leaving all compaction settings unchanged. */
+    /** Backward-compatible partial update leaving authenticationMode and compaction settings unchanged. */
     public RuntimeConfigUpdate(
             String mode,
             String provider,
@@ -65,7 +66,54 @@ public record RuntimeConfigUpdate(
                 null,
                 null,
                 null,
+                null,
                 null);
+    }
+
+    /** Backward-compatible partial update leaving authenticationMode unchanged. */
+    public RuntimeConfigUpdate(
+            String mode,
+            String provider,
+            String api,
+            String model,
+            String endpoint,
+            ThinkingLevel thinkingLevel,
+            String systemPrompt,
+            ToolExecutionMode toolExecutionMode,
+            Integer maxTurns,
+            String apiKey,
+            Boolean clearApiKey,
+            Boolean autoCompactEnabled,
+            Integer contextWindowTokens,
+            Integer outputReserveTokens,
+            Double autoCompactThreshold,
+            Integer keepRecentTokens,
+            Integer keepRecentTurns,
+            String summaryMode,
+            Boolean observationPruningEnabled,
+            Boolean overflowRecoveryEnabled) {
+        this(
+                mode,
+                provider,
+                api,
+                model,
+                endpoint,
+                thinkingLevel,
+                systemPrompt,
+                toolExecutionMode,
+                maxTurns,
+                apiKey,
+                clearApiKey,
+                null,
+                autoCompactEnabled,
+                contextWindowTokens,
+                outputReserveTokens,
+                autoCompactThreshold,
+                keepRecentTokens,
+                keepRecentTurns,
+                summaryMode,
+                observationPruningEnabled,
+                overflowRecoveryEnabled);
     }
 
     /** Prevents accidental credential disclosure through diagnostic string conversion. */
@@ -80,6 +128,7 @@ public record RuntimeConfigUpdate(
                 + ", maxTurns=" + maxTurns
                 + ", apiKey=<redacted>"
                 + ", clearApiKey=" + clearApiKey
+                + ", authenticationMode=" + authenticationMode
                 + ", autoCompactEnabled=" + autoCompactEnabled
                 + ", contextWindowTokens=" + contextWindowTokens
                 + ", outputReserveTokens=" + outputReserveTokens

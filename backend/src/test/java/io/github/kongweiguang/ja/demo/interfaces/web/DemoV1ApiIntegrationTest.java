@@ -21,6 +21,9 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -155,6 +158,7 @@ class DemoV1ApiIntegrationTest {
         assertThat(first.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
         String runId = first.getBody().path("runId").asText();
         assertThat(first.getBody().path("operationKey").asText()).isEqualTo(opKey);
+        assertThat(first.getBody().path("cursor").asLong(-1L)).isZero();
 
         ResponseEntity<JsonNode> replay = rest.postForEntity(
                 "/api/v1/sessions/{sid}/runs", body, JsonNode.class, sessionId);
@@ -549,6 +553,150 @@ class DemoV1ApiIntegrationTest {
         assertAllFramesUseEpoch(reconnect.frames(), expectedEpoch);
         assertThat(reconnect.frames().stream().map(SseFrame::deliveryMode)).contains("REPLAY");
         assertThat(reconnect.frames().stream().map(SseFrame::eventName)).contains("run.completed");
+    }
+
+    /**
+     * Verifies the full ANONYMOUS <-> API_KEY lifecycle over REST, rejection of illegal
+     * combinations, manual secret clearing on entering ANONYMOUS/demo, keyless MockWebServer
+     * probing without Authorization header, POST /config/validate side-effect safety, and
+     * Actuator health staying UP after runtime hot-swaps.
+     */
+    @Test
+    void anonymousModeLifecycleValidatePreviewAndActuatorHealthAcrossHotSwap() throws Exception {
+        // 1. Seed a manual key on a live route.
+        Map<String, Object> apiKeyBody = new HashMap<>();
+        apiKeyBody.put("mode", "live");
+        apiKeyBody.put("provider", "custom-gateway");
+        apiKeyBody.put("api", "openai-completions");
+        apiKeyBody.put("model", "gpt-4o-mini");
+        apiKeyBody.put("endpoint", "https://gateway.example.com/v1");
+        apiKeyBody.put("authenticationMode", "API_KEY");
+        apiKeyBody.put("apiKey", "sk-secret-to-clear");
+        ResponseEntity<JsonNode> seeded = rest.exchange(
+                "/api/v1/config", HttpMethod.PUT, new HttpEntity<>(apiKeyBody), JsonNode.class);
+        assertThat(seeded.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(seeded.getBody().path("authenticationMode").asText()).isEqualTo("API_KEY");
+        assertThat(seeded.getBody().path("hasApiKey").asBoolean()).isTrue();
+
+        // 2. Reject ANONYMOUS + apiKey and demo + apiKey with 400.
+        ResponseEntity<JsonNode> badAnon = rest.exchange(
+                "/api/v1/config",
+                HttpMethod.PUT,
+                new HttpEntity<>(Map.of(
+                        "mode", "live",
+                        "authenticationMode", "ANONYMOUS",
+                        "apiKey", "sk-must-reject")),
+                JsonNode.class);
+        assertThat(badAnon.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        ResponseEntity<JsonNode> badDemo = rest.exchange(
+                "/api/v1/config",
+                HttpMethod.PUT,
+                new HttpEntity<>(Map.of("mode", "demo", "apiKey", "sk-must-reject")),
+                JsonNode.class);
+        assertThat(badDemo.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        // 3. POST /config/validate previews valid and invalid routes without mutating or echoing secrets.
+        ResponseEntity<JsonNode> validPreview = rest.postForEntity(
+                "/api/v1/config/validate",
+                Map.of(
+                        "mode", "live",
+                        "provider", "google",
+                        "api", "google-gemini",
+                        "model", "gemini-2.5-flash",
+                        "endpoint", "https://generativelanguage.googleapis.com/v1beta/models/"
+                                + "{modelId}:streamGenerateContent?alt=sse"),
+                JsonNode.class);
+        assertThat(validPreview.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(validPreview.getBody().path("valid").asBoolean()).isTrue();
+        assertThat(validPreview.getBody().path("normalizedOrigin").asText())
+                .isEqualTo("https://generativelanguage.googleapis.com:443");
+        assertThat(validPreview.getBody().path("resolvedEndpoint").asText())
+                .contains("/gemini-2.5-flash:streamGenerateContent?alt=sse");
+
+        ResponseEntity<JsonNode> invalidPreview = rest.postForEntity(
+                "/api/v1/config/validate",
+                Map.of(
+                        "mode", "live",
+                        "authenticationMode", "ANONYMOUS",
+                        "apiKey", "sk-never-echo-me"),
+                JsonNode.class);
+        assertThat(invalidPreview.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(invalidPreview.getBody().path("valid").asBoolean()).isFalse();
+        assertThat(invalidPreview.getBody().path("error").asText()).contains("ANONYMOUS");
+        assertThat(invalidPreview.getBody().toString()).doesNotContain("sk-never-echo-me");
+
+        // Config must remain untouched after validate preview.
+        JsonNode unchanged = rest.getForObject("/api/v1/config", JsonNode.class);
+        assertThat(unchanged.path("provider").asText()).isEqualTo("custom-gateway");
+        assertThat(unchanged.path("hasApiKey").asBoolean()).isTrue();
+
+        // 4. Switch to ANONYMOUS against MockWebServer and confirm keyless probe sends no Authorization header.
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse()
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,"
+                            + "\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n"
+                            + "data: [DONE]\n\n"));
+            server.start();
+            String baseUrl = server.url("/v1").toString();
+
+            ResponseEntity<JsonNode> anonSaved = rest.exchange(
+                    "/api/v1/config",
+                    HttpMethod.PUT,
+                    new HttpEntity<>(Map.of(
+                            "mode", "live",
+                            "provider", "ollama",
+                            "api", "openai-completions",
+                            "model", "llama3.2",
+                            "endpoint", baseUrl,
+                            "authenticationMode", "ANONYMOUS")),
+                    JsonNode.class);
+            assertThat(anonSaved.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(anonSaved.getBody().path("authenticationMode").asText()).isEqualTo("ANONYMOUS");
+            assertThat(anonSaved.getBody().path("hasApiKey").asBoolean()).isFalse();
+            assertThat(anonSaved.getBody().path("apiKeySource").asText()).isEqualTo("none");
+
+            ResponseEntity<JsonNode> probe = rest.postForEntity("/api/v1/config/test", null, JsonNode.class);
+            assertThat(probe.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(probe.getBody().path("ok").asBoolean()).isTrue();
+            RecordedRequest recorded = server.takeRequest(5, TimeUnit.SECONDS);
+            assertThat(recorded).isNotNull();
+            assertThat(recorded.getHeader("Authorization")).isNull();
+        }
+
+        // 5. Switch back to API_KEY: manual key must NOT resurrect and default credentialId is restored.
+        ResponseEntity<JsonNode> backToApiKey = rest.exchange(
+                "/api/v1/config",
+                HttpMethod.PUT,
+                new HttpEntity<>(Map.of(
+                        "mode", "live",
+                        "provider", "custom-gateway",
+                        "api", "openai-completions",
+                        "model", "gpt-4o-mini",
+                        "endpoint", "https://gateway.example.com/v1",
+                        "authenticationMode", "API_KEY")),
+                JsonNode.class);
+        assertThat(backToApiKey.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(backToApiKey.getBody().path("authenticationMode").asText()).isEqualTo("API_KEY");
+        assertThat(backToApiKey.getBody().path("hasApiKey").asBoolean()).isFalse();
+        assertThat(runtimeManager.currentConfig().credentialId()).isEqualTo("OPENAI_API_KEY");
+
+        // 6. Actuator health MUST stay UP after hot-swaps closed the startup runtime.
+        ResponseEntity<JsonNode> actuatorHealth = rest.getForEntity("/actuator/health", JsonNode.class);
+        assertThat(actuatorHealth.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(actuatorHealth.getBody().path("status").asText()).isEqualTo("UP");
+    }
+
+    /** Verifies /api/v1/health responds UP via single-pass store summary. */
+    @Test
+    void apiHealthReportsUpWithRunCounts() {
+        ResponseEntity<JsonNode> health = rest.getForEntity("/api/v1/health", JsonNode.class);
+        assertThat(health.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(health.getBody().path("status").asText()).isEqualTo("UP");
+        assertThat(health.getBody().has("activeRuns")).isTrue();
+        assertThat(health.getBody().has("waitingRuns")).isTrue();
+        assertThat(health.getBody().has("unknownOutcomeRuns")).isTrue();
     }
 
     private SseCapture readSseStream(String sessionId, String runId, String lastEventId) throws Exception {

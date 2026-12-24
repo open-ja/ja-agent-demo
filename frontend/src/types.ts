@@ -217,7 +217,7 @@ export interface ProfileBudgetSummary {
   maxToolCalls: number | null;
   maxTotalTokens: number | null;
   maxWallTimeSeconds: number | null;
-  maxCostAmount: number | null;
+  maxCostAmount: number | string | null;
   maxCostCurrency: string | null;
 }
 
@@ -433,9 +433,18 @@ export interface RunSnapshot {
   isSynthetic?: boolean;
 }
 
+export interface RuntimeValidationIssue {
+  severity?: string;
+  code?: string;
+  field?: string;
+  message?: string;
+  suggestion?: string;
+}
+
 export interface RuntimeDiagnostics {
   status?: string;
   healthy?: boolean;
+  version?: string;
   runtimeVersion?: string;
   frameworkVersion?: string;
   activeModel?: string;
@@ -444,7 +453,7 @@ export interface RuntimeDiagnostics {
   profileCount?: number;
   toolCount?: number;
   mcpServerCount?: number;
-  validationIssues: string[];
+  validationIssues: Array<string | RuntimeValidationIssue>;
   details?: Record<string, unknown>;
 }
 
@@ -487,7 +496,7 @@ export interface ObservabilitySummary {
   failedRuns: number;
   cancelledRuns: number;
   unknownOutcomeRuns?: number;
-  totalEstimatedCost?: number | null;
+  totalEstimatedCost?: number | string | null;
   totalEstimatedCostCurrency?: string | null;
   modelCalls: number;
   modelAvgLatencyMs: number;
@@ -662,6 +671,29 @@ export interface SessionTree {
 }
 
 export type ConfigMode = 'live' | 'demo';
+export type AuthenticationMode = 'API_KEY' | 'ANONYMOUS';
+
+/** Normalizes backend authentication mode values into the strict frontend union. */
+export function normalizeAuthenticationMode(value: unknown): AuthenticationMode {
+  return typeof value === 'string' && value.trim().toUpperCase() === 'ANONYMOUS'
+    ? 'ANONYMOUS'
+    : 'API_KEY';
+}
+
+export interface ConfigValidateResult {
+  valid: boolean;
+  resolvedEndpoint: string | null;
+  normalizedOrigin: string | null;
+  authenticationMode: AuthenticationMode;
+  error: string | null;
+}
+
+/** Connection-only subset sent to `POST /api/v1/config/validate`. */
+export type ConfigValidateRequest = Pick<
+  ConfigUpdate,
+  'mode' | 'provider' | 'api' | 'model' | 'endpoint' | 'authenticationMode'
+>;
+
 export type ConfigApi =
   | 'openai-completions'
   | 'openai-responses'
@@ -714,6 +746,7 @@ export interface AgentConfig {
   hasApiKey: boolean;
   apiKeySource: string;
   apiKeyMask: string;
+  authenticationMode?: AuthenticationMode;
   thinkingLevel: string;
   systemPrompt: string;
   toolExecutionMode: ToolExecutionMode;
@@ -742,6 +775,7 @@ export interface ConfigUpdate {
   maxTurns: number;
   apiKey?: string;
   clearApiKey?: boolean;
+  authenticationMode?: AuthenticationMode;
   autoCompactEnabled?: boolean;
   contextWindowTokens?: number;
   outputReserveTokens?: number;

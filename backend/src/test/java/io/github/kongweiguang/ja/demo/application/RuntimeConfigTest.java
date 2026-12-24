@@ -49,7 +49,7 @@ class RuntimeConfigTest {
 
         assertThat(config.provider()).isEqualTo("anthropic");
         assertThat(config.api()).isEqualTo(ModelApi.ANTHROPIC_MESSAGES);
-        assertThat(config.model()).isEqualTo("claude-3-5-sonnet-latest");
+        assertThat(config.model()).isEqualTo("claude-sonnet-4-5");
         assertThat(config.endpoint()).isEqualTo("https://api.anthropic.com/v1");
         assertThat(config.credentialId()).isEqualTo("ANTHROPIC_API_KEY");
     }
@@ -75,6 +75,8 @@ class RuntimeConfigTest {
     void defaultEndpointMapsCanonicalProvidersAndRejectsUnknownProviders() {
         assertThat(RuntimeConfig.defaultEndpoint("magpie", ModelApi.OPENAI_COMPLETIONS))
                 .isEqualTo(RuntimeConfig.DEFAULT_MAGPIE_ENDPOINT);
+        assertThat(RuntimeConfig.defaultEndpoint("ollama", ModelApi.OPENAI_COMPLETIONS))
+                .isEqualTo(RuntimeConfig.DEFAULT_OLLAMA_ENDPOINT);
         assertThat(RuntimeConfig.defaultEndpoint("deepseek", ModelApi.ANTHROPIC_MESSAGES))
                 .isEqualTo("https://api.deepseek.com/anthropic");
         assertThat(RuntimeConfig.defaultEndpoint("deepseek", ModelApi.OPENAI_COMPLETIONS))

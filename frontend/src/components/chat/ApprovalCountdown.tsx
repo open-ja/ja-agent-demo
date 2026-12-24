@@ -15,6 +15,8 @@ export interface ApprovalCountdownProps {
    * stale clicks from racing expiry.
    */
   onExpiryReached?: () => void;
+  /** Accessible subject noun announced in timer labels (defaults to `审批`). */
+  subjectLabel?: string;
   className?: string;
 }
 
@@ -43,7 +45,14 @@ function formatRemaining(remainingMs: number): string {
  * Countdown stays advisory: reaching zero only asks the parent to refresh real server state.
  * It never mutates approval status locally, so cross-tab or server-clock expiry stays authoritative.
  */
-export function ApprovalCountdown({ expiresAt, serverTime, onExpired, onExpiryReached, className }: ApprovalCountdownProps) {
+export function ApprovalCountdown({
+  expiresAt,
+  serverTime,
+  onExpired,
+  onExpiryReached,
+  subjectLabel = '审批',
+  className,
+}: ApprovalCountdownProps) {
   const [remainingMs, setRemainingMs] = useState(() => computeRemainingMs(expiresAt, serverTime));
   const notifiedForRef = useRef<string | null>(null);
   const onExpiredRef = useRef(onExpired);
@@ -95,7 +104,7 @@ export function ApprovalCountdown({ expiresAt, serverTime, onExpired, onExpiryRe
         )}
         role="timer"
         aria-live="off"
-        aria-label="审批有效期未知"
+        aria-label={`${subjectLabel}有效期未知`}
       >
         <Clock3 className="h-3 w-3" aria-hidden="true" />
         --:--
@@ -112,8 +121,8 @@ export function ApprovalCountdown({ expiresAt, serverTime, onExpired, onExpiryRe
         )}
         role="timer"
         aria-live="off"
-        aria-label="审批已过期"
-        title="审批已到期，正在刷新服务端状态"
+        aria-label={`${subjectLabel}已过期`}
+        title={`${subjectLabel}已到期，正在刷新服务端状态`}
       >
         <Clock3 className="h-3 w-3" aria-hidden="true" />
         已过期
@@ -137,7 +146,7 @@ export function ApprovalCountdown({ expiresAt, serverTime, onExpired, onExpiryRe
       )}
       role="timer"
       aria-live="off"
-      aria-label={`审批剩余时间 ${label}`}
+      aria-label={`${subjectLabel}剩余时间 ${label}`}
       title={expiresTitle}
     >
       <Clock3 className={cn('h-3 w-3', urgent && 'animate-soft-pulse')} aria-hidden="true" />

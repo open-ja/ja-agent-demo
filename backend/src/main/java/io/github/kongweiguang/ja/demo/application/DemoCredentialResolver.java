@@ -53,11 +53,32 @@ public final class DemoCredentialResolver implements CredentialResolver {
 
     /** Binds subsequent provider resolution to one non-secret immutable route. */
     public void useRoute(RuntimeConfig config) {
-        RuntimeConfig route = Objects.requireNonNull(config, "config");
+        useRoute(safeResolveRoute(Objects.requireNonNull(config, "config")));
+    }
+
+    /** Binds subsequent provider resolution to one pre-resolved route, dropping incompatible secrets. */
+    void useRoute(ResolvedRoute resolved) {
+        Objects.requireNonNull(resolved, "resolved");
         synchronized (stateLock) {
             State current = state;
-            state = new State(current.explicit(), route);
+            Secret next = retainCompatibleExplicit(current.explicit(), resolved);
+            state = new State(next, resolved);
         }
+    }
+
+    /** Retains the committed manual secret only when the next live route matches its exact scope. */
+    private static Secret retainCompatibleExplicit(Secret current, ResolvedRoute resolved) {
+        if (current == Secret.EMPTY || resolved == null) {
+            return Secret.EMPTY;
+        }
+        RuntimeConfig config = resolved.config();
+        if (config.isDemo() || config.isAnonymous()) {
+            return Secret.EMPTY;
+        }
+        CredentialScope nextScope = scopeOf(resolved);
+        return nextScope != null && current.scope().matches(nextScope)
+                ? current
+                : Secret.EMPTY;
     }
 
     /**
@@ -68,11 +89,11 @@ public final class DemoCredentialResolver implements CredentialResolver {
     @Override
     public Optional<String> resolve(String credentialId) {
         State snapshot = state;
-        RuntimeConfig route = snapshot.route();
+        ResolvedRoute route = snapshot.route();
         if (route == null
-                || !Objects.equals(route.credentialId(), credentialId)
-                || route.isDemo()
-                || ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(route.credentialId())) {
+                || !Objects.equals(route.config().credentialId(), credentialId)
+                || route.config().isDemo()
+                || route.config().isAnonymous()) {
             return Optional.empty();
         }
         return present(resolveFor(
@@ -103,10 +124,10 @@ public final class DemoCredentialResolver implements CredentialResolver {
             String credentialId, String apiKey, boolean clearApiKey, String normalizedOrigin) {
         synchronized (stateLock) {
             State current = state;
-            RuntimeConfig route = current.route();
+            ResolvedRoute route = current.route();
             CredentialScope scope = route == null
                     ? null
-                    : CredentialScope.of(route, normalizedOrigin);
+                    : CredentialScope.of(route.config(), normalizedOrigin);
             Secret next = nextExplicit(
                     current.explicit(), scope, credentialId, apiKey, clearApiKey);
             state = new State(next, current.route());
@@ -116,18 +137,40 @@ public final class DemoCredentialResolver implements CredentialResolver {
     /**
      * Computes an immutable route-scoped credential snapshot without mutating active state.
      *
-     * <p>Runtime swaps prepare and build their replacement generation from this snapshot first,
-     * then commit only after construction succeeds, so a failed hot swap leaves both the published
-     * runtime and credential state untouched.
+     * <p>Convenience overload resolving {@code route} once via {@link RuntimeRouteFactory#resolveRoute}.
      */
     public RouteScopedCredentials prepare(
             RuntimeConfig route, String apiKey, boolean clearApiKey) {
-        RuntimeConfig boundRoute = Objects.requireNonNull(route, "route");
+        return prepare(RuntimeRouteFactory.resolveRoute(Objects.requireNonNull(route, "route")),
+                apiKey, clearApiKey);
+    }
+
+    /**
+     * Computes an immutable route-scoped credential snapshot from a pre-resolved route without
+     * mutating active state.
+     *
+     * <p>Entering {@code demo} or {@code ANONYMOUS} mode always clears any committed manual
+     * credential and rejects a newly supplied non-blank key so no invisible secret is retained.
+     */
+    RouteScopedCredentials prepare(
+            ResolvedRoute resolved, String apiKey, boolean clearApiKey) {
+        ResolvedRoute boundRoute = Objects.requireNonNull(resolved, "resolved");
+        RuntimeConfig config = boundRoute.config();
+        if (config.isDemo() || config.isAnonymous()) {
+            if (apiKey != null && !apiKey.isBlank()) {
+                throw new IllegalArgumentException(
+                        config.isDemo()
+                                ? "apiKey cannot be supplied in demo mode"
+                                : "apiKey cannot be supplied when authenticationMode is ANONYMOUS");
+            }
+            return new RouteScopedCredentials(
+                    environment, boundRoute, null, Secret.EMPTY, properties.isReadLocalPiAuth());
+        }
         synchronized (stateLock) {
             State current = state;
             CredentialScope scope = scopeOf(boundRoute);
             Secret next = nextExplicit(
-                    current.explicit(), scope, boundRoute.credentialId(), apiKey, clearApiKey);
+                    current.explicit(), scope, config.credentialId(), apiKey, clearApiKey);
             return new RouteScopedCredentials(
                     environment, boundRoute, scope, next, properties.isReadLocalPiAuth());
         }
@@ -152,24 +195,26 @@ public final class DemoCredentialResolver implements CredentialResolver {
     /** Returns only presence, source, and a fixed mask for the public configuration response. */
     public CredentialStatus status(RuntimeConfig config) {
         State snapshot = state;
-        return statusFor(config, snapshot.explicit(), properties.isReadLocalPiAuth(), environment);
+        return statusFor(
+                safeResolveRoute(config), snapshot.explicit(), properties.isReadLocalPiAuth(), environment);
     }
 
     /** Resolves one credential for a frozen route and manual-secret snapshot. */
     private static Resolution resolveFor(
-            RuntimeConfig config,
+            ResolvedRoute route,
             Secret explicit,
             boolean readLocalPiAuth,
             Environment environment) {
-        if (ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(config.credentialId())) {
+        RuntimeConfig config = route.config();
+        if (config.isDemo() || config.isAnonymous()) {
             return Resolution.EMPTY;
         }
-        CredentialScope routeScope = scopeOf(config);
+        CredentialScope routeScope = scopeOf(route);
         if (explicit != Secret.EMPTY && explicit.scope().matches(routeScope)) {
             return new Resolution(explicit.value(), Source.MANUAL);
         }
-        if (isTrustedEnvOrigin(config)) {
-            for (String name : environmentCandidates(config)) {
+        if (isTrustedEnvOrigin(route)) {
+            for (String name : environmentCandidates(route)) {
                 String value = environment.getProperty(name);
                 if (value != null && !value.isBlank()) {
                     return new Resolution(value, Source.ENV);
@@ -178,8 +223,8 @@ public final class DemoCredentialResolver implements CredentialResolver {
         }
         if (readLocalPiAuth
                 && "magpie".equals(config.provider())
-                && isTrustedMagpieOrigin(config)) {
-            String value = readLocalPiCredential(config);
+                && isTrustedMagpieOrigin(route)) {
+            String value = readLocalPiCredential(route);
             if (value != null) {
                 return new Resolution(value, Source.LOCAL_PI);
             }
@@ -189,14 +234,14 @@ public final class DemoCredentialResolver implements CredentialResolver {
 
     /** Projects a frozen route resolution into a safe public credential status. */
     private static CredentialStatus statusFor(
-            RuntimeConfig config,
+            ResolvedRoute route,
             Secret explicit,
             boolean readLocalPiAuth,
             Environment environment) {
-        if (config.isDemo()) {
+        if (route == null || route.config().isDemo() || route.config().isAnonymous()) {
             return CredentialStatus.none();
         }
-        Resolution resolution = resolveFor(config, explicit, readLocalPiAuth, environment);
+        Resolution resolution = resolveFor(route, explicit, readLocalPiAuth, environment);
         if (resolution.value() == null) {
             return CredentialStatus.none();
         }
@@ -259,11 +304,11 @@ public final class DemoCredentialResolver implements CredentialResolver {
      * local OpenAI-compatible runtime. Vendor-specific keys are never added for a different
      * provider's canonical or custom remote route, preventing cross-provider secret leakage.
      */
-    private static Set<String> environmentCandidates(RuntimeConfig config) {
+    private static Set<String> environmentCandidates(ResolvedRoute route) {
         Set<String> names = new LinkedHashSet<>();
         names.add("JA_LLM_API_KEY");
-        names.add(config.credentialId());
-        if ("magpie".equals(config.provider()) && isTrustedMagpieOrigin(config)) {
+        names.add(route.config().credentialId());
+        if ("magpie".equals(route.config().provider()) && isTrustedMagpieOrigin(route)) {
             names.add("MAGPIE_API_KEY");
             names.add("OPENAI_API_KEY");
         }
@@ -277,17 +322,17 @@ public final class DemoCredentialResolver implements CredentialResolver {
      * effective port, or the exact configured Magpie origin. Arbitrary ports and custom gateways
      * never receive an environment credential.
      */
-    private static boolean isTrustedEnvOrigin(RuntimeConfig config) {
-        String origin = normalizedOrigin(config);
+    private static boolean isTrustedEnvOrigin(ResolvedRoute route) {
+        String origin = normalizedOrigin(route);
         if (origin == null) {
             return false;
         }
-        return switch (config.provider()) {
+        return switch (route.config().provider()) {
             case "openai" -> OPENAI_ORIGIN.equals(origin);
             case "anthropic" -> ANTHROPIC_ORIGIN.equals(origin);
             case "deepseek" -> DEEPSEEK_ORIGIN.equals(origin);
             case "google", "gemini" -> GEMINI_ORIGIN.equals(origin);
-            case "magpie" -> isTrustedMagpieOrigin(config);
+            case "magpie" -> isTrustedMagpieOrigin(route);
             default -> false;
         };
     }
@@ -301,8 +346,8 @@ public final class DemoCredentialResolver implements CredentialResolver {
      * distinct normalized origins, and a route targeting one must never receive credentials
      * intended for the other.
      */
-    private static boolean isTrustedMagpieOrigin(RuntimeConfig config) {
-        String origin = normalizedOrigin(config);
+    private static boolean isTrustedMagpieOrigin(ResolvedRoute route) {
+        String origin = normalizedOrigin(route);
         return origin != null && origin.equals(configuredMagpieOrigin());
     }
 
@@ -323,47 +368,41 @@ public final class DemoCredentialResolver implements CredentialResolver {
         }
     }
 
+    /** Returns the normalized origin from a pre-resolved route without re-parsing URLs. */
+    static String normalizedOrigin(ResolvedRoute route) {
+        return route == null || route.config().isDemo() ? null : route.normalizedOrigin();
+    }
+
     /**
      * Computes the normalized {@code scheme://host:port} origin of a route's resolved endpoint.
      *
-     * <p>The origin is lowercased, strips path/query/fragment, and always includes the effective
-     * port (defaulting to 80 for http and 443 for https). Returns null for demo or unparseable
-     * endpoints.
+     * <p>Delegates to {@link RuntimeRouteFactory#resolveRoute(RuntimeConfig)} so Gemini
+     * {@code {model}} / {@code {modelId}} templates keep their canonical origin. Returns null
+     * for demo or unparseable endpoints.
      */
     static String normalizedOrigin(RuntimeConfig config) {
-        if (config == null || config.isDemo()) {
+        ResolvedRoute resolved = safeResolveRoute(config);
+        return resolved == null ? null : normalizedOrigin(resolved);
+    }
+
+    /** Resolves a route safely for optional lookup paths that return null on invalid endpoints. */
+    private static ResolvedRoute safeResolveRoute(RuntimeConfig config) {
+        if (config == null) {
             return null;
         }
-        String endpoint = config.endpoint();
-        if (endpoint == null || endpoint.isBlank()) {
-            endpoint = RuntimeConfig.defaultEndpoint(config.provider(), config.api());
-        }
         try {
-            URI uri = URI.create(endpoint.trim());
-            String scheme = uri.getScheme() == null
-                    ? ""
-                    : uri.getScheme().toLowerCase(Locale.ROOT);
-            String host = uri.getHost();
-            if (host == null || host.isBlank()) {
-                return null;
-            }
-            host = host.toLowerCase(Locale.ROOT);
-            int port = uri.getPort();
-            if (port < 0) {
-                port = "https".equals(scheme) ? 443 : 80;
-            }
-            return scheme + "://" + host + ":" + port;
+            return RuntimeRouteFactory.resolveRoute(config);
         } catch (IllegalArgumentException ignored) {
             return null;
         }
     }
 
-    /** Builds the exact credential scope for a route using its normalized origin. */
-    private static CredentialScope scopeOf(RuntimeConfig config) {
-        if (config == null || config.isDemo()) {
+    /** Builds the exact credential scope for a pre-resolved route. */
+    private static CredentialScope scopeOf(ResolvedRoute route) {
+        if (route == null || route.config().isDemo()) {
             return null;
         }
-        return CredentialScope.of(config, normalizedOrigin(config));
+        return CredentialScope.of(route.config(), normalizedOrigin(route));
     }
 
     /**
@@ -374,12 +413,12 @@ public final class DemoCredentialResolver implements CredentialResolver {
      * textual, non-blank, and normalize to the exact same origin as the requested route — no
      * hostname aliasing — before its key can be used.
      */
-    private static String readLocalPiCredential(RuntimeConfig config) {
+    private static String readLocalPiCredential(ResolvedRoute route) {
         String userHome = System.getProperty("user.home");
         if (userHome == null || userHome.isBlank()) {
             return null;
         }
-        String routeOrigin = normalizedOrigin(config);
+        String routeOrigin = normalizedOrigin(route);
         if (routeOrigin == null) {
             return null;
         }
@@ -473,7 +512,7 @@ public final class DemoCredentialResolver implements CredentialResolver {
     }
 
     /** Immutable active route and manual secret state swapped as one reference. */
-    private record State(Secret explicit, RuntimeConfig route) {
+    private record State(Secret explicit, ResolvedRoute route) {
     }
 
     /**
@@ -486,7 +525,7 @@ public final class DemoCredentialResolver implements CredentialResolver {
      */
     public static final class RouteScopedCredentials implements CredentialResolver {
         private final Environment environment;
-        private final RuntimeConfig route;
+        private final ResolvedRoute route;
         private final CredentialScope scope;
         private final Secret explicit;
         private final boolean readLocalPiAuth;
@@ -494,7 +533,7 @@ public final class DemoCredentialResolver implements CredentialResolver {
         /** Captures one immutable credential boundary for a single runtime generation. */
         private RouteScopedCredentials(
                 Environment environment,
-                RuntimeConfig route,
+                ResolvedRoute route,
                 CredentialScope scope,
                 Secret explicit,
                 boolean readLocalPiAuth) {
@@ -508,9 +547,10 @@ public final class DemoCredentialResolver implements CredentialResolver {
         /** Resolves a credential only for the captured route's credential id. */
         @Override
         public Optional<String> resolve(String credentialId) {
-            if (route.isDemo()
-                    || ModelRef.ANONYMOUS_CREDENTIAL_ID.equals(route.credentialId())
-                    || !Objects.equals(route.credentialId(), credentialId)) {
+            RuntimeConfig config = route.config();
+            if (config.isDemo()
+                    || config.isAnonymous()
+                    || !Objects.equals(config.credentialId(), credentialId)) {
                 return Optional.empty();
             }
             return present(resolveFor(route, explicit, readLocalPiAuth, environment));
@@ -524,8 +564,8 @@ public final class DemoCredentialResolver implements CredentialResolver {
         /** Keeps diagnostics free of credential values and mutable route details. */
         @Override
         public String toString() {
-            return "RouteScopedCredentials(provider=" + route.provider()
-                    + ", api=" + route.api()
+            return "RouteScopedCredentials(provider=" + route.config().provider()
+                    + ", api=" + route.config().api()
                     + ", hasManual=" + (explicit != Secret.EMPTY) + ")";
         }
     }

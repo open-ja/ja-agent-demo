@@ -16,7 +16,7 @@
 
 ## 快速启动（本机 Magpie 零配置）
 
-先决条件：JDK 21、Maven 3.9+，以及本机已运行 Pi/Magpie。默认后端访问：
+先决条件：JDK 21、Maven 3.9+、Node.js（`^22.15.0 || >=23.5.0`），以及本机已运行 Pi/Magpie（仅在 `provider`、`model` 与 `base-url` 全部留空且 `api` 为 `openai-completions` 时启用零配置 Magpie 预设）。默认后端访问：
 
 ```text
 http://127.0.0.1:3425/v1
@@ -49,8 +49,12 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 后端**不把 API Key 写入源码、YAML、测试或日志**。实时 Provider 按以下顺序解析：
 
 1. 前端通过 `PUT /api/v1/config` 提交的 `apiKey`，只保存在进程内存，并与当前 credential route 绑定；
-2. 环境变量 `JA_LLM_API_KEY`、`MAGPIE_API_KEY`、`OPENAI_API_KEY`（也支持对应 Provider 的 `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY`）；
+2. 环境变量 `JA_LLM_API_KEY`、`MAGPIE_API_KEY`、`OPENAI_API_KEY`（也支持对应 Provider 的 `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY` / `GEMINI_API_KEY`）；
 3. 仅当 `ja.demo.read-local-pi-auth=true`、当前 provider 为 `magpie` 且运行目标是精确配置的 Magpie origin（默认 `http://127.0.0.1:3425`）时，才读取 `~/.pi/agent/models.json`。Pi 配置中的 `providers.magpie.baseUrl` 必须与当前 route 的规范化 `scheme://host:port` 完全相同；`localhost`、`127.0.0.1` 与 `::1` 不会互相视为别名。
+
+对于 Google Gemini（`api: google-gemini` / `provider: google`），后端默认使用官方 origin `https://generativelanguage.googleapis.com/v1beta` 与 `GEMINI_API_KEY`；若自定义 URL 中包含 `{model}` 或 `{modelId}` 模板占位符，系统只解析一次规范化路由与 origin，从而保留官方 origin 校验、环境变量凭证匹配与多模态能力声明。
+
+对于无需密钥的本地端点（如 Ollama / vLLM），请在配置中显式设置 `authenticationMode: ANONYMOUS`（或启动环境变量 `JA_LLM_CREDENTIAL_ID=ja:anonymous`）。匿名模式与 `demo` 模式均禁止携带 `apiKey`，切换到 `ANONYMOUS` 或 `demo` 时会立即清除内存中的手工密钥；切回 `API_KEY` 时会恢复该 Provider 的默认 `credentialId`。
 
 默认开发配置开启第 3 项，因此本机可零配置连接 Magpie；`prod` profile 强制关闭。该文件绝不落盘到应用数据目录、绝不写日志、绝不返回前端。配置响应只包含 `hasApiKey`、`apiKeySource`（`manual` / `env` / `local-pi` / `none`）和固定脱敏掩码，`apiKey` 是 write-only 字段。`clearApiKey=true` 只清除内存中的手工密钥，不会修改环境或 Pi 文件。
 
@@ -62,11 +66,14 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 
 - `mode`: `live` / `demo`
 - `api`: `openai-completions` / `openai-responses` / `anthropic-messages` / `google-gemini` / `demo-sim`
+- `authenticationMode`: `API_KEY` / `ANONYMOUS`（匿名模式对应 `ja:anonymous`，禁止携带 `apiKey`）
 - `provider`、`model`、`endpoint`、`thinkingLevel`、`systemPrompt`
 - `toolExecutionMode`: `PARALLEL` / `SEQUENTIAL`
 - `maxTurns`: 1–100
 
 `endpoint` 可填写 Base URL（如 `http://127.0.0.1:3425/v1`）或完整协议 URL；公开配置保留用户填写的 Base URL，内部按 API 类型补全 `/chat/completions`、`/responses` 或 `/messages`。配置变更在存在活动 Run 时返回 `409`，新 Runtime 与旧 Runtime 共用同一个 JDBC `SessionStore`，不会重写历史。
+
+`POST /api/v1/config/validate` 提供无副作用的路由预览与校验（不会修改状态、不会保存或回显密钥），返回 `valid`、`resolvedEndpoint`、`normalizedOrigin`、`authenticationMode` 与安全错误信息。
 
 `POST /api/v1/config/test` 向当前 Provider 发送极短探测请求，返回实测延迟、模型、截断回复或安全错误；`demo` 模式无需网络即可返回就绪结果。
 
@@ -76,13 +83,15 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 | --- | --- |
 | `JA_DEMO_PORT` | `8088` |
 | `JA_DEMO_MODE` | `live` |
-| `JA_LLM_PROVIDER` | `magpie` |
+| `JA_LLM_PROVIDER` | `""`（三项均为空且 `JA_LLM_API=openai-completions` 时回退 `magpie`） |
 | `JA_LLM_API` | `openai-completions` |
-| `JA_LLM_MODEL` | `auto/deepseek-v4.1-flash` |
-| `JA_LLM_BASE_URL` | `http://127.0.0.1:3425/v1` |
+| `JA_LLM_MODEL` | `""`（同上条件回退 `auto/deepseek-v4.1-flash`） |
+| `JA_LLM_BASE_URL` | `""`（同上条件回退 `http://127.0.0.1:3425/v1`） |
 | `JA_LLM_THINKING_LEVEL` | `HIGH` |
 | `JA_DEMO_READ_LOCAL_PI_AUTH` | `true`（prod 为 `false`）|
 | `JA_DEMO_DB_URL` | 本机文件 H2；prod 为 PostgreSQL |
+
+> 说明：`JA_LLM_PROVIDER`、`JA_LLM_MODEL`、`JA_LLM_BASE_URL` 默认均为 `""`；仅当三者全部留空且 `JA_LLM_API=openai-completions` 时，后端才会启用本机 Magpie 预设三元组（`magpie` / `auto/deepseek-v4.1-flash` / `http://127.0.0.1:3425/v1`）。
 
 无网或 CI 可启动时设置 `JA_DEMO_MODE=demo`，或通过配置接口切换到 `demo`。内置 `demo-sim` 提供流式思考、真实工具闭环、并行调用、进度更新、Steer 和取消演示，不需要密钥。
 
@@ -90,9 +99,9 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 
 统一前缀 `/api/v1`，**创建运行**与**订阅/重连 SSE** 严格分离：
 
-- 系统与配置：`GET /health`、`GET /config`、`PUT /config`、`POST /config/test`、`GET /capabilities`、`GET /skills/{name}`
+- 系统与配置：`GET /health`、`GET /config`、`PUT /config`、`POST /config/validate`、`POST /config/test`、`GET /capabilities`、`GET /skills/{name}`
 - 运行时与运维：`GET /runtime/diagnostics`、`GET /mcp/servers`、`POST /mcp/servers/{id}/refresh`、`GET /observability/summary`、`GET /output-contracts`、`GET /profiles`
-- 会话与幂等查询：`GET /sessions/{sessionId}`、`PATCH /sessions/{sessionId}`、`DELETE /sessions/{sessionId}`、`GET /sessions/{sessionId}/context`、`GET /sessions/{sessionId}/operations/{operationKey}`、`GET /sessions/{sessionId}/tree`、`POST /sessions/{sessionId}/branch`、`POST /sessions/{sessionId}/compact`、`GET /sessions/{sessionId}/attachments/{attachmentId}`
+- 会话与幂等查询：`GET /sessions`、`POST /sessions`、`GET /sessions/{sessionId}`、`PATCH /sessions/{sessionId}`、`DELETE /sessions/{sessionId}`、`GET /sessions/{sessionId}/context`、`GET /sessions/{sessionId}/operations/{operationKey}`、`GET /sessions/{sessionId}/tree`、`POST /sessions/{sessionId}/branch`、`POST /sessions/{sessionId}/compact`、`GET /sessions/{sessionId}/attachments/{attachmentId}`
 - 创建与查询运行：`POST /sessions/{sid}/runs`（支持 `application/json` 与 `multipart/form-data`，通过 `operationKey` 保证幂等，返回 `202`）、`GET /sessions/{sid}/runs/{rid}`（权威 `RunSnapshot`）、`GET /sessions/{sid}/runs/{rid}/output`
 - 双游标 SSE 流：`GET /sessions/{sid}/runs/{rid}/events` 返回 `text/event-stream` 与 `X-Ja-Stream-Epoch`，支持 `Last-Event-ID` 与 `afterCursor`（`journalCursor:streamEpoch:liveSequence`）；连接断开或超时仅释放订阅，不会取消后台运行
 - 命令、审批、子任务与未知结果核对：
@@ -105,14 +114,14 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 
 - **`CANCEL_REQUESTED` 与 `CANCELLED` 分离**：取消请求通过 `CancelResult` 区分意图落盘（`CANCEL_REQUESTED`，活动节点仍会续租并安全提交已确认工具事实）与终态已确认（`CANCELLED`）；子任务取消同样返回真实状态。前端与子任务父句柄选择严格区分两者，不把 `CANCEL_REQUESTED` 当作已完成取消或可用父 Run。
 - **`maxCost` 预算与 `CostEstimator`**：Demo Profile 配置了 `maxCost`（USD `1.00` / `5.00`），运行时通过 `DEMO_COST_ESTIMATOR`（`CostEstimator`）满足 `REQUIRE_PRICING` 定价校验并在视图层展示预算比例。
-- **回放标识 `deliveryMode` 与未知结果码 `C0409`**：SSE 帧载荷携带 `deliveryMode`（`REPLAY` | `LIVE`），前端在重放历史挂起/未知结果里程碑（`run.suspended` / `tool.outcome_unknown`）时不提前断流，仅在实时挂起/未知结果处暂停；启动提交结果不确定时返回 `RUN_ADMISSION_OUTCOME_UNKNOWN`（`C0409`），调用方应按原 `operationKey` 通过 `GET /sessions/{sessionId}/operations/{operationKey}` 核对，不得换 key 盲目重试。
+- **回放标识 `deliveryMode` 与未知结果码 `C0409`**：SSE 帧载荷携带 `deliveryMode`（`REPLAY` | `LIVE`），前端在重放历史挂起/未知结果里程碑（`run.suspended` / `run.outcome_unknown`）时不提前断流，仅在实时挂起/未知结果处暂停；启动提交结果不确定时返回 `RUN_ADMISSION_OUTCOME_UNKNOWN`（`C0409`），调用方应按原 `operationKey` 通过 `GET /sessions/{sessionId}/operations/{operationKey}` 核对，不得换 key 盲目重试。
 - **优雅排空与默认 Profile 启动**：配置热切换与停机通过 `AgentRuntime.drain(Duration)`（`RUNNING -> DRAINING -> CLOSING -> CLOSED`）执行两阶段排空；未指定输出合同的运行通过 `AgentSession.startWithProfileDefaults(ProfileRunRequest)` 启动。
 
 错误统一为 RFC 7807 `application/problem+json`，包含 `code`、`requestId`、`retryable`，不返回堆栈或密钥。Actuator 暴露 `/actuator/health`、`/actuator/info`、`/actuator/metrics`。
 
 ## 内置工具与 Skills
 
-- 只读且并发安全：`system_time`、`server_metrics`、`calculator`、`knowledge_search`
+- 只读且并发安全：`system_time`、`server_metrics`、`calculate`、`knowledge_search`
 - 非只读、串行：`batch_diagnostic_job`，约 2.5 秒，每 500ms 通过 `ToolUpdateSink` 推送进度并响应取消
 - Skills：`incident-triage`、`java-backend-review`，正文通过 `GET /api/v1/skills/{name}` 按需读取
 

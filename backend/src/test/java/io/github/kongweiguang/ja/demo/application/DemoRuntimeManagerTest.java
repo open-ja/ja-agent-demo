@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.context.CompactionRequest;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
@@ -1607,6 +1609,53 @@ class DemoRuntimeManagerTest {
                 null);
     }
 
+    /** Codex P1-07: manual compaction holds GenerationReservation and blocks hot-swap until done. */
+    @Test
+    void manualCompactionHoldsGenerationReservationAndBlocksHotSwap() throws Exception {
+        InMemoryAgentStore backing = new InMemoryAgentStore();
+        AtomicBoolean blockRead = new AtomicBoolean(false);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AgentStore gatedStore = blockingStoreCall(
+                backing,
+                "readActive",
+                args -> true,
+                blockRead,
+                entered,
+                release);
+        try (Harness harness = Harness.create(gatedStore, new DemoSimulatedProvider(), List.of())) {
+            DemoRuntimeManager manager = harness.manager();
+            DemoOperatorContext operator = DemoOperatorContext.defaultOperator();
+            String sessionId = manager.createSession("compact-vs-swap", operator).sessionId();
+            blockRead.set(true);
+
+            CompletableFuture<CompactionOutcome> compactFuture = CompletableFuture.supplyAsync(
+                    () -> manager.compactSession(sessionId, CompactionRequest.manual(), operator));
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            try {
+                // Hot-swap must reject with conflict while manual compaction holds the reservation.
+                assertThatThrownBy(() -> manager.updateConfig(
+                        new RuntimeConfigUpdate(
+                                RuntimeConfig.DEMO_MODE, null, null, null, null,
+                                ThinkingLevel.LOW, null, null, null, null, null)))
+                        .isInstanceOf(SessionConflictException.class);
+            } finally {
+                release.countDown();
+            }
+
+            CompactionOutcome outcome = compactFuture.get(5, TimeUnit.SECONDS);
+            assertThat(outcome).isNotNull();
+
+            // After compaction finishes and releases its reservation, hot-swap succeeds cleanly.
+            RuntimeConfig updated = manager.updateConfig(
+                    new RuntimeConfigUpdate(
+                            RuntimeConfig.DEMO_MODE, null, null, null, null,
+                            ThinkingLevel.LOW, null, null, null, null, null));
+            assertThat(updated.thinkingLevel()).isEqualTo(ThinkingLevel.LOW);
+        }
+    }
+
     /** Blocks one selected store method so hot-switch admission can be checked in flight. */
     private static AgentStore blockingStoreCall(
             AgentStore delegate,
@@ -1741,7 +1790,6 @@ class DemoRuntimeManagerTest {
             AgentTool[] toolArray = tools.toArray(new AgentTool[0]);
             manager = new DemoRuntimeManager(
                     store,
-                    null,
                     liveChannel,
                     delivery,
                     transport,
@@ -1761,7 +1809,9 @@ class DemoRuntimeManagerTest {
                     mcpExtension,
                     backendTools,
                     refundLedger,
-                    auditMiddleware);
+                    auditMiddleware,
+                    emptyProvider(),
+                    emptyProvider());
         }
 
         static Harness create(AgentStore store, ModelProvider provider, List<AgentTool> tools) {

@@ -8,8 +8,9 @@ import {
   compactionSkipMessage,
   formatTokensCompact,
 } from '../lib/contextBudget';
+import { isAdmissionOutcomeUnknownError, isOutcomeUnknownError } from '../lib/errorCodes.ts';
 import { isSubscribableRunState } from '../lib/runInteractionState.ts';
-import { createOperationKey, storageGet, storageSet } from '../lib/utils';
+import { createOperationKey, sessionStorageGet, sessionStorageRemove, sessionStorageSet, storageGet, storageSet } from '../lib/utils';
 import { normalizeSessionDetail, normalizeSessionSummary, resolveCompactionStatus, validateSessionDetailResponse } from '../lib/wireNormalizers.ts';
 import type {
   CompactOutcome,
@@ -36,6 +37,81 @@ interface CatalogOptions {
   getActiveRun: (sessionId: string) => string | null;
   onClearStream: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
+}
+
+export const PENDING_COMPACTIONS_KEY = 'ja-studio-pending-compactions';
+
+export interface PendingCompaction {
+  operationKey: string;
+  instructions: string;
+}
+
+export type PendingCompactions = Record<string, PendingCompaction>;
+
+/** Normalizes compaction custom instructions consistently across key matching and API payloads. */
+export function normalizeCompactionInstructions(value?: string): string {
+  return (value ?? '').trim();
+}
+
+/** Reads durable per-session manual compaction keys from sessionStorage safely. */
+export function readPendingCompactions(): PendingCompactions {
+  const raw = sessionStorageGet(PENDING_COMPACTIONS_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const next: PendingCompactions = {};
+    for (const [sessionId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue;
+      const candidate = value as { operationKey?: unknown; instructions?: unknown };
+      if (typeof candidate.operationKey === 'string' && candidate.operationKey && typeof candidate.instructions === 'string') {
+        next[sessionId] = {
+          operationKey: candidate.operationKey,
+          instructions: candidate.instructions,
+        };
+      }
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+/** Persists or removes durable manual compaction keys in sessionStorage. */
+export function writePendingCompactions(pending: PendingCompactions): void {
+  if (Object.keys(pending).length > 0) {
+    sessionStorageSet(PENDING_COMPACTIONS_KEY, JSON.stringify(pending));
+  } else {
+    sessionStorageRemove(PENDING_COMPACTIONS_KEY);
+  }
+}
+
+/** Reuses the existing compaction operationKey when retrying identical normalized instructions. */
+export function resolveCompactionOperationKey(
+  existing: PendingCompaction | undefined,
+  normalizedInstructions: string,
+  createKey: () => string,
+): string {
+  if (existing && existing.instructions === normalizedInstructions && existing.operationKey) {
+    return existing.operationKey;
+  }
+  return createKey();
+}
+
+/**
+ * Retains the manual compaction operationKey across ambiguous transport/server failures
+ * (network error, timeout, C0409, B0400, 408, 429, 5xx) and clears only on definitive 4xx failures.
+ */
+export function shouldRetainCompactionKeyOnError(error: unknown): boolean {
+  if (isAdmissionOutcomeUnknownError(error) || isOutcomeUnknownError(error)) return true;
+  if (!(error instanceof ApiError)) return true;
+  if (error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500) {
+    return true;
+  }
+  if (error.status >= 400 && error.status < 500) {
+    return Boolean(error.retryable);
+  }
+  return true;
 }
 
 /** Session catalog owns history, selection, opened child isolation, and branch/compact mutations. */
@@ -70,6 +146,10 @@ export function useSessionCatalog(options: CatalogOptions) {
   const treeSequenceRef = useRef<Record<string, number>>({});
   const appliedTreeSequenceRef = useRef<Record<string, number>>({});
   const compactingRef = useRef<Record<string, boolean>>({});
+  const pendingCompactionsRef = useRef<PendingCompactions | null>(null);
+  if (pendingCompactionsRef.current === null) {
+    pendingCompactionsRef.current = readPendingCompactions();
+  }
   /** Shared per-session mutation lock coordinating submit, branchTo, and compactSession (P2 #16). */
   const sessionMutationsRef = useRef<Record<string, string>>({});
   /** Monotonic generation for catalog-wide loads; stale responses are dropped (P1-06). */
@@ -177,6 +257,15 @@ export function useSessionCatalog(options: CatalogOptions) {
   /** Checks whether a delayed lifecycle hydration still belongs to the current run transition. */
   function isLifecycleGenerationCurrent(sessionId: string, generation: number): boolean {
     return lifecycleGenerationRef.current.isCurrent(sessionId, generation);
+  }
+
+  function setPendingCompaction(sessionId: string, entry: PendingCompaction | null): void {
+    const current = pendingCompactionsRef.current ?? {};
+    const next = { ...current };
+    if (entry) next[sessionId] = entry;
+    else delete next[sessionId];
+    pendingCompactionsRef.current = next;
+    writePendingCompactions(next);
   }
 
   /** Invalidates any in-flight catalog load so a stale response cannot overwrite newer state. */
@@ -452,6 +541,7 @@ export function useSessionCatalog(options: CatalogOptions) {
         return next;
       });
       delete compactingRef.current[sessionId];
+      setPendingCompaction(sessionId, null);
       releaseSessionMutation(sessionId);
       setCompactingBySessionId((current) => {
         if (!(sessionId in current)) return current;
@@ -535,12 +625,17 @@ export function useSessionCatalog(options: CatalogOptions) {
     }
     compactingRef.current[sessionId] = true;
     setCompactingBySessionId((current) => ({ ...current, [sessionId]: true }));
+    const normalizedInstructions = normalizeCompactionInstructions(customInstructions);
+    const existingPending = pendingCompactionsRef.current?.[sessionId];
+    const operationKey = resolveCompactionOperationKey(existingPending, normalizedInstructions, createOperationKey);
+    setPendingCompaction(sessionId, { operationKey, instructions: normalizedInstructions });
     try {
-      const trimmedInstructions = customInstructions?.trim();
       const result = await api.compactSession(sessionId, {
-        operationKey: createOperationKey(),
-        ...(trimmedInstructions ? { customInstructions: trimmedInstructions } : {}),
+        operationKey,
+        ...(normalizedInstructions ? { customInstructions: normalizedInstructions } : {}),
       });
+      // Any definitive HTTP response (APPLIED / SKIPPED / CANCELLED / FAILED) settles this operationKey.
+      setPendingCompaction(sessionId, null);
       const status = resolveCompactionStatus(result);
       // Only clear ephemeral stream when compaction actually modified history and no run started meanwhile.
       if (status === 'APPLIED' && !optionsRef.current.getActiveRun(sessionId)) {
@@ -584,6 +679,9 @@ export function useSessionCatalog(options: CatalogOptions) {
       pushToast({ variant: 'error', title: '上下文压缩失败', description: failMsg });
       return { ok: false, status: 'FAILED', message: failMsg, result };
     } catch (error) {
+      if (!shouldRetainCompactionKeyOnError(error)) {
+        setPendingCompaction(sessionId, null);
+      }
       const msg = errorMessage(error);
       notifyError(error);
       return { ok: false, status: 'FAILED', message: msg };

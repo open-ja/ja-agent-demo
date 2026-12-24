@@ -10,9 +10,11 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
+import { findUnsupportedAttachments, resolveAttachmentPolicy } from '../../lib/attachmentValidation';
 import type { OutputMode } from '../../types';
 import { cn } from '../../lib/utils';
 import { BrandMark } from '../ui/BrandMark';
+import { useToast } from '../ui/ToastProvider';
 
 export interface WelcomePromptOptions {
   outputMode?: OutputMode;
@@ -21,6 +23,8 @@ export interface WelcomePromptOptions {
   files?: File[];
   /** P1-04: Welcome quick cards are always shortcut submissions. */
   source?: 'composer' | 'shortcut';
+  /** Consumes staged composer attachments on acceptance without clearing unsent draft text. */
+  consumeStagedAttachments?: boolean;
 }
 
 interface WelcomeProps {
@@ -40,7 +44,6 @@ interface PromptCard {
 }
 
 const INCIDENT_CONTRACT_ID = 'incident_report_v1';
-const ACCEPTED_ATTACHMENTS = 'image/png,image/jpeg,image/webp,image/gif,application/pdf,text/plain,text/markdown,text/csv,application/json';
 
 const promptCards: PromptCard[] = [
   {
@@ -93,37 +96,61 @@ const promptCards: PromptCard[] = [
 
 /** Empty state offers real Phase 8 end-to-end workflows rather than decorative placeholder content. */
 export function Welcome({ disabled, onPrompt }: WelcomeProps) {
+  const { pushToast } = useToast();
   const {
     selectedSessionId,
     attachments,
+    config,
     outputContracts,
     isRunning,
     isWaitingApproval,
   } = useStudio();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const staged = attachments.attachments;
+  const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
+  const unsupportedStaged = findUnsupportedAttachments(staged, config?.modelCapabilities);
+  const multimodalBlocked = !attachmentPolicy.supportsAttachments;
   const locked = disabled || isRunning || isWaitingApproval;
 
   const incidentContract = outputContracts.find((contract) => contract.id === INCIDENT_CONTRACT_ID)
     ?? outputContracts.find((contract) => /incident|事件/i.test(`${contract.id} ${contract.name}`));
   const structuredContractId = incidentContract?.id ?? INCIDENT_CONTRACT_ID;
   const stagedNames = staged.slice(0, 2).map((item) => item.name).join('、');
-  const stagedSummary = staged.length > 0
-    ? `已暂存 ${staged.length} 个附件${stagedNames ? `（${stagedNames}${staged.length > 2 ? ' 等' : ''}）` : ''} · 点击卡片立即分析`
-    : undefined;
+  const stagedSummary = unsupportedStaged.length > 0
+    ? `当前模型不支持已暂存的 ${unsupportedStaged.length} 个附件，请移除或在设置中切换支持多模态的模型`
+    : staged.length > 0
+      ? `已暂存 ${staged.length} 个附件${stagedNames ? `（${stagedNames}${staged.length > 2 ? ' 等' : ''}）` : ''} · 点击卡片立即分析并移出暂存栏`
+      : undefined;
 
   function handleCardClick(card: PromptCard): void {
     if (locked) return;
-    // P1-04: ALL Welcome quick cards are shortcut submissions — they never consume the
-    // composer's staged attachments, never clear the unsent draft, and never overwrite the
-    // user's session contract selection. Contract overrides are passed per-submission only.
+    // Welcome quick cards stay shortcut submissions — they never overwrite unsent draft text
+    // or the user's session contract selection. When the multimodal card submits staged files,
+    // it explicitly opts into `consumeStagedAttachments` so accepted files leave the Composer tray.
     if (card.id === 'multimodal') {
       if (staged.length > 0) {
+        if (unsupportedStaged.length > 0) {
+          pushToast({
+            variant: 'error',
+            title: '当前模型不支持已暂存附件',
+            description: attachmentPolicy.supportsAttachments
+              ? `仅支持 ${attachmentPolicy.formatSummary}，请先移除不兼容附件或在设置中切换模型`
+              : '当前模型仅支持纯文本输入，请在设置中切换支持多模态的模型或 Demo 模式',
+          });
+          return;
+        }
         onPrompt(card.prompt, {
           files: staged.map((item) => item.file),
           outputMode: 'NONE',
           outputContractId: null,
           source: 'shortcut',
+          consumeStagedAttachments: true,
+        });
+      } else if (multimodalBlocked) {
+        pushToast({
+          variant: 'info',
+          title: '当前模型仅支持纯文本',
+          description: '请在设置中切换支持多模态的模型或 Demo 模式后再上传附件',
         });
       } else {
         fileInputRef.current?.click();
@@ -173,9 +200,9 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
           ref={fileInputRef}
           type="file"
           multiple
-          accept={ACCEPTED_ATTACHMENTS}
+          accept={attachmentPolicy.acceptAttribute}
           onChange={handleFileChange}
-          disabled={locked}
+          disabled={locked || multimodalBlocked}
           tabIndex={-1}
           aria-hidden="true"
           className="hidden"
@@ -185,22 +212,33 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
           {promptCards.map((card, index) => {
             const Icon = card.icon;
             const isMultimodal = card.id === 'multimodal';
-            const description = isMultimodal && stagedSummary ? stagedSummary : card.description;
+            const cardBlocked = isMultimodal && (unsupportedStaged.length > 0 || (staged.length === 0 && multimodalBlocked));
+            const description = isMultimodal
+              ? stagedSummary
+                ?? (multimodalBlocked
+                  ? '当前模型仅支持纯文本输入，暂不可上传图片或 PDF 附件。'
+                  : attachmentPolicy.formatSummary
+                    ? `当前模型支持 ${attachmentPolicy.formatSummary}，拖拽、粘贴或点击选择文件。`
+                    : card.description)
+              : card.description;
             const hint = card.id === 'structured'
               ? `输出模板 ${incidentContract?.name ?? '事件分析报告'} · 自动策略 · 最多纠正 ${incidentContract?.maxCorrectionAttempts ?? 2} 次`
               : isMultimodal && staged.length === 0
-                ? '点击选择文件 · 也支持直接拖拽或粘贴图片 / PDF 到工作区'
+                ? multimodalBlocked
+                  ? '可在右侧「设置」中切换支持多模态的模型或 Demo 模式'
+                  : '点击选择文件 · 也支持直接拖拽或粘贴附件到工作区'
                 : card.prompt;
             return (
               <button
                 key={card.id}
                 type="button"
-                disabled={locked}
+                disabled={locked || (isMultimodal && staged.length === 0 && multimodalBlocked)}
                 onClick={() => handleCardClick(card)}
                 className={cn(
                   'group relative flex min-h-[120px] animate-fade-slide flex-col rounded-2xl border border-line/90 bg-surface/85 p-3.5 text-left shadow-sm backdrop-blur transition-all duration-200 ease-studio hover:-translate-y-0.5 hover:border-accent/30 hover:bg-surface hover:shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-50',
                   card.wide && 'sm:col-span-2',
-                  isMultimodal && staged.length > 0 && 'border-accent/35 bg-accent/[0.04]',
+                  isMultimodal && staged.length > 0 && !cardBlocked && 'border-accent/35 bg-accent/[0.04]',
+                  isMultimodal && cardBlocked && 'border-warning/30 bg-warning/[0.04]',
                 )}
                 style={{ animationDelay: `${80 + index * 55}ms` }}
                 aria-label={`${card.eyebrow}：${card.title}`}
@@ -215,12 +253,17 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
                   </span>
                   <ArrowUpRight className="h-4 w-4 translate-y-1 text-faint opacity-0 transition-all group-hover:translate-y-0 group-hover:text-accent group-hover:opacity-100" aria-hidden="true" />
                 </div>
-                <span className="mt-1.5 line-clamp-2 text-xs leading-5 text-muted">{description}</span>
+                <span className={cn('mt-1.5 line-clamp-2 text-xs leading-5', cardBlocked ? 'text-warning' : 'text-muted')}>{description}</span>
                 <span className="mt-1.5 line-clamp-1 text-[11px] leading-[1.65] text-faint">{hint}</span>
                 {isMultimodal && staged.length > 0 && (
-                  <span className="mt-2 inline-flex w-fit items-center gap-1.5 rounded-md border border-accent/20 bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent">
+                  <span className={cn(
+                    'mt-2 inline-flex w-fit items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] font-medium',
+                    unsupportedStaged.length > 0
+                      ? 'border-warning/30 bg-warning/10 text-warning'
+                      : 'border-accent/20 bg-accent/10 text-accent',
+                  )}>
                     <FileImage className="h-3 w-3" aria-hidden="true" />
-                    点击分析已选附件
+                    {unsupportedStaged.length > 0 ? '存在不兼容附件' : '点击分析已选附件'}
                   </span>
                 )}
               </button>

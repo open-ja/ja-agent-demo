@@ -11,6 +11,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.kongweiguang.ja.agent.AgentRuntime;
 import io.github.kongweiguang.ja.agent.AgentSession;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
+import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
+import io.github.kongweiguang.ja.agent.context.CompactionRequest;
 import io.github.kongweiguang.ja.agent.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.context.ContextPolicy;
 import io.github.kongweiguang.ja.agent.context.ContextUsage;
@@ -20,8 +22,6 @@ import io.github.kongweiguang.ja.agent.context.ModelSummaryGenerator;
 import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.context.SummaryGenerator;
 import io.github.kongweiguang.ja.agent.extension.AgentExtension;
-import io.github.kongweiguang.ja.agent.extension.ExtensionSnapshot;
-import io.github.kongweiguang.ja.agent.extension.ResourceOwnership;
 import io.github.kongweiguang.ja.agent.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.governance.CostPolicy;
 import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
@@ -49,6 +49,7 @@ import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.store.CancelRequest;
 import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.RunStateSummary;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.session.EntryType;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
@@ -78,6 +79,8 @@ import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
+import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.media.AttachmentReader;
 import io.github.kongweiguang.ja.ai.error.JaException;
@@ -112,10 +115,6 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -134,7 +133,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -213,7 +211,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     private final Object lifecycleLock = new Object();
     private final AgentStore store;
-    private final DataSource dataSource;
     private final LiveEventChannel liveEventChannel;
     private final EventDelivery eventDelivery;
     private final HttpTransport httpTransport;
@@ -234,6 +231,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final DemoBackendTools backendTools;
     private final DemoRefundLedger refundLedger;
     private final AuditMiddleware auditMiddleware;
+    private final ObjectProvider<OperationalMetrics> operationalMetricsProvider;
+    private final ObjectProvider<ExecutionTraceBridge> traceBridgeProvider;
     private final AtomicReference<Generation> currentGeneration = new AtomicReference<>();
     private final Set<SessionKey> inFlightDrillArms = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<SessionKey, Object> sessionCommandLocks = new ConcurrentHashMap<>();
@@ -250,7 +249,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
     /** Creates the coordinator and builds the initial immutable runtime generation. */
     public DemoRuntimeManager(
             AgentStore store,
-            DataSource dataSource,
             LiveEventChannel liveEventChannel,
             EventDelivery eventDelivery,
             HttpTransport httpTransport,
@@ -270,9 +268,10 @@ public final class DemoRuntimeManager implements AutoCloseable {
             McpExtension mcpExtension,
             DemoBackendTools backendTools,
             DemoRefundLedger refundLedger,
-            AuditMiddleware auditMiddleware) {
+            AuditMiddleware auditMiddleware,
+            ObjectProvider<OperationalMetrics> operationalMetricsProvider,
+            ObjectProvider<ExecutionTraceBridge> traceBridgeProvider) {
         this.store = Objects.requireNonNull(store, "store");
-        this.dataSource = dataSource;
         this.liveEventChannel = Objects.requireNonNull(liveEventChannel, "liveEventChannel");
         this.eventDelivery = Objects.requireNonNull(eventDelivery, "eventDelivery");
         this.httpTransport = Objects.requireNonNull(httpTransport, "httpTransport");
@@ -293,13 +292,16 @@ public final class DemoRuntimeManager implements AutoCloseable {
         this.backendTools = Objects.requireNonNull(backendTools, "backendTools");
         this.refundLedger = Objects.requireNonNull(refundLedger, "refundLedger");
         this.auditMiddleware = Objects.requireNonNull(auditMiddleware, "auditMiddleware");
+        this.operationalMetricsProvider = operationalMetricsProvider;
+        this.traceBridgeProvider = traceBridgeProvider;
 
         RuntimeConfig initial = RuntimeConfig.from(
                 properties, demoProperties, safeEnvironment(applicationContext));
+        ResolvedRoute initialRoute = RuntimeRouteFactory.resolveRoute(initial);
         DemoCredentialResolver.RouteScopedCredentials initialCredentials =
-                credentialResolver.prepare(initial, null, false);
+                credentialResolver.prepare(initialRoute, null, false);
         ProviderRegistry initialRegistry = buildProviderRegistry(initialCredentials);
-        AgentRuntime initialRuntime = buildRuntime(initial, initialCredentials, initialRegistry);
+        AgentRuntime initialRuntime = buildRuntime(initialRoute, initialCredentials, initialRegistry);
         credentialResolver.commit(initialCredentials);
         RuntimeSnapshot initialSnapshot = new RuntimeSnapshot(
                 initial, initialCredentials, initialRegistry, initialRuntime.model().capabilities());
@@ -428,65 +430,71 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .orElseThrow(() -> new DemoNotFoundException("MCP server not found: " + id));
     }
 
-    /** Counts actively running, suspended, unknown-outcome runs and total cost in one store pass. */
+    /** Counts actively running, suspended, unknown-outcome runs and total cost via store aggregation. */
     public RunStateCounts runStateCounts() {
         ensureOpen();
-        int active = 0;
-        int waiting = 0;
-        int unknown = 0;
-        BigDecimal totalCost = BigDecimal.ZERO;
-        for (SessionSnapshot session : listAllSessionsUnbounded()) {
-            for (StoredRun run : store.listRuns(session.key())) {
-                RunState state = run.state();
-                if (state == RunState.ACCEPTED
-                        || state == RunState.RUNNING
-                        || state == RunState.CANCEL_REQUESTED) {
-                    active++;
-                } else if (state == RunState.SUSPENDED) {
-                    waiting++;
-                } else if (state == RunState.OUTCOME_UNKNOWN) {
-                    unknown++;
-                }
-                MoneyAmount cost = run.accounting().estimatedCost();
-                if (cost != null && cost.amount() != null) {
-                    totalCost = totalCost.add(cost.amount());
-                }
-            }
-        }
-        return new RunStateCounts(active, waiting, unknown, totalCost);
+        RunStateSummary summary = store.summarizeRunStates();
+        return new RunStateCounts(
+                summary.activeRuns(),
+                summary.waitingRuns(),
+                summary.unknownOutcomeRuns(),
+                summary.totalEstimatedCost());
     }
 
     /** Counts actively running executions across all durable sessions. */
     public int activeRunCount() {
-        ensureOpen();
-        return countRunsByState(Set.of(RunState.ACCEPTED, RunState.RUNNING, RunState.CANCEL_REQUESTED));
+        return runStateCounts().activeRuns();
     }
 
     /** Counts suspended runs waiting on approval, input, or child waits. */
     public int waitingRunCount() {
-        ensureOpen();
-        return countRunsByState(Set.of(RunState.SUSPENDED));
+        return runStateCounts().waitingRuns();
     }
 
     /** Counts runs currently blocked in {@link RunState#OUTCOME_UNKNOWN}. */
     public int unknownOutcomeRunCount() {
-        ensureOpen();
-        return countRunsByState(Set.of(RunState.OUTCOME_UNKNOWN));
+        return runStateCounts().unknownOutcomeRuns();
     }
 
     /** Sums estimated monetary cost across all persisted runs when pricing is present. */
     public BigDecimal totalEstimatedCost() {
+        return runStateCounts().totalEstimatedCost();
+    }
+
+    /**
+     * Previews and validates a partial config update with zero mutation, no runtime swap, and
+     * no secret retention or echo.
+     */
+    public ConfigPreview validateConfig(RuntimeConfigUpdate update) {
+        Objects.requireNonNull(update, "update");
         ensureOpen();
-        BigDecimal total = BigDecimal.ZERO;
-        for (SessionSnapshot session : listAllSessionsUnbounded()) {
-            for (StoredRun run : store.listRuns(session.key())) {
-                MoneyAmount cost = run.accounting().estimatedCost();
-                if (cost != null && cost.amount() != null) {
-                    total = total.add(cost.amount());
-                }
+        RuntimeConfig current = currentConfig();
+        String requestedAuthMode = null;
+        try {
+            if (update.authenticationMode() != null && !update.authenticationMode().isBlank()) {
+                requestedAuthMode = RuntimeConfig.normalizeAuthenticationMode(
+                        update.authenticationMode());
             }
+            RuntimeConfig next = RuntimeRouteFactory.mergedConfig(current, update);
+            ResolvedRoute route = RuntimeRouteFactory.resolveRoute(next);
+            return new ConfigPreview(
+                    true,
+                    next.isDemo() ? null : route.endpoint().toString(),
+                    route.normalizedOrigin(),
+                    next.authenticationMode(),
+                    null);
+        } catch (IllegalArgumentException | JaException error) {
+            String fallbackAuthMode = requestedAuthMode != null
+                    ? requestedAuthMode
+                    : current.authenticationMode();
+            String message = error.getMessage();
+            if (message == null || message.isBlank()) {
+                message = "Invalid configuration";
+            } else if (update.apiKey() != null && !update.apiKey().isBlank()) {
+                message = message.replace(update.apiKey(), "<redacted>");
+            }
+            return new ConfigPreview(false, null, null, fallbackAuthMode, message);
         }
-        return total;
     }
 
     /**
@@ -525,10 +533,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 }
                 RuntimeConfig nextConfig = RuntimeRouteFactory.mergedConfig(
                         previous.snapshot().config(), update);
+                ResolvedRoute nextRoute = RuntimeRouteFactory.resolveRoute(nextConfig);
                 DemoCredentialResolver.RouteScopedCredentials nextCredentials = credentialResolver.prepare(
-                        nextConfig, update.apiKey(), Boolean.TRUE.equals(update.clearApiKey()));
+                        nextRoute, update.apiKey(), Boolean.TRUE.equals(update.clearApiKey()));
                 ProviderRegistry nextRegistry = buildProviderRegistry(nextCredentials);
-                AgentRuntime nextRuntime = buildRuntime(nextConfig, nextCredentials, nextRegistry);
+                AgentRuntime nextRuntime = buildRuntime(nextRoute, nextCredentials, nextRegistry);
                 credentialResolver.commit(nextCredentials);
                 nextSnapshot = new RuntimeSnapshot(
                         nextConfig, nextCredentials, nextRegistry, nextRuntime.model().capabilities());
@@ -544,16 +553,12 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return nextSnapshot;
     }
 
-    /** Scans each stored run once while the generation switch gate blocks new execution reservations. */
+    /** Checks for any non-terminal durable run via single store-level aggregation. */
     private boolean hasNonTerminalRuns() {
-        for (SessionSnapshot session : listAllSessionsUnbounded()) {
-            for (StoredRun run : store.listRuns(session.key())) {
-                if (!run.state().isTerminal()) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        RunStateSummary summary = store.summarizeRunStates();
+        return summary.activeRuns() > 0
+                || summary.waitingRuns() > 0
+                || summary.unknownOutcomeRuns() > 0;
     }
 
     /** Creates a durable session inside the resolved operator's partition. */
@@ -639,6 +644,22 @@ public final class DemoRuntimeManager implements AutoCloseable {
             }
         }
         throw new SessionConflictException(id, "Session metadata kept changing during rename");
+    }
+
+    /**
+     * Executes manual session compaction while holding a generation reservation so hot-swaps
+     * cannot close the runtime generation before compaction completes.
+     */
+    public CompactionOutcome compactSession(
+            String sessionId, CompactionRequest request, DemoOperatorContext operator) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(operator, "operator");
+        try (GenerationReservation reservation = reserveGeneration()) {
+            AgentSession session = sessionOn(
+                    reservation.generation().runtime(),
+                    operator.sessionKey(requireId(sessionId, "sessionId")));
+            return session.compact(request);
+        }
     }
 
     /** Switches the active branch tip for an owned session. */
@@ -1146,11 +1167,10 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 if (cancelOpKey == null) {
                     cancelOpKey = "cancel:" + stored.runId() + ":" + UUID.randomUUID();
                 }
-                CancelResult cancelResult = store.requestCancel(new CancelRequest(
-                        stored.key(), cancelOpKey, operator.identity(), cancelReason));
-                if (!cancelResult.terminal() && cancelResult.state() != RunState.OUTCOME_UNKNOWN) {
-                    session.findRun(runId).ifPresent(run -> run.abort(cancelReason));
-                }
+                CancelResult cancelResult = session.cancel(
+                        runId,
+                        new CancelRequest(
+                                stored.key(), cancelOpKey, operator.identity(), cancelReason));
                 StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
                 String reportedState = effectiveRunState(refreshed);
                 boolean terminal = refreshed.state().isTerminal() || cancelResult.terminal();
@@ -1795,8 +1815,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 ? "Cancelled by operator " + operator.identity()
                 : reason.trim();
         String cancelOpKey = "cancel-child:" + child.runId() + ":" + UUID.randomUUID();
-        CancelResult cancelResult = currentRuntime().subRunExecutor().cancelChild(
-                parent.key(),
+        CancelResult cancelResult = session(parent.sessionKey()).cancelChild(
+                parent.runId(),
+                child.runId(),
                 new CancelRequest(child.key(), cancelOpKey, operator.identity(), cancelReason));
         StoredRun refreshedChild = store.findRun(child.key()).orElse(child);
         String reportedState = effectiveRunState(refreshedChild);
@@ -2026,10 +2047,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     /** Constructs one immutable Ja 1.0 {@link AgentRuntime} generation sharing persistent ports. */
     private AgentRuntime buildRuntime(
-            RuntimeConfig config,
+            ResolvedRoute route,
             DemoCredentialResolver.RouteScopedCredentials credentials,
             ProviderRegistry registry) {
-        ModelRef primaryModel = RuntimeRouteFactory.modelRef(config, demoProperties);
+        RuntimeConfig config = route.config();
+        ModelRef primaryModel = RuntimeRouteFactory.modelRef(route, demoProperties);
         ContextPolicy contextPolicy = contextPolicy(config);
         SummaryGenerator summaryGenerator = summaryGenerator(config, registry, primaryModel, contextPolicy);
         DefaultTokenEstimator tokenEstimator = new DefaultTokenEstimator();
@@ -2050,6 +2072,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .systemPrompt(config.systemPrompt())
                 .store(store)
                 .liveEventChannel(liveEventChannel)
+                .eventDelivery(eventDelivery)
                 .streamEpoch(eventDelivery.streamEpoch())
                 .compaction(contextPolicy, compactionStrategy)
                 .tokenEstimator(tokenEstimator)
@@ -2074,6 +2097,19 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         primaryModel, config.thinkingLevel(), toolExecutionPolicy, config.systemPrompt()))
                 .defaultProfile(ORDER_ASSISTANT_PROFILE_ID);
 
+        OperationalMetrics metrics = operationalMetricsProvider == null
+                ? null
+                : operationalMetricsProvider.getIfAvailable();
+        if (metrics != null) {
+            builder.operationalMetrics(metrics);
+        }
+        ExecutionTraceBridge traceBridge = traceBridgeProvider == null
+                ? null
+                : traceBridgeProvider.getIfAvailable();
+        if (traceBridge != null) {
+            builder.traceBridge(traceBridge);
+        }
+
         toolScanner.scan(applicationContext);
         Set<AgentTool> seenTools = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         for (AgentTool tool : agentTools.orderedStream().toList()) {
@@ -2091,8 +2127,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
         guardrailsForRefundValidation(builder);
         promptSections.orderedStream().forEach(builder::promptSection);
         for (AgentExtension extension : extensions.orderedStream().toList()) {
-            // Wrap Spring-managed extensions as BORROWED so config hot-swaps never close them.
-            builder.extension(new BorrowedExtensionView(extension));
+            // Borrow Spring-managed extensions so hot-swaps never close them while keeping snapshot push listeners.
+            builder.extension(AgentExtension.borrowed(extension));
         }
         for (DemoOutputContracts.Registration registration : DemoOutputContracts.all()) {
             builder.outputContract(registration.contract());
@@ -2215,14 +2251,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .build();
     }
 
-    /** Derives a {@link ContextPolicy} from the active {@link RuntimeConfig}. */
-    private static ContextPolicy contextPolicy(RuntimeConfig config) {
+    /** Derives a {@link ContextPolicy} from bound Starter compaction properties overlaid with hot updates. */
+    private ContextPolicy contextPolicy(RuntimeConfig config) {
         ContextBudget budget = new ContextBudget(
                 config.contextWindowTokens(),
                 config.outputReserveTokens(),
                 config.autoCompactThreshold(),
                 config.keepRecentTurns());
-        ContextPolicy base = ContextPolicy.fromBudget(budget);
+        ContextPolicy base = properties.getCompaction().toContextPolicy(budget);
         return new ContextPolicy(
                 budget,
                 config.autoCompactEnabled(),
@@ -2250,33 +2286,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return new ModelSummaryGenerator(
                 provider, primaryModel, ThinkingLevel.OFF,
                 SummaryGenerator.deterministic(), policy.maxSummaryCalls());
-    }
-
-    /** Counts persisted runs matching any of the supplied states across all sessions. */
-    private int countRunsByState(Set<RunState> states) {
-        int count = 0;
-        for (SessionSnapshot session : listAllSessionsUnbounded()) {
-            for (StoredRun run : store.listRuns(session.key())) {
-                if (states.contains(run.state())) {
-                    count++;
-                }
-            }
-        }
-        return count;
-    }
-
-    /** Lists all sessions across partitions via bounded pagination. */
-    private List<SessionSnapshot> listAllSessionsUnbounded() {
-        List<SessionSnapshot> result = new ArrayList<>();
-        int offset = 0;
-        while (true) {
-            List<SessionSnapshot> page = store.listAllSessions(SESSION_LIST_PAGE_SIZE, offset);
-            result.addAll(page);
-            if (page.size() < SESSION_LIST_PAGE_SIZE) {
-                return result;
-            }
-            offset += page.size();
-        }
     }
 
     /** Serializes a map payload with Jackson so identifiers and free text are always JSON-escaped. */
@@ -2406,6 +2415,15 @@ public final class DemoRuntimeManager implements AutoCloseable {
             int activeRuns, int waitingRuns, int unknownOutcomeRuns, BigDecimal totalEstimatedCost) {
     }
 
+    /** Side-effect-free route preview outcome returned by {@link #validateConfig(RuntimeConfigUpdate)}. */
+    public record ConfigPreview(
+            boolean valid,
+            String resolvedEndpoint,
+            String normalizedOrigin,
+            String authenticationMode,
+            String error) {
+    }
+
     /** Combined child title and fallback plain-text summary read from one child tree lookup. */
     public record ChildProjection(String title, String summary) {
     }
@@ -2513,35 +2531,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
             if (closed.compareAndSet(false, true)) {
                 generation.release();
             }
-        }
-    }
-
-    /** Wrapper preventing hot-swap runtime closure from shutting down Spring-owned extensions. */
-    private static final class BorrowedExtensionView implements AgentExtension {
-        private final AgentExtension delegate;
-
-        private BorrowedExtensionView(AgentExtension delegate) {
-            this.delegate = Objects.requireNonNull(delegate, "delegate");
-        }
-
-        @Override
-        public String name() {
-            return delegate.name();
-        }
-
-        @Override
-        public ResourceOwnership ownership() {
-            return ResourceOwnership.BORROWED;
-        }
-
-        @Override
-        public ExtensionSnapshot snapshot() {
-            return delegate.snapshot();
-        }
-
-        @Override
-        public void close() {
-            // Owned by the Spring container, never closed by a hot-swapped AgentRuntime generation.
         }
     }
 }

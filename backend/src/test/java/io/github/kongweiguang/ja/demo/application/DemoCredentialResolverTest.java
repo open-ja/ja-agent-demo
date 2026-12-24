@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.demo.application;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
@@ -474,6 +475,170 @@ class DemoCredentialResolverTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(
                         () -> resolver.configure("WRONG_CREDENTIAL_ID", MANUAL_KEY, false))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    /** P1-01: Gemini {model}/{modelId} templates keep official origin for GEMINI_API_KEY lookup. */
+    @Test
+    void geminiTemplateEndpointsPreserveOfficialOriginForEnvCredentials() {
+        DemoProperties properties = new DemoProperties();
+        properties.setReadLocalPiAuth(false);
+        MockEnvironment environment = new MockEnvironment()
+                .withProperty("GEMINI_API_KEY", "sk-gemini-env-secret");
+        DemoCredentialResolver resolver = new DemoCredentialResolver(properties, environment);
+
+        for (String placeholder : new String[] {"{model}", "{modelId}"}) {
+            RuntimeConfig gemini = new RuntimeConfig(
+                    RuntimeConfig.LIVE_MODE,
+                    "google",
+                    "google-gemini",
+                    "gemini-2.5-flash",
+                    "https://generativelanguage.googleapis.com/v1beta/models/"
+                            + placeholder + ":streamGenerateContent?alt=sse",
+                    ThinkingLevel.HIGH,
+                    RuntimeConfig.DEFAULT_PROMPT,
+                    ToolExecutionMode.PARALLEL,
+                    12,
+                    "GEMINI_API_KEY");
+            ResolvedRoute resolved = RuntimeRouteFactory.resolveRoute(gemini);
+            assertEquals("https://generativelanguage.googleapis.com:443",
+                    DemoCredentialResolver.normalizedOrigin(resolved));
+            DemoCredentialResolver.RouteScopedCredentials scoped =
+                    resolver.prepare(resolved, null, false);
+            assertEquals("sk-gemini-env-secret", scoped.resolve("GEMINI_API_KEY").orElse(null));
+            assertEquals(true, scoped.status().hasApiKey());
+            assertEquals("env", scoped.status().apiKeySource());
+        }
+    }
+
+    /** Entering ANONYMOUS or demo mode clears manual secrets and rejects newly supplied apiKey. */
+    @Test
+    void enteringAnonymousOrDemoClearsManualSecretAndRejectsApiKey() {
+        DemoProperties properties = new DemoProperties();
+        properties.setReadLocalPiAuth(false);
+        DemoCredentialResolver resolver = new DemoCredentialResolver(properties, new MockEnvironment());
+        RuntimeConfig liveRoute = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "openai",
+                "openai-completions",
+                "gpt-4.1-mini",
+                "https://api.openai.com/v1",
+                ThinkingLevel.HIGH,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "OPENAI_API_KEY");
+        resolver.bind(liveRoute, MANUAL_KEY, false);
+        assertEquals(true, resolver.status(liveRoute).hasApiKey());
+
+        RuntimeConfig anonymous = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "ollama",
+                "openai-completions",
+                "llama3.2",
+                "http://127.0.0.1:11434/v1",
+                ThinkingLevel.OFF,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                io.github.kongweiguang.ja.ai.model.ModelRef.ANONYMOUS_CREDENTIAL_ID);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> resolver.prepare(anonymous, MANUAL_KEY, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ANONYMOUS");
+        DemoCredentialResolver.RouteScopedCredentials anonSnapshot =
+                resolver.bind(anonymous, null, false);
+        assertEquals(false, anonSnapshot.status().hasApiKey());
+        assertEquals("none", anonSnapshot.status().apiKeySource());
+
+        // Switching back to the original live route must NOT resurrect the cleared manual secret.
+        assertEquals(false, resolver.status(liveRoute).hasApiKey());
+
+        // Same guarantee when entering demo mode.
+        resolver.bind(liveRoute, MANUAL_KEY, false);
+        assertEquals(true, resolver.status(liveRoute).hasApiKey());
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> resolver.prepare(RuntimeConfig.demo(), MANUAL_KEY, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("demo");
+        resolver.bind(RuntimeConfig.demo(), null, false);
+        assertEquals(false, resolver.status(liveRoute).hasApiKey());
+    }
+
+    /** P2-7: useRoute clears incompatible manual secrets across demo, anonymous, and scope switches. */
+    @Test
+    void useRouteClearsIncompatibleManualSecretAndPreservesSameScopeSecret() {
+        DemoProperties properties = new DemoProperties();
+        properties.setReadLocalPiAuth(false);
+        DemoCredentialResolver resolver = new DemoCredentialResolver(properties, new MockEnvironment());
+        RuntimeConfig routeA = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "openai",
+                "openai-completions",
+                "gpt-4.1-mini",
+                "https://api.openai.com/v1",
+                ThinkingLevel.HIGH,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "OPENAI_API_KEY");
+        RuntimeConfig sameScopeDifferentModel = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "openai",
+                "openai-completions",
+                "gpt-4.1",
+                "https://api.openai.com/v1",
+                ThinkingLevel.HIGH,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "OPENAI_API_KEY");
+        RuntimeConfig differentOrigin = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "openai",
+                "openai-completions",
+                "gpt-4.1-mini",
+                "https://gateway.example.org/v1",
+                ThinkingLevel.HIGH,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                "OPENAI_API_KEY");
+        RuntimeConfig anonymous = new RuntimeConfig(
+                RuntimeConfig.LIVE_MODE,
+                "ollama",
+                "openai-completions",
+                "qwen3:8b",
+                "http://127.0.0.1:11434/v1",
+                ThinkingLevel.OFF,
+                RuntimeConfig.DEFAULT_PROMPT,
+                ToolExecutionMode.PARALLEL,
+                12,
+                io.github.kongweiguang.ja.ai.model.ModelRef.ANONYMOUS_CREDENTIAL_ID);
+
+        // Same scope preserves the manual key.
+        resolver.bind(routeA, MANUAL_KEY, false);
+        resolver.useRoute(sameScopeDifferentModel);
+        assertThat(resolver.resolve(routeA.credentialId())).contains(MANUAL_KEY);
+
+        // Switching to demo via useRoute clears the manual key permanently.
+        resolver.useRoute(RuntimeConfig.demo());
+        resolver.useRoute(routeA);
+        assertThat(resolver.resolve(routeA.credentialId())).isEmpty();
+        assertThat(resolver.status(routeA).hasApiKey()).isFalse();
+
+        // Switching to ANONYMOUS via useRoute clears the manual key permanently.
+        resolver.bind(routeA, MANUAL_KEY, false);
+        resolver.useRoute(anonymous);
+        resolver.useRoute(routeA);
+        assertThat(resolver.resolve(routeA.credentialId())).isEmpty();
+        assertThat(resolver.status(routeA).hasApiKey()).isFalse();
+
+        // Switching to a different scope origin via useRoute clears the manual key permanently.
+        resolver.bind(routeA, MANUAL_KEY, false);
+        resolver.useRoute(differentOrigin);
+        resolver.useRoute(routeA);
+        assertThat(resolver.resolve(routeA.credentialId())).isEmpty();
+        assertThat(resolver.status(routeA).hasApiKey()).isFalse();
     }
 
     /** Writes only a fictitious credential fixture beneath the isolated temporary home. */
