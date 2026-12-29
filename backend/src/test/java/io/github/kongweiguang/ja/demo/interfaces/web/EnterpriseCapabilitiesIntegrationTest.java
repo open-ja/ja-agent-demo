@@ -25,7 +25,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 
 /**
- * End-to-end integration tests for the five Ja 0.3.4 enterprise runtime capabilities wired into
+ * End-to-end integration tests for the five Ja 0.3.5 enterprise runtime capabilities wired into
  * the demo backend: external client tool suspensions, large tool-output offloading &amp; paging,
  * input/output guardrails, active safe-boundary pause/resume, and sub-run live event forwarding.
  *
