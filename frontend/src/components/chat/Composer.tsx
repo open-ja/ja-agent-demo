@@ -37,6 +37,8 @@ export interface ComposerSubmitOptions {
 }
 
 interface ComposerProps {
+  /** False while hidden behind another workspace mode so global shortcuts stay inert. */
+  active?: boolean;
   submitting: boolean;
   /** Existing two-argument callers stay valid; new callers forward staged files and contract options. */
   onSubmit: (text: string, mode?: ComposerMode, options?: ComposerSubmitOptions) => Promise<boolean>;
@@ -52,7 +54,7 @@ const connectionLabels = {
 };
 
 /** The textarea stays editable during runs; only the submit intent changes between run and steer modes. */
-export function Composer({ submitting, onSubmit }: ComposerProps) {
+export function Composer({ active = true, submitting, onSubmit }: ComposerProps) {
   const {
     config,
     isRunning,
@@ -219,7 +221,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   }
 
   useEffect(() => {
-    if (!interactionState.canCancel) return;
+    if (!active || !interactionState.canCancel) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.repeat) return;
       if (event.isComposing || event.keyCode === 229) return;
@@ -236,7 +238,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [interactionState.canCancel, activeRunId, suspendedRunId, stopping]);
+  }, [active, interactionState.canCancel, activeRunId, suspendedRunId, stopping]);
 
   /** Accepts picker files and clears the native value so selecting the same file twice still fires change. */
   function handleFileChange(event: ChangeEvent<HTMLInputElement>): void {

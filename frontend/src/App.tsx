@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { LoaderCircle } from 'lucide-react';
 import { StudioProvider } from './store/StudioProvider';
 import { SessionSidebar } from './components/layout/SessionSidebar';
 import { ChatWorkspace } from './components/chat/ChatWorkspace';
@@ -8,8 +9,17 @@ import { cn, storageGet, storageSet } from './lib/utils';
 import { useFocusTrap } from './components/ui/useFocusTrap';
 import { useOverlay } from './components/ui/useOverlay';
 
+const DigitalHumanWorkspace = lazy(() => import('./voice/components/DigitalHumanWorkspace'));
+
+type WorkspaceMode = 'chat' | 'voice';
+
+interface StudioShellProps {
+  hidden: boolean;
+  onOpenVoiceMode: () => void;
+}
+
 /** Application shell coordinates responsive drawers without coupling them to server state. */
-function StudioShell() {
+function StudioShell({ hidden, onOpenVoiceMode }: StudioShellProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => storageGet('ja-studio-sidebar-collapsed') === 'true');
   const [desktopSidebar, setDesktopSidebar] = useState(() => window.innerWidth >= 1024);
   const [desktopInspector, setDesktopInspector] = useState(() => window.innerWidth >= 1280);
@@ -41,8 +51,18 @@ function StudioShell() {
     return () => media.removeEventListener('change', onChange);
   }, []);
 
-  const mobileSidebarOverlayActive = mobileSidebarOpen && !desktopSidebar;
-  const mobileInspectorOverlayActive = inspectorOpen && !desktopInspector;
+  // Dismiss transient overlays when entering voice mode so hidden drawers never leak
+  // Escape handlers or focus traps over the active Digital Human workspace.
+  useEffect(() => {
+    if (!hidden) return;
+    setMobileSidebarOpen(false);
+    if (!desktopInspector) {
+      setInspectorOpen(false);
+    }
+  }, [hidden, desktopInspector]);
+
+  const mobileSidebarOverlayActive = !hidden && mobileSidebarOpen && !desktopSidebar;
+  const mobileInspectorOverlayActive = !hidden && inspectorOpen && !desktopInspector;
 
   // Register floating mobile drawers on the shared LIFO overlay stack so Escape always
   // dismisses only the topmost drawer and never falls through to cancel an active run.
@@ -68,7 +88,10 @@ function StudioShell() {
   const railCollapsed = sidebarCollapsed && desktopSidebar;
 
   return (
-    <div className="relative flex h-dvh w-full overflow-hidden bg-canvas text-ink">
+    <div
+      aria-hidden={hidden || undefined}
+      className={cn('relative flex h-dvh w-full overflow-hidden bg-canvas text-ink', hidden && 'hidden')}
+    >
       {mobileSidebarOpen && (
         <button
           type="button"
@@ -96,14 +119,20 @@ function StudioShell() {
           onToggleCollapsed={() => setSidebarCollapsed((current) => !current)}
           onCloseMobile={() => setMobileSidebarOpen(false)}
           onOpenSettings={openSettings}
+          onOpenVoiceMode={() => {
+            setMobileSidebarOpen(false);
+            onOpenVoiceMode();
+          }}
         />
       </aside>
 
       <ChatWorkspace
+        active={!hidden}
         inspectorOpen={inspectorOpen}
         inspectorTab={inspectorTab}
         onOpenInspector={openInspector}
         onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+        onOpenVoiceMode={onOpenVoiceMode}
       />
 
       {inspectorOpen && (
@@ -131,9 +160,26 @@ function StudioShell() {
 }
 
 export default function App() {
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('chat');
+
   return (
     <StudioProvider>
-      <StudioShell />
+      <StudioShell
+        hidden={workspaceMode === 'voice'}
+        onOpenVoiceMode={() => setWorkspaceMode('voice')}
+      />
+      {workspaceMode === 'voice' && (
+        <Suspense
+          fallback={(
+            <div className="flex h-dvh w-full items-center justify-center gap-3 bg-canvas text-sm text-muted" role="status">
+              <LoaderCircle className="h-5 w-5 animate-spin text-accent" aria-hidden="true" />
+              <span>正在加载数字人语音舞台…</span>
+            </div>
+          )}
+        >
+          <DigitalHumanWorkspace onExitVoiceMode={() => setWorkspaceMode('chat')} />
+        </Suspense>
+      )}
     </StudioProvider>
   );
 }

@@ -6,6 +6,7 @@ import {
   Archive,
   ArrowDown,
   ArrowLeft,
+  AudioLines,
   Blocks,
   Check,
   ChevronDown,
@@ -63,10 +64,13 @@ import type { ChildWaitTarget } from './ChildRunList';
 import { SpawnChildDialog } from './SpawnChildDialog';
 
 interface ChatWorkspaceProps {
+  /** False while the text workspace is hidden behind Digital Human voice mode. */
+  active?: boolean;
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
   onOpenInspector: (tab: InspectorTab) => void;
   onOpenMobileSidebar: () => void;
+  onOpenVoiceMode?: () => void;
 }
 
 interface WorkspaceSubmitOptions {
@@ -97,7 +101,7 @@ const inspectorTabs = [
  *
  * @author kongweiguang
  */
-export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, onOpenMobileSidebar }: ChatWorkspaceProps) {
+export function ChatWorkspace({ active = true, inspectorOpen, inspectorTab, onOpenInspector, onOpenMobileSidebar, onOpenVoiceMode }: ChatWorkspaceProps) {
   const {
     sessionsLoading,
     selectedSessionId,
@@ -317,6 +321,12 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     }, 1800);
   }
 
+  useEffect(() => {
+    if (!active) {
+      setOverflowOpen(false);
+    }
+  }, [active]);
+
   useEffect(() => () => {
     if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
     if (failureCopyTimerRef.current !== null) window.clearTimeout(failureCopyTimerRef.current);
@@ -523,6 +533,19 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
 
         {!isTightHeader && (
           <>
+            {onOpenVoiceMode && (
+              <Button
+                variant="soft"
+                size="sm"
+                className="h-8 border border-accent/20 px-2.5"
+                onClick={onOpenVoiceMode}
+                title="切换到 LiveKit 实时语音数字人模式"
+                aria-label="进入数字人模式"
+              >
+                <AudioLines className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden min-[1180px]:inline">数字人模式</span>
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -621,6 +644,20 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       >
         <div className="space-y-1">
           <div className="px-2.5 py-1.5 text-[11px] font-semibold text-faint">快捷操作</div>
+          {onOpenVoiceMode && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOverflowOpen(false);
+                onOpenVoiceMode();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-accent transition-colors hover:bg-accent/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <AudioLines className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">进入数字人语音模式</span>
+            </button>
+          )}
           {isExtraTightHeader && (interactionState.canPause || interactionState.canResume) && (
             <button
               type="button"
@@ -1070,7 +1107,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
             </button>
           )}
         </div>
-        <Composer submitting={submitting} onSubmit={handleSubmit} />
+        <Composer active={active} submitting={submitting} onSubmit={handleSubmit} />
       </AttachmentDropZone>
 
       <SpawnChildDialog

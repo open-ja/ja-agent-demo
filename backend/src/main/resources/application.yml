@@ -131,6 +131,30 @@ ja:
         pdf: true
         text-document: true
         tool-choice: true
+    voice:
+      enabled: ${JA_VOICE_ENABLED:true}
+      livekit:
+        url: ${JA_VOICE_LIVEKIT_URL:ws://localhost:7880}
+        public-url: ${JA_VOICE_LIVEKIT_PUBLIC_URL:}
+        api-key: ${JA_VOICE_LIVEKIT_API_KEY:devkey}
+        api-secret: ${JA_VOICE_LIVEKIT_API_SECRET:secret}
+        room-prefix: ${JA_VOICE_ROOM_PREFIX:ja-voice}
+        agent-identity: ${JA_VOICE_AGENT_IDENTITY:ja-voice-agent}
+        token-ttl: ${JA_VOICE_TOKEN_TTL:15m}
+      speech:
+        base-url: ${JA_VOICE_SPEECH_URL:http://127.0.0.1:8001/v1}
+        api-key: ${JA_VOICE_SPEECH_API_KEY:not-required}
+        stt-model: ${JA_VOICE_STT_MODEL:paraformer-streaming}
+        tts-model: ${JA_VOICE_TTS_MODEL:cosyvoice3-0.5b}
+        tts-voice: ${JA_VOICE_TTS_VOICE:default}
+        language: ${JA_VOICE_LANGUAGE:zh}
+      pipeline:
+        eot-enabled: ${JA_VOICE_EOT_ENABLED:true}
+        smart-turn-model-dir: ${JA_VOICE_SMART_TURN_MODEL_DIR:}
+        greeting: ${JA_VOICE_GREETING:你好，我是 Ja 语音助手，已经准备好了，请问有什么可以帮你的？}
+        join-timeout: ${JA_VOICE_JOIN_TIMEOUT:45s}
+        max-concurrent-sessions: ${JA_VOICE_MAX_CONCURRENT_SESSIONS:4}
+        session-close-timeout: ${JA_VOICE_SESSION_CLOSE_TIMEOUT:5s}
 
 management:
   endpoints:

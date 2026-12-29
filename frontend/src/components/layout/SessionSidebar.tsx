@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  AudioLines,
   Check,
   CircleAlert,
   HelpCircle,
@@ -32,6 +33,7 @@ interface SessionSidebarProps {
   onToggleCollapsed: () => void;
   onCloseMobile: () => void;
   onOpenSettings: () => void;
+  onOpenVoiceMode?: () => void;
 }
 
 const providerNames: Record<string, string> = {
@@ -60,7 +62,7 @@ function sessionRunStatus(
 }
 
 /** Session navigation keeps search, inline rename and destructive confirmation in one compact rail. */
-export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, onOpenSettings }: SessionSidebarProps) {
+export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, onOpenSettings, onOpenVoiceMode }: SessionSidebarProps) {
   const {
     sessions,
     sessionsLoading,
@@ -165,6 +167,15 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
               <IconButton label="新建会话" variant="primary" onClick={() => void handleCreate()} disabled={creating}>
                 <Plus className="h-[18px] w-[18px]" />
               </IconButton>
+              {onOpenVoiceMode && (
+                <IconButton
+                  label="进入数字人语音模式"
+                  onClick={onOpenVoiceMode}
+                  className="border border-accent/20 bg-accent/[0.08] text-accent hover:bg-accent/15 hover:text-accent"
+                >
+                  <AudioLines className="h-[18px] w-[18px]" />
+                </IconButton>
+              )}
             </div>
           ) : (
             <>
@@ -172,6 +183,21 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                 <Plus className="h-4 w-4" />
                 新建会话
               </Button>
+              {onOpenVoiceMode && (
+                <Button
+                  variant="soft"
+                  className="mt-2 w-full justify-between border border-accent/20"
+                  onClick={onOpenVoiceMode}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <AudioLines className="h-4 w-4" aria-hidden="true" />
+                    数字人模式
+                  </span>
+                  <span className="rounded-md bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold">
+                    Live
+                  </span>
+                </Button>
+              )}
               <div className="relative mt-3">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
                 <input

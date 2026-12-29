@@ -174,6 +174,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     public static final String RISK_REVIEWER_PROFILE_ID = "risk-reviewer";
     /** General-purpose assistant profile identifier. */
     public static final String GENERAL_ASSISTANT_PROFILE_ID = "general-assistant";
+    /** Dedicated low-latency spoken-text profile identifier for LiveKit digital-human voice mode. */
+    public static final String VOICE_ASSISTANT_PROFILE_ID = "voice-assistant";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoRuntimeManager.class);
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
@@ -231,6 +233,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
             "browser_capture_context",
             "generate_large_report",
             ReadToolOutputTool.TOOL_NAME);
+    private static final Set<String> VOICE_ASSISTANT_TOOLS = Set.of(
+            "system_time",
+            "calculate",
+            "server_metrics",
+            "knowledge_search",
+            "query_order",
+            "check_inventory",
+            "read_skill");
 
     private final Object lifecycleLock = new Object();
     private final AgentStore store;
@@ -369,7 +379,12 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return currentSnapshot().modelCapabilities();
     }
 
-    /** Returns the registered immutable {@link RunProfile} list in stable presentation order. */
+    /**
+     * Returns the registered text-chat {@link RunProfile} list in stable presentation order.
+     *
+     * <p>The dedicated {@link #VOICE_ASSISTANT_PROFILE_ID} profile is intentionally excluded here
+     * so voice-mode orchestration stays isolated from the existing text-chat profile selector.
+     */
     public List<RunProfile> profiles() {
         Map<String, RunProfile> map = currentRuntime().profiles();
         List<RunProfile> ordered = new ArrayList<>();
@@ -381,11 +396,16 @@ public final class DemoRuntimeManager implements AutoCloseable {
             }
         }
         map.forEach((id, profile) -> {
-            if (!ordered.contains(profile)) {
+            if (!VOICE_ASSISTANT_PROFILE_ID.equals(id) && !ordered.contains(profile)) {
                 ordered.add(profile);
             }
         });
         return List.copyOf(ordered);
+    }
+
+    /** Returns the dedicated voice-mode {@link RunProfile} from the active runtime generation. */
+    public Optional<RunProfile> voiceProfile() {
+        return currentRuntime().findProfile(VOICE_ASSISTANT_PROFILE_ID);
     }
 
     /** Returns the frozen tool catalog snapshot. */
@@ -648,6 +668,106 @@ public final class DemoRuntimeManager implements AutoCloseable {
             SessionSnapshot created = store.create(key, normalizedTitle, Map.of());
             currentRuntime().openSession(key);
             return created;
+        }
+    }
+
+    /**
+     * Opens or creates an isolated voice session inside a caller-supplied voice partition
+     * ({@code userId + ":voice"}) so voice turns share the live {@link AgentRuntime} without ever
+     * appearing in {@link #listSessions(DemoOperatorContext)}.
+     *
+     * <p>Tolerates a concurrent first-time creation race with {@link #startVoiceRun} by catching
+     * {@link SessionConflictException} and re-reading the persisted snapshot.
+     */
+    public SessionSnapshot openOrCreateVoiceSession(SessionKey voiceSessionKey, String title) {
+        Objects.requireNonNull(voiceSessionKey, "voiceSessionKey");
+        synchronized (lifecycleLock) {
+            ensureOpen();
+            SessionSnapshot snapshot = ensureVoiceSessionSnapshot(voiceSessionKey, title);
+            currentRuntime().openSession(voiceSessionKey);
+            return snapshot;
+        }
+    }
+
+    /**
+     * Starts a free-text low-latency voice turn on the current runtime generation while holding a
+     * {@link GenerationReservation} across admission.
+     *
+     * <p>Explicitly forces {@link ThinkingLevel#OFF}, {@code outputContract = null}, and
+     * {@code useProfileDefaults = false} so voice responses never stream JSON contracts or spend
+     * TTFT budget on deep reasoning. First-time voice session creation is idempotent against
+     * concurrent callers so racing turns never fail with {@link SessionConflictException}.
+     */
+    public AgentRun<?> startVoiceRun(
+            SessionKey voiceSessionKey, String text, String operationKey) {
+        Objects.requireNonNull(voiceSessionKey, "voiceSessionKey");
+        String prompt = requireText(text, "text", 20_000);
+        String opKey = normalizeOperationKey(operationKey);
+        if (opKey == null) {
+            opKey = "voice-op-" + UUID.randomUUID();
+        }
+        try (GenerationReservation reservation = reserveGeneration()) {
+            AgentRuntime runtime = reservation.generation().runtime();
+            ensureVoiceSessionSnapshot(voiceSessionKey, "语音对话");
+            AgentSession session = runtime.openSession(voiceSessionKey);
+            RunOptions options = RunOptions.builder()
+                    .thinkingLevel(ThinkingLevel.OFF)
+                    .build();
+            return startTypedRun(
+                    session,
+                    UserMessage.text(prompt),
+                    VOICE_ASSISTANT_PROFILE_ID,
+                    options,
+                    null,
+                    false,
+                    opKey);
+        }
+    }
+
+    /**
+     * Idempotently ensures the isolated voice session exists in the backing store without holding
+     * {@code lifecycleLock} on hot voice turn paths; if another thread creates the same key first,
+     * the resulting {@link SessionConflictException} is resolved by re-querying the store.
+     */
+    private SessionSnapshot ensureVoiceSessionSnapshot(SessionKey voiceSessionKey, String title) {
+        Optional<SessionSnapshot> existing = store.find(voiceSessionKey);
+        if (existing.isPresent()) {
+            return existing.get();
+        }
+        try {
+            return store.create(
+                    voiceSessionKey,
+                    SessionTitle.createOrDefault(title == null || title.isBlank() ? "语音对话" : title)
+                            .value(),
+                    Map.of("channel", "voice"));
+        } catch (SessionConflictException concurrentCreate) {
+            return store.find(voiceSessionKey).orElseThrow(() -> concurrentCreate);
+        }
+    }
+
+    /**
+     * Durably and cooperatively cancels a voice run under a generation reservation so barge-in or
+     * session teardown cleanly converges the underlying Ja run.
+     */
+    public Optional<CancelResult> cancelVoiceRun(
+            SessionKey voiceSessionKey, String runId, String actor, String reason) {
+        Objects.requireNonNull(voiceSessionKey, "voiceSessionKey");
+        String normalizedRunId = requireId(runId, "runId");
+        try (GenerationReservation reservation = reserveGeneration()) {
+            AgentRuntime runtime = reservation.generation().runtime();
+            RunKey runKey = RunKey.of(voiceSessionKey, normalizedRunId);
+            if (store.findRun(runKey).isEmpty()) {
+                return Optional.empty();
+            }
+            AgentSession session = runtime.openSession(voiceSessionKey);
+            String cancelActor = actor == null || actor.isBlank() ? "voice-session" : actor.trim();
+            String cancelReason = reason == null || reason.isBlank()
+                    ? "voice-barge-in"
+                    : reason.trim();
+            String opKey = "voice-cancel:" + normalizedRunId + ":" + UUID.randomUUID();
+            return Optional.of(session.cancel(
+                    normalizedRunId,
+                    new CancelRequest(runKey, opKey, cancelActor, cancelReason)));
         }
     }
 
@@ -2269,6 +2389,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .profile(riskReviewerProfile(primaryModel, toolExecutionPolicy, config.systemPrompt()))
                 .profile(generalAssistantProfile(
                         primaryModel, config.thinkingLevel(), toolExecutionPolicy, config.systemPrompt()))
+                .profile(voiceAssistantProfile(
+                        primaryModel, toolExecutionPolicy, config.systemPrompt()))
                 .defaultProfile(ORDER_ASSISTANT_PROFILE_ID);
 
         wireGuardrails(builder, properties.getGuardrail());
@@ -2512,6 +2634,37 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .toolExecutionPolicy(toolExecutionPolicy)
                 .thinkingLevel(thinkingLevel)
                 .subRunPolicy(new SubRunPolicy(2, 4, false, Set.of(), true))
+                .build();
+    }
+
+    /**
+     * Builds the dedicated {@code voice-assistant} profile tuned for real-time spoken dialogue:
+     * free-text output (no JSON contract), {@link ThinkingLevel#OFF}, and non-blocking voice-safe
+     * tools.
+     */
+    private static RunProfile voiceAssistantProfile(
+            ModelRef defaultModel,
+            ToolExecutionPolicy toolExecutionPolicy,
+            String savedSystemPrompt) {
+        return RunProfile.builder(VOICE_ASSISTANT_PROFILE_ID, defaultModel)
+                .displayName("语音助手")
+                .description("实时语音数字人助手：自然中文口语表达、低首字延迟、仅启用语音安全工具")
+                .systemPrompt(composeProfileSystemPrompt(
+                        "你是 Ja 实时语音助手。你的所有回复都会被直接朗读给用户听，请始终使用简洁、自然、流畅的中文口语，"
+                                + "避免使用 Markdown 标题、代码块、表格、星号和冗长列表；需要查询时间、计算、指标、知识库、订单或库存时优先调用工具。",
+                        savedSystemPrompt))
+                .toolScope(AccessScope.only(VOICE_ASSISTANT_TOOLS))
+                .mcpServerScope(AccessScope.none())
+                .defaultBudget(RunBudget.builder()
+                        .maxModelCalls(12)
+                        .maxToolCalls(16)
+                        .maxTotalTokens(128_000L)
+                        .maxActiveDuration(Duration.ofMinutes(3))
+                        .maxCost(new MoneyAmount(new BigDecimal("2.00"), "USD"))
+                        .build())
+                .toolExecutionPolicy(toolExecutionPolicy)
+                .thinkingLevel(ThinkingLevel.OFF)
+                .subRunPolicy(SubRunPolicy.disabled())
                 .build();
     }
 
