@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Copy, GitBranch } from 'lucide-react';
 import type { AttachmentMeta, ChatMessage, ToolCall } from '../../types';
+import type { ToolOutputRef } from '../../lib/toolOutputRef.ts';
 import { cn, copyText } from '../../lib/utils';
 import { useToast } from '../ui/ToastProvider';
 import { BrandMark } from '../ui/BrandMark';
@@ -18,6 +19,7 @@ interface MessageItemProps {
   onPreviewAttachment: (item: AttachmentMeta) => void;
   onJumpToEntry?: (entryId: string) => void;
   onInspectOutcome?: (call: ToolCall) => void;
+  onOpenToolOutput?: (ref: ToolOutputRef) => void;
 }
 
 function messageTime(value: string): string {
@@ -52,7 +54,7 @@ function isRawBase64Dump(text: string): boolean {
 }
 
 /** Persistent messages expose copy/branch on hover and keyboard focus; ephemeral frames cannot be branched. */
-export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttachment, onJumpToEntry, onInspectOutcome }: MessageItemProps) {
+export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttachment, onJumpToEntry, onInspectOutcome, onOpenToolOutput }: MessageItemProps) {
   const { pushToast } = useToast();
   const [copied, setCopied] = useState(false);
   const [branching, setBranching] = useState(false);
@@ -94,14 +96,17 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
   if (message.role === 'tool' || message.type === 'tool') {
     return (
       <div className="ml-0 sm:ml-11">
-        <ToolCallCard toolCall={{
-          id: message.toolCallId ?? message.entryId,
-          name: message.toolName ?? 'tool',
-          result: message.text,
-          isError: message.isError,
-          durationMillis: message.durationMillis,
-          status: message.isError ? 'error' : 'success',
-        }} />
+        <ToolCallCard
+          toolCall={{
+            id: message.toolCallId ?? message.entryId,
+            name: message.toolName ?? 'tool',
+            result: message.text,
+            isError: message.isError,
+            durationMillis: message.durationMillis,
+            status: message.isError ? 'error' : 'success',
+          }}
+          onOpenToolOutput={onOpenToolOutput}
+        />
       </div>
     );
   }
@@ -187,7 +192,7 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
 
         {message.thinking && <ThinkingBlock thinking={message.thinking} active={Boolean(message.streaming && !visibleText)} />}
         {message.toolCalls?.map((call) => (
-          <ToolCallCard key={call.id} toolCall={call} onInspectOutcome={onInspectOutcome} />
+          <ToolCallCard key={call.id} toolCall={call} onInspectOutcome={onInspectOutcome} onOpenToolOutput={onOpenToolOutput} />
         ))}
         {isEncodedLongText && (
           <div className="my-2 overflow-hidden rounded-xl border border-line bg-subtle/40">

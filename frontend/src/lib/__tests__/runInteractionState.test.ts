@@ -208,3 +208,53 @@ test('Codex P2-14: unknownOutcomes during RUNNING or CANCEL_REQUESTED emit warni
   assert.equal(authoritative.hasPendingOutcomeWarning, false);
   assert.equal(authoritative.pendingOutcomeCount, 0);
 });
+
+test('PAUSED and EXTERNAL_CALL interaction states expose accurate controls and copy', () => {
+  const running = deriveRunInteractionState({
+    activeRunId: 'run-1',
+    runState: 'RUNNING',
+    isRunning: true,
+  });
+  assert.equal(running.canPause, true);
+  assert.equal(running.canResume, false);
+  assert.equal(running.canCancel, true);
+
+  const paused = deriveRunInteractionState({
+    activeRunId: 'run-1',
+    runState: 'PAUSED',
+    isRunning: false,
+  });
+  assert.equal(paused.kind, 'paused');
+  assert.equal(paused.canPause, false);
+  assert.equal(paused.canResume, true);
+  assert.equal(paused.canCancel, true);
+  assert.equal(paused.blocksComposer, true);
+  assert.equal(paused.headerLabel, '已暂停');
+  assert.equal(paused.tone, 'warning');
+  assert.equal(isSubscribableRunState('PAUSED'), true);
+
+  const externalCall = deriveRunInteractionState({
+    suspendedRunId: 'run-1',
+    runState: 'SUSPENDED',
+    suspension: makeBatch([
+      {
+        itemId: 'ext-1',
+        callIndex: 0,
+        kind: 'EXTERNAL_CALL',
+        state: 'PENDING',
+        externalCall: {
+          toolCallId: 'tc-ext-1',
+          toolName: 'browser_capture_context',
+          arguments: {},
+          executionTarget: 'browser',
+        },
+      },
+    ]),
+  });
+  assert.equal(externalCall.kind, 'awaiting_input');
+  assert.equal(externalCall.headerLabel, '等待客户端工具');
+  assert.equal(externalCall.sidebarLabel, '待回传');
+  assert.equal(externalCall.canCancel, true);
+  assert.equal(externalCall.blocksComposer, true);
+  assert.equal(externalCall.isBlocked, true);
+});

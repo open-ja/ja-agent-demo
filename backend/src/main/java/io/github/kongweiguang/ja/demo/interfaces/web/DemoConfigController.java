@@ -13,7 +13,7 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigTestRes
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigUpdateRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigValidateResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillDetailResponse;
-import io.github.kongweiguang.ja.agent.skills.SkillDocument;
+import io.github.kongweiguang.ja.skills.SkillDocument;
 import jakarta.validation.Valid;
 import java.util.Locale;
 import org.springframework.web.bind.annotation.GetMapping;

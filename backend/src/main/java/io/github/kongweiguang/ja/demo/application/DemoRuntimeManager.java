@@ -26,6 +26,9 @@ import io.github.kongweiguang.ja.agent.governance.CostEstimator;
 import io.github.kongweiguang.ja.agent.governance.CostPolicy;
 import io.github.kongweiguang.ja.agent.governance.MoneyAmount;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.governance.guardrail.ContentLengthGuardrail;
+import io.github.kongweiguang.ja.agent.governance.guardrail.PiiRedactionGuardrail;
+import io.github.kongweiguang.ja.agent.governance.guardrail.PromptInjectionGuardrail;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeResolutionRequest;
 import io.github.kongweiguang.ja.agent.execution.intent.ToolIntent;
@@ -49,6 +52,7 @@ import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.store.CancelRequest;
 import io.github.kongweiguang.ja.agent.store.CancelResult;
 import io.github.kongweiguang.ja.agent.store.JournalEvent;
+import io.github.kongweiguang.ja.agent.store.RunCommandAck;
 import io.github.kongweiguang.ja.agent.store.RunStateSummary;
 import io.github.kongweiguang.ja.agent.store.command.CommitResult;
 import io.github.kongweiguang.ja.agent.session.EntryType;
@@ -69,6 +73,7 @@ import io.github.kongweiguang.ja.agent.suspension.ApprovalAnswer;
 import io.github.kongweiguang.ja.agent.suspension.ApprovalPolicy;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.agent.suspension.DefaultApprovalArgumentProjector;
+import io.github.kongweiguang.ja.agent.suspension.ExternalCallAnswer;
 import io.github.kongweiguang.ja.agent.suspension.InputSubmission;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionAnswer;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
@@ -76,9 +81,18 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionKind;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionSubmission;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.DefaultToolOutputProjector;
+import io.github.kongweiguang.ja.agent.tool.InMemoryToolOutputStore;
+import io.github.kongweiguang.ja.agent.tool.OffloadingToolOutputProjector;
+import io.github.kongweiguang.ja.agent.tool.ReadToolOutputTool;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
+import io.github.kongweiguang.ja.agent.tool.ToolExecutionTarget;
+import io.github.kongweiguang.ja.agent.tool.ToolFlags;
+import io.github.kongweiguang.ja.agent.tool.ToolOutputSlice;
+import io.github.kongweiguang.ja.agent.tool.ToolOutputStore;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
+import io.github.kongweiguang.ja.agent.tool.Tools;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
@@ -93,6 +107,7 @@ import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
+import io.github.kongweiguang.ja.ai.model.ToolDefinition;
 import io.github.kongweiguang.ja.ai.model.UserMessage;
 import io.github.kongweiguang.ja.ai.spi.HttpTransport;
 import io.github.kongweiguang.ja.ai.spi.ModelProvider;
@@ -103,13 +118,15 @@ import io.github.kongweiguang.ja.demo.domain.session.SessionTitle;
 import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
-import io.github.kongweiguang.ja.agent.mcp.McpExtension;
-import io.github.kongweiguang.ja.agent.mcp.McpCatalogSnapshot;
-import io.github.kongweiguang.ja.agent.mcp.McpServerStatus;
-import io.github.kongweiguang.ja.agent.skills.SkillCatalog;
-import io.github.kongweiguang.ja.agent.skills.SkillDocument;
-import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.mcp.McpExtension;
+import io.github.kongweiguang.ja.mcp.McpCatalogSnapshot;
+import io.github.kongweiguang.ja.mcp.McpServerStatus;
+import io.github.kongweiguang.ja.skills.SkillCatalog;
+import io.github.kongweiguang.ja.skills.SkillDocument;
+import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
+import io.github.kongweiguang.ja.spring.properties.JaGuardrailProperties;
+import io.github.kongweiguang.ja.spring.properties.JaProperties;
+import io.github.kongweiguang.ja.spring.properties.JaToolOutputProperties;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
@@ -188,7 +205,10 @@ public final class DemoRuntimeManager implements AutoCloseable {
             "wait_subtasks",
             "get_subtask_result",
             "cancel_subtask",
-            "read_skill");
+            "read_skill",
+            "browser_capture_context",
+            "generate_large_report",
+            ReadToolOutputTool.TOOL_NAME);
     private static final Set<String> RISK_REVIEWER_TOOLS = Set.of(
             "query_order",
             "check_inventory",
@@ -207,7 +227,10 @@ public final class DemoRuntimeManager implements AutoCloseable {
             "wait_subtasks",
             "get_subtask_result",
             "cancel_subtask",
-            "read_skill");
+            "read_skill",
+            "browser_capture_context",
+            "generate_large_report",
+            ReadToolOutputTool.TOOL_NAME);
 
     private final Object lifecycleLock = new Object();
     private final AgentStore store;
@@ -217,7 +240,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final RetryPolicy retryPolicy;
     private final ObjectProvider<ModelProvider> modelProviders;
     private final DemoCredentialResolver credentialResolver;
-    private final JaAgentProperties properties;
+    private final JaProperties properties;
     private final DemoProperties demoProperties;
     private final JaToolBeanScanner toolScanner;
     private final ConfigurableApplicationContext applicationContext;
@@ -233,6 +256,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final AuditMiddleware auditMiddleware;
     private final ObjectProvider<OperationalMetrics> operationalMetricsProvider;
     private final ObjectProvider<ExecutionTraceBridge> traceBridgeProvider;
+    private final ToolOutputStore toolOutputStore;
     private final AtomicReference<Generation> currentGeneration = new AtomicReference<>();
     private final Set<SessionKey> inFlightDrillArms = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<SessionKey, Object> sessionCommandLocks = new ConcurrentHashMap<>();
@@ -246,7 +270,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     private volatile boolean closed;
 
-    /** Creates the coordinator and builds the initial immutable runtime generation. */
+    /** Creates the coordinator with an optional disk-backed {@link ToolOutputStore}. */
     public DemoRuntimeManager(
             AgentStore store,
             LiveEventChannel liveEventChannel,
@@ -255,7 +279,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
             RetryPolicy retryPolicy,
             ObjectProvider<ModelProvider> modelProviders,
             DemoCredentialResolver credentialResolver,
-            JaAgentProperties properties,
+            JaProperties properties,
             DemoProperties demoProperties,
             JaToolBeanScanner toolScanner,
             ConfigurableApplicationContext applicationContext,
@@ -271,6 +295,59 @@ public final class DemoRuntimeManager implements AutoCloseable {
             AuditMiddleware auditMiddleware,
             ObjectProvider<OperationalMetrics> operationalMetricsProvider,
             ObjectProvider<ExecutionTraceBridge> traceBridgeProvider) {
+        this(
+                store,
+                liveEventChannel,
+                eventDelivery,
+                httpTransport,
+                retryPolicy,
+                modelProviders,
+                credentialResolver,
+                properties,
+                demoProperties,
+                toolScanner,
+                applicationContext,
+                agentTools,
+                extensions,
+                middlewares,
+                guardrails,
+                promptSections,
+                skillCatalog,
+                mcpExtension,
+                backendTools,
+                refundLedger,
+                auditMiddleware,
+                operationalMetricsProvider,
+                traceBridgeProvider,
+                null);
+    }
+
+    /** Creates the coordinator and builds the initial immutable runtime generation. */
+    public DemoRuntimeManager(
+            AgentStore store,
+            LiveEventChannel liveEventChannel,
+            EventDelivery eventDelivery,
+            HttpTransport httpTransport,
+            RetryPolicy retryPolicy,
+            ObjectProvider<ModelProvider> modelProviders,
+            DemoCredentialResolver credentialResolver,
+            JaProperties properties,
+            DemoProperties demoProperties,
+            JaToolBeanScanner toolScanner,
+            ConfigurableApplicationContext applicationContext,
+            ObjectProvider<AgentTool> agentTools,
+            ObjectProvider<AgentExtension> extensions,
+            ObjectProvider<AgentMiddleware> middlewares,
+            ObjectProvider<ToolGuardrail> guardrails,
+            ObjectProvider<PromptSection> promptSections,
+            SkillCatalog skillCatalog,
+            McpExtension mcpExtension,
+            DemoBackendTools backendTools,
+            DemoRefundLedger refundLedger,
+            AuditMiddleware auditMiddleware,
+            ObjectProvider<OperationalMetrics> operationalMetricsProvider,
+            ObjectProvider<ExecutionTraceBridge> traceBridgeProvider,
+            ToolOutputStore toolOutputStore) {
         this.store = Objects.requireNonNull(store, "store");
         this.liveEventChannel = Objects.requireNonNull(liveEventChannel, "liveEventChannel");
         this.eventDelivery = Objects.requireNonNull(eventDelivery, "eventDelivery");
@@ -294,6 +371,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
         this.auditMiddleware = Objects.requireNonNull(auditMiddleware, "auditMiddleware");
         this.operationalMetricsProvider = operationalMetricsProvider;
         this.traceBridgeProvider = traceBridgeProvider;
+        this.toolOutputStore = toolOutputStore != null
+                ? toolOutputStore
+                : new InMemoryToolOutputStore();
 
         RuntimeConfig initial = RuntimeConfig.from(
                 properties, demoProperties, safeEnvironment(applicationContext));
@@ -385,6 +465,42 @@ public final class DemoRuntimeManager implements AutoCloseable {
     /** Returns real {@code LoopGuard} notices captured for one run. */
     public List<AuditMiddleware.LoopGuardNotice> loopGuardNotices(RunKey runKey) {
         return auditMiddleware.loopGuardNotices(runKey);
+    }
+
+    /** Returns guardrail trigger notices captured for one run. */
+    public List<AuditMiddleware.GuardrailNotice> guardrailNotices(RunKey runKey) {
+        return auditMiddleware.guardrailNotices(runKey);
+    }
+
+    /** Returns forwarded child live events captured for one run. */
+    public List<AuditMiddleware.SubRunLiveEvent> forwardedSubRunEvents(RunKey runKey) {
+        return auditMiddleware.forwardedSubRunEvents(runKey);
+    }
+
+    /** Returns the shared {@link ToolOutputStore} backing offloaded large tool outputs. */
+    public ToolOutputStore toolOutputStore() {
+        return toolOutputStore;
+    }
+
+    /** Reads or searches an offloaded tool output strictly owned by the operator's session. */
+    public ToolOutputSlice readToolOutput(
+            String sessionId,
+            String outputId,
+            int startLine,
+            int maxLines,
+            String query,
+            DemoOperatorContext operator) {
+        AgentSession session = session(sessionId, operator);
+        String id = requireId(outputId, "outputId");
+        int boundedMaxLines = Math.max(1, Math.min(maxLines <= 0 ? 200 : maxLines, ReadToolOutputTool.MAX_LINES_LIMIT));
+        Optional<ToolOutputSlice> slice;
+        if (query != null && !query.isBlank()) {
+            slice = toolOutputStore.search(session.key(), id, query, boundedMaxLines);
+        } else {
+            int safeStartLine = Math.max(1, startLine);
+            slice = toolOutputStore.readLines(session.key(), id, safeStartLine, boundedMaxLines);
+        }
+        return slice.orElseThrow(() -> new DemoNotFoundException("Tool output not found: " + id));
     }
 
     /** Returns a bounded attachment reader configured with the active runtime's limits. */
@@ -692,6 +808,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
             currentRuntime().deleteSession(key);
             backendTools.clearSessionDrills(key);
             auditMiddleware.clearSession(key);
+            toolOutputStore.deleteBySession(key);
             sessionCommandLocks.remove(key);
             synchronized (commandIdempotencyCache) {
                 commandIdempotencyCache.keySet().removeIf(entryKey -> key.equals(entryKey.sessionKey()));
@@ -1137,7 +1254,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Dispatches {@code STEER}, {@code FOLLOW_UP}, or {@code CANCEL} against an owned run.
+     * Dispatches {@code STEER}, {@code FOLLOW_UP}, {@code CANCEL}, {@code PAUSE}, or {@code RESUME}
+     * against an owned run.
      *
      * <p>For {@code CANCEL}, records a durable {@link CancelRequest} via
      * {@link AgentStore#requestCancel(CancelRequest)} so callers observe the truthful
@@ -1152,9 +1270,15 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String reason,
             String operationKey,
             DemoOperatorContext operator) {
+        String normalizedType = requireText(type, "type", 32).toUpperCase(Locale.ROOT);
+        if ("PAUSE".equals(normalizedType)) {
+            return pauseRun(sessionId, runId, reason, operator);
+        }
+        if ("RESUME".equals(normalizedType)) {
+            return resumeRun(sessionId, runId, reason, operator);
+        }
         StoredRun stored = requireRun(sessionId, runId, operator);
         AgentSession session = session(stored.sessionKey());
-        String normalizedType = requireText(type, "type", 32).toUpperCase(Locale.ROOT);
         switch (normalizedType) {
             case "STEER", "FOLLOW_UP" -> {
                 return dispatchActiveRunCommand(stored, session, normalizedType, text, operationKey);
@@ -1188,6 +1312,92 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
+     * Requests a safe-boundary pause for an owned run and returns the truthful observed state.
+     */
+    public RunCommandResult pauseRun(
+            String sessionId,
+            String runId,
+            String reason,
+            DemoOperatorContext operator) {
+        StoredRun stored = requireRun(sessionId, runId, operator);
+        AgentSession session = session(stored.sessionKey());
+        String pauseReason = reason == null || reason.isBlank()
+                ? "Paused by operator " + operator.identity()
+                : reason.trim();
+        RunCommandAck ack = session.pause(stored.runId(), operator.identity(), pauseReason);
+        StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
+        String reportedState = effectiveRunState(refreshed);
+        boolean terminal = refreshed.state().isTerminal();
+        return new RunCommandResult(
+                refreshed.sessionId(),
+                refreshed.runId(),
+                "PAUSE",
+                true,
+                reportedState,
+                !ack.duplicate(),
+                terminal);
+    }
+
+    /**
+     * Resumes a paused owned run (or records a durable resume intent) and returns the observed state.
+     */
+    public RunCommandResult resumeRun(
+            String sessionId,
+            String runId,
+            String reason,
+            DemoOperatorContext operator) {
+        try (GenerationReservation reservation = reserveGeneration()) {
+            StoredRun stored = requireRun(sessionId, runId, operator);
+            AgentSession session = sessionOn(reservation.generation().runtime(), stored.sessionKey());
+            String resumeReason = reason == null || reason.isBlank()
+                    ? "Resumed by operator " + operator.identity()
+                    : reason.trim();
+            RunCommandAck ack = session.resume(stored.runId(), operator.identity(), resumeReason);
+            StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
+            String reportedState = effectiveRunState(refreshed);
+            boolean terminal = refreshed.state().isTerminal();
+            return new RunCommandResult(
+                    refreshed.sessionId(),
+                    refreshed.runId(),
+                    "RESUME",
+                    true,
+                    reportedState,
+                    !ack.duplicate(),
+                    terminal);
+        }
+    }
+
+    /**
+     * Submits one typed suspension answer (approval or user input) using default empty external fields.
+     */
+    public SuspensionSubmitResult submitSuspensionItem(
+            String sessionId,
+            String runId,
+            String itemId,
+            String batchId,
+            long expectedRevision,
+            String operationKey,
+            String decision,
+            String reason,
+            Map<String, Object> values,
+            DemoOperatorContext operator) {
+        return submitSuspensionItem(
+                sessionId,
+                runId,
+                itemId,
+                batchId,
+                expectedRevision,
+                operationKey,
+                decision,
+                reason,
+                values,
+                null,
+                null,
+                null,
+                operator);
+    }
+
+    /**
      * Submits one typed suspension answer while reserving its runtime generation through the
      * durable transition that may resume execution; forged {@code CHILD_WAIT} items remain rejected.
      */
@@ -1201,6 +1411,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String decision,
             String reason,
             Map<String, Object> values,
+            String externalContent,
+            Boolean externalIsError,
+            Map<String, Object> externalDetails,
             DemoOperatorContext operator) {
         try (GenerationReservation reservation = reserveGeneration()) {
             StoredRun stored = requireRun(sessionId, runId, operator);
@@ -1245,6 +1458,17 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         throw JaException.invalidArgument("values object is required for USER_INPUT");
                     }
                     yield new InputSubmission(toJsonObject(values));
+                }
+                case EXTERNAL_CALL -> {
+                    String content = externalContent != null
+                            ? externalContent
+                            : serializeJson(values == null ? Map.of() : values);
+                    JsonObject details = externalDetails == null ? null : toJsonObject(externalDetails);
+                    ToolResult toolResult = ToolResult.of(
+                            List.of(TextContent.of(content)),
+                            details,
+                            Boolean.TRUE.equals(externalIsError));
+                    yield new ExternalCallAnswer(toolResult);
                 }
                 case CHILD_WAIT -> throw JaException.executionRejected(
                         "External callers cannot resolve CHILD_WAIT suspension items");
@@ -2062,7 +2286,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 "v1",
                 Map.of(),
                 Set.of("refund_order"));
-        SubRunPolicy subRunPolicy = new SubRunPolicy(2, 4, false, Set.of());
+        SubRunPolicy subRunPolicy = new SubRunPolicy(2, 4, false, Set.of(), true);
         ToolExecutionPolicy toolExecutionPolicy = toolExecutionPolicy(config);
 
         AgentRuntime.Builder builder = AgentRuntime.builder()
@@ -2096,6 +2320,10 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .profile(generalAssistantProfile(
                         primaryModel, config.thinkingLevel(), toolExecutionPolicy, config.systemPrompt()))
                 .defaultProfile(ORDER_ASSISTANT_PROFILE_ID);
+
+        wireGuardrails(builder, properties.getGuardrail());
+        wireToolOutputOffload(builder, toolOutputStore, properties.getToolOutput().getOffload());
+        builder.tool(browserCaptureContextTool());
 
         OperationalMetrics metrics = operationalMetricsProvider == null
                 ? null
@@ -2134,6 +2362,92 @@ public final class DemoRuntimeManager implements AutoCloseable {
             builder.outputContract(registration.contract());
         }
         return builder.build();
+    }
+
+    /** Registers the external client-executed {@code browser_capture_context} tool definition. */
+    private static AgentTool browserCaptureContextTool() {
+        JsonObject parameters = JsonObject.builder()
+                .put("type", "object")
+                .put("properties", JsonObject.builder()
+                        .put("includeSelection", JsonObject.builder()
+                                .put("type", "boolean")
+                                .put("description", "Whether to include currently selected text in the captured context.")
+                                .build())
+                        .put("includeViewport", JsonObject.builder()
+                                .put("type", "boolean")
+                                .put("description", "Whether to include viewport size and scroll offsets.")
+                                .build())
+                        .build())
+                .put("additionalProperties", false)
+                .build();
+        return Tools.external(
+                new ToolDefinition(
+                        "browser_capture_context",
+                        "Capture the operator's current browser page context (URL, title, viewport, optional selection) directly from the client via EXTERNAL_CALL suspension.",
+                        parameters),
+                ToolFlags.builder()
+                        .readOnly(true)
+                        .concurrencySafe(true)
+                        .requiresApproval(false)
+                        .prunable(true)
+                        .executionTarget(ToolExecutionTarget.EXTERNAL)
+                        .build());
+    }
+
+    /** Configures built-in prompt-injection, PII-redaction, and length guardrails from properties. */
+    private static void wireGuardrails(
+            AgentRuntime.Builder builder, JaGuardrailProperties guardrailProperties) {
+        if (guardrailProperties == null || !guardrailProperties.isEnabled()) {
+            return;
+        }
+        builder.maxOutputGuardRetries(guardrailProperties.getMaxOutputGuardRetries());
+        if (guardrailProperties.isPromptInjectionEnabled()) {
+            builder.inputGuardrail(PromptInjectionGuardrail.builder()
+                    .mode(guardrailProperties.getPromptInjectionMode())
+                    .build());
+        }
+        if (guardrailProperties.isPiiRedactionEnabled()) {
+            PiiRedactionGuardrail pii = PiiRedactionGuardrail.defaults();
+            builder.inputGuardrail(pii);
+            builder.outputGuardrail(pii);
+        }
+        if (guardrailProperties.getMaxInputChars() != null) {
+            builder.inputGuardrail(ContentLengthGuardrail.builder()
+                    .maxChars(guardrailProperties.getMaxInputChars())
+                    .action(ContentLengthGuardrail.Action.REJECT)
+                    .build());
+        }
+        if (guardrailProperties.getMaxOutputChars() != null) {
+            builder.outputGuardrail(ContentLengthGuardrail.builder()
+                    .maxChars(guardrailProperties.getMaxOutputChars())
+                    .action(ContentLengthGuardrail.Action.REJECT)
+                    .build());
+        }
+    }
+
+    /** Configures oversized tool-output offloading and automatic {@code read_tool_output} registration. */
+    private static void wireToolOutputOffload(
+            AgentRuntime.Builder builder,
+            ToolOutputStore outputStore,
+            JaToolOutputProperties.OffloadProperties offload) {
+        builder.toolOutputStore(outputStore);
+        if (offload == null || !offload.isEnabled()) {
+            return;
+        }
+        int maxBytes = Math.max(1, offload.getMaxBytes());
+        int maxLines = Math.max(1, offload.getMaxLines());
+        int previewLines = Math.max(0, offload.getPreviewLines());
+        int previewBytes = Math.max(0, offload.getPreviewBytes());
+        builder.toolOutputOffloadEnabled(true)
+                .toolOutputProjector(new OffloadingToolOutputProjector(
+                        outputStore,
+                        maxBytes,
+                        maxLines,
+                        previewLines,
+                        previewLines,
+                        previewBytes,
+                        previewBytes,
+                        new DefaultToolOutputProjector(maxBytes, maxLines)));
     }
 
     /** Registers the authoritative CNY refund-amount validation guardrail before approvals open. */
@@ -2193,7 +2507,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         .build())
                 .toolExecutionPolicy(toolExecutionPolicy)
                 .thinkingLevel(thinkingLevel)
-                .subRunPolicy(new SubRunPolicy(2, 4, false, RISK_REVIEWER_TOOLS))
+                .subRunPolicy(new SubRunPolicy(2, 4, false, RISK_REVIEWER_TOOLS, true))
                 .defaultOutputContractId(DemoOutputContracts.ORDER_ANALYSIS_ID)
                 .build();
     }
@@ -2247,7 +2561,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         .build())
                 .toolExecutionPolicy(toolExecutionPolicy)
                 .thinkingLevel(thinkingLevel)
-                .subRunPolicy(new SubRunPolicy(2, 4, false, Set.of()))
+                .subRunPolicy(new SubRunPolicy(2, 4, false, Set.of(), true))
                 .build();
     }
 

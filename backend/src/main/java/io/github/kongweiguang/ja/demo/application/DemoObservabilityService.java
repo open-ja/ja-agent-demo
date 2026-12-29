@@ -6,8 +6,8 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.Observability
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SubRunMetricsView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.TokenMetricsView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolMetricsView;
-import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
-import io.github.kongweiguang.ja.agent.observability.micrometer.MicrometerAgentMetrics;
+import io.github.kongweiguang.ja.observability.ObservabilityMiddleware;
+import io.github.kongweiguang.ja.observability.micrometer.MicrometerAgentMetrics;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;

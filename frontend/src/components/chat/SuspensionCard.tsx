@@ -4,10 +4,13 @@ import {
   AlertTriangle,
   Ban,
   CheckCircle2,
+  ChevronDown,
   Clock3,
   GitBranch,
   HelpCircle,
+  Laptop,
   LoaderCircle,
+  Play,
   ShieldAlert,
   ShieldCheck,
   Square,
@@ -68,7 +71,7 @@ interface ResolvedItemMeta {
  * Prevents EXPIRED/CANCELLED items from rendering as `已提交` and distinguishes ANSWERED
  * approvals (approved vs denied) from answered input forms.
  */
-function resolveClosedItemMeta(item: SuspensionItem, kind: 'APPROVAL' | 'INPUT' | 'CHILD_WAIT'): ResolvedItemMeta {
+function resolveClosedItemMeta(item: SuspensionItem, kind: 'APPROVAL' | 'INPUT' | 'CHILD_WAIT' | 'EXTERNAL_CALL'): ResolvedItemMeta {
   const state = (item.state ?? '').trim().toUpperCase();
   if (state === 'APPROVED') {
     return { label: '已批准', badgeClass: 'bg-success/10 text-success', icon: 'shield-check' };
@@ -83,6 +86,12 @@ function resolveClosedItemMeta(item: SuspensionItem, kind: 'APPROVAL' | 'INPUT' 
     }
     if (kind === 'CHILD_WAIT') {
       return { label: '已完成', badgeClass: 'bg-success/10 text-success', icon: 'check' };
+    }
+    if (kind === 'EXTERNAL_CALL') {
+      const isErr = item.answer?.isError === true || item.answer?.externalIsError === true;
+      return isErr
+        ? { label: '已回传错误', badgeClass: 'bg-danger/10 text-danger', icon: 'ban' }
+        : { label: '已回传', badgeClass: 'bg-success/10 text-success', icon: 'check' };
     }
     return { label: '已提交', badgeClass: 'bg-success/10 text-success', icon: 'check' };
   }
@@ -652,8 +661,285 @@ function ChildWaitSuspensionItem({ item }: { item: SuspensionItem }) {
   );
 }
 
+/** Captures real browser viewport/locale context for client-executed `EXTERNAL_CALL` tools. */
+function captureBrowserExternalPayload(toolName: string, args: Record<string, unknown>): {
+  content: string;
+  details: Record<string, unknown>;
+} {
+  const timezone = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    } catch {
+      return '';
+    }
+  })();
+  const snapshot: Record<string, unknown> = {
+    url: typeof window !== 'undefined' ? window.location.href : '',
+    title: typeof document !== 'undefined' ? document.title : '',
+    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
+    viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
+    devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio : 1,
+    language: typeof navigator !== 'undefined' ? navigator.language : '',
+    timezone,
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    capturedAt: new Date().toISOString(),
+  };
+  if (toolName !== 'browser_capture_context') {
+    snapshot.executedTool = toolName;
+    snapshot.arguments = args;
+  }
+  return {
+    content: JSON.stringify(snapshot, null, 2),
+    details: snapshot,
+  };
+}
+
+/** Client-executed external tool suspension card with one-click capture and manual JSON override. */
+function ExternalCallSuspensionItem({
+  item,
+  batch,
+  onSubmitItem,
+  onExpired,
+}: {
+  item: SuspensionItem;
+  batch: SuspensionBatch;
+  onSubmitItem: SuspensionCardProps['onSubmitItem'];
+  onExpired?: () => void | Promise<void>;
+}) {
+  const ext = item.externalCall;
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualText, setManualText] = useState('');
+  const [asError, setAsError] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
+  const [expiredLocally, setExpiredLocally] = useState(false);
+  const [expiredMessage, setExpiredMessage] = useState<string | null>(null);
+  const opKeyRef = useRef<string | null>(null);
+
+  if (!ext) return null;
+
+  const open = isItemOpen(item);
+  if (!open) {
+    const meta = resolveClosedItemMeta(item, 'EXTERNAL_CALL');
+    return (
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line/80 bg-subtle/45 px-3 py-2 text-xs">
+        <span className={cn(
+          'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold',
+          meta.badgeClass,
+        )}>
+          <ResolvedItemIcon icon={meta.icon} className="h-3 w-3" />
+          {meta.label}
+        </span>
+        <span className="font-mono text-[11px] font-semibold text-ink">{ext.toolName}</span>
+        <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10px] text-faint">
+          {ext.executionTarget || 'client'}
+        </span>
+      </div>
+    );
+  }
+
+  const locked = busy || expiredLocally;
+  const formattedArgs = prettyValue(ext.arguments ?? {});
+
+  async function submitResult(content: string, isError: boolean, details?: Record<string, unknown>): Promise<void> {
+    if (locked) return;
+    setBusy(true);
+    setErrorMessage(null);
+    setConflictMessage(null);
+    const operationKey = opKeyRef.current ?? createOperationKey();
+    opKeyRef.current = operationKey;
+    try {
+      const outcome = await onSubmitItem(item.itemId, {
+        batchId: batch.batchId,
+        expectedRevision: batch.revision,
+        operationKey,
+        externalContent: content,
+        externalIsError: isError,
+        ...(details ? { externalDetails: details } : {}),
+      });
+      if (outcome.ok) {
+        opKeyRef.current = null;
+      } else if (outcome.expired) {
+        opKeyRef.current = null;
+        setExpiredLocally(true);
+        setExpiredMessage(outcome.message ?? '该客户端工具请求已过期，正在同步最新状态…');
+      } else if (outcome.conflict) {
+        opKeyRef.current = null;
+        // Preserve manual draft payload across 409 conflicts.
+        setConflictMessage(outcome.message ?? '挂起批次版本已更新，已保留你编辑的返回值，请重新提交。');
+      } else if (outcome.message) {
+        setErrorMessage(outcome.message);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAutoExecute(): Promise<void> {
+    if (!ext) return;
+    const captured = captureBrowserExternalPayload(ext.toolName, ext.arguments ?? {});
+    setManualText(captured.content);
+    setAsError(false);
+    await submitResult(captured.content, false, captured.details);
+  }
+
+  async function handleManualSubmit(): Promise<void> {
+    const trimmed = manualText.trim();
+    if (!trimmed) {
+      setErrorMessage('请输入要回传的内容或 JSON');
+      return;
+    }
+    let parsedDetails: Record<string, unknown> | undefined;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        parsedDetails = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Allow plain-text / error string payloads without blocking submission.
+    }
+    await submitResult(trimmed, asError, parsedDetails);
+  }
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-accent/30 bg-surface shadow-soft">
+      <header className="flex flex-wrap items-center gap-2 border-b border-accent/15 bg-accent/[0.055] px-3 py-2.5">
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent/10 text-accent">
+          <Laptop className="h-3.5 w-3.5" aria-hidden="true" />
+        </span>
+        <span className="rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+          客户端工具
+        </span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs font-semibold text-ink">{ext.toolName}</span>
+        {ext.executionTarget && (
+          <span className="rounded-md border border-line/70 bg-surface px-1.5 py-0.5 font-mono text-[10px] text-faint">
+            {ext.executionTarget}
+          </span>
+        )}
+        {item.expiresAt && (
+          <ApprovalCountdown
+            expiresAt={item.expiresAt}
+            serverTime={batch.serverTime}
+            subjectLabel="客户端工具"
+            onExpired={onExpired}
+            onExpiryReached={() => setExpiredLocally(true)}
+            className="ml-auto"
+          />
+        )}
+      </header>
+      <div className="space-y-3 p-3">
+        {expiredLocally && (
+          <div role="status" className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/[0.08] px-3 py-2 text-[11px] leading-5 text-warning">
+            <LoaderCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            <span>{expiredMessage ?? '该请求已过期，正在重新同步权威状态…'}</span>
+          </div>
+        )}
+        {conflictMessage && !expiredLocally && (
+          <div role="alert" className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/[0.08] px-3 py-2 text-[11px] leading-5 text-warning">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>{conflictMessage}</span>
+          </div>
+        )}
+        {errorMessage && (
+          <div role="alert" className="rounded-lg border border-danger/25 bg-danger/[0.06] px-3 py-2 text-[11px] leading-5 text-danger">
+            {errorMessage}
+          </div>
+        )}
+        <p className="text-[12px] leading-5 text-muted">
+          该工具需由当前浏览器客户端执行并回传结果，完成后运行将继续。
+        </p>
+        {formattedArgs && formattedArgs !== '{}' && (
+          <section>
+            <h4 className="mb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-faint">
+              调用参数 · JSON
+            </h4>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line/70 bg-subtle/40 p-2.5 font-mono text-[11px] leading-5 text-muted">
+              {formattedArgs}
+            </pre>
+          </section>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            disabled={locked}
+            onClick={() => {
+              setManualOpen((current) => {
+                const next = !current;
+                if (next && !manualText) {
+                  setManualText(captureBrowserExternalPayload(ext.toolName, ext.arguments ?? {}).content);
+                }
+                return next;
+              });
+            }}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50"
+          >
+            <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', !manualOpen && '-rotate-90')} aria-hidden="true" />
+            手动编辑返回值
+          </button>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            loading={busy}
+            disabled={locked}
+            onClick={() => void handleAutoExecute()}
+          >
+            {!busy && <Play className="h-3.5 w-3.5" aria-hidden="true" />}
+            在浏览器执行并回传
+          </Button>
+        </div>
+
+        {manualOpen && (
+          <div className="space-y-2.5 rounded-lg border border-line/80 bg-subtle/40 p-3">
+            <textarea
+              rows={5}
+              value={manualText}
+              disabled={locked}
+              onChange={(event) => {
+                setManualText(event.target.value);
+                opKeyRef.current = null;
+                if (errorMessage) setErrorMessage(null);
+              }}
+              placeholder='{"ok": true, "message": "..."}'
+              aria-label="客户端工具返回值"
+              className="w-full resize-y rounded-lg border border-line bg-surface p-2.5 font-mono text-[11px] leading-5 text-ink outline-none placeholder:text-faint focus:border-accent/45 focus:ring-2 focus:ring-accent/15 disabled:opacity-60"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted">
+                <input
+                  type="checkbox"
+                  checked={asError}
+                  disabled={locked}
+                  onChange={(event) => {
+                    setAsError(event.target.checked);
+                    opKeyRef.current = null;
+                  }}
+                  className="h-3.5 w-3.5 rounded accent-[rgb(var(--danger))]"
+                />
+                作为错误回传
+              </label>
+              <Button
+                type="button"
+                size="xs"
+                variant={asError ? 'danger' : 'secondary'}
+                loading={busy}
+                disabled={locked}
+                onClick={() => void handleManualSubmit()}
+              >
+                提交手动返回值
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /**
- * Unified Ja 1.0.0 Suspension Card covering APPROVAL, INPUT (`ask_user`), and read-only CHILD_WAIT items.
+ * Unified Ja 1.0.0 Suspension Card covering APPROVAL, INPUT (`ask_user`), EXTERNAL_CALL, and read-only CHILD_WAIT items.
  * Zero legacy ApprovalBatchView shims and zero fake optimistic completions.
  *
  * @author kongweiguang
@@ -726,6 +1012,17 @@ export function SuspensionCard({ batch, onSubmitItem, onExpired, onAbort, classN
           if (item.kind === 'INPUT') {
             return (
               <InputSuspensionItem
+                key={item.itemId}
+                item={item}
+                batch={batch}
+                onSubmitItem={onSubmitItem}
+                onExpired={onExpired}
+              />
+            );
+          }
+          if (item.kind === 'EXTERNAL_CALL') {
+            return (
+              <ExternalCallSuspensionItem
                 key={item.itemId}
                 item={item}
                 batch={batch}

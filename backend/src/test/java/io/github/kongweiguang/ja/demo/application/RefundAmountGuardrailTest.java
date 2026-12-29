@@ -6,7 +6,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.agent.store.memory.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.tool.internal.ReflectiveToolRegistrar;
 import io.github.kongweiguang.ja.ai.json.JsonNumber;
 import io.github.kongweiguang.ja.ai.json.JsonObject;

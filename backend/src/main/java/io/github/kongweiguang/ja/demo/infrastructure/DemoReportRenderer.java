@@ -43,7 +43,87 @@ final class DemoReportRenderer {
             case MULTIMODAL -> multimodalReport(request, guidance);
             case SUBRUN -> subrunReport(request, guidance);
             case COMBINED -> combinedReport(request, guidance);
+            case EXTERNAL_TOOL -> externalToolReport(request, guidance);
+            case LARGE_OUTPUT -> largeOutputReport(request, guidance);
+            case PAUSE_DEMO -> pauseDemoReport(request, guidance);
+            case GUARDRAIL_DEMO -> generalReport(request, latestUserText, guidance);
         };
+    }
+
+    /** Summarizes the real client-returned browser context from {@code browser_capture_context}. */
+    private static String externalToolReport(CompletionRequest request, String guidance) {
+        ToolResultMessage result = DemoStructuredPayloads.lastCurrentToolResult(
+                request, "browser_capture_context");
+        StringBuilder report = new StringBuilder()
+                .append("## 客户端浏览器上下文采集结果\n\n");
+        if (result == null) {
+            report.append("未收到 `browser_capture_context` 的客户端回传结果。\n");
+        } else if (result.isError()) {
+            report.append("客户端工具执行返回错误：\n\n```text\n")
+                    .append(fenceSafe(toolResultText(result), 900))
+                    .append("\n```\n");
+        } else {
+            report.append("已通过 `EXTERNAL_CALL` 挂起并成功接收浏览器回传的真实上下文：\n\n```text\n")
+                    .append(fenceSafe(toolResultText(result), 1_400))
+                    .append("\n```\n");
+        }
+        appendGuidance(report, guidance);
+        return report.toString();
+    }
+
+    /** Summarizes an offloaded large report preview and points operators to the paged viewer. */
+    private static String largeOutputReport(CompletionRequest request, String guidance) {
+        String preview = toolText(request, "generate_large_report");
+        String outputId = extractOutputId(preview);
+        StringBuilder report = new StringBuilder()
+                .append("## 大日志输出卸载摘要\n\n");
+        if (outputId != null) {
+            report.append("- **已卸载 outputId**：`").append(outputId).append("`\n")
+                    .append("- **查看方式**：请在工具输出卡片中点击分页查看或关键字搜索完整日志。\n\n");
+        } else {
+            report.append("当前环境未触发卸载引用（可能阈值较大或未启用 offload）。\n\n");
+        }
+        report.append("### 预览片段\n\n```text\n")
+                .append(fenceSafe(preview, 1_200))
+                .append("\n```\n");
+        appendGuidance(report, guidance);
+        return report.toString();
+    }
+
+    /** Summarizes the completed multi-stage pause/resume diagnostic run. */
+    private static String pauseDemoReport(CompletionRequest request, String guidance) {
+        StringBuilder report = new StringBuilder()
+                .append("## 暂停与恢复演示完成\n\n")
+                .append("| 阶段 | 工具 | 结果摘要 |\n")
+                .append("| --- | --- | --- |\n")
+                .append("| 1/3 | `system_time` | ").append(tableCell(toolText(request, "system_time"), 140)).append(" |\n")
+                .append("| 2/3 | `server_metrics` | ").append(tableCell(toolText(request, "server_metrics"), 140)).append(" |\n")
+                .append("| 3/3 | `calculate` | ").append(tableCell(toolText(request, "calculate"), 140)).append(" |\n\n")
+                .append("所有安全边界检查点均已通过，如需再次演示可发送“暂停演示”。\n");
+        appendGuidance(report, guidance);
+        return report.toString();
+    }
+
+    /** Extracts the {@code outputId=...} token from an offloaded preview pointer if present. */
+    private static String extractOutputId(String text) {
+        if (text == null) {
+            return null;
+        }
+        int start = text.indexOf("outputId=");
+        if (start < 0) {
+            return null;
+        }
+        int valueStart = start + "outputId=".length();
+        int end = valueStart;
+        while (end < text.length()) {
+            char ch = text.charAt(end);
+            if (ch == ',' || ch == ';' || ch == ']' || Character.isWhitespace(ch)) {
+                break;
+            }
+            end++;
+        }
+        String candidate = text.substring(valueStart, end).strip();
+        return candidate.isEmpty() ? null : candidate;
     }
 
     /** Renders the flagship end-to-end order refund analysis report from real tool outputs. */

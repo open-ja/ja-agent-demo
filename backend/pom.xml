@@ -13,9 +13,9 @@
 
     <groupId>io.github.kongweiguang</groupId>
     <artifactId>ja-agent-demo-backend</artifactId>
-    <version>0.3.3</version>
+    <version>0.3.4</version>
     <name>Ja Agent Demo Backend</name>
-    <description>Production-oriented Spring Boot reference application for the Ja 0.3.3 Agent framework.</description>
+    <description>Production-oriented Spring Boot reference application for the Ja 0.3.4 Agent framework.</description>
 
     <licenses>
         <license>
@@ -31,34 +31,39 @@
         <maven.compiler.parameters>true</maven.compiler.parameters>
         <jackson-bom.version>2.19.4</jackson-bom.version>
         <junit-jupiter.version>5.12.2</junit-jupiter.version>
-        <ja.version>0.3.3</ja.version>
+        <ja.version>0.3.4</ja.version>
         <okhttp.version>4.12.0</okhttp.version>
     </properties>
 
     <dependencies>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
-            <artifactId>ja-agent-spring-boot-starter</artifactId>
+            <artifactId>ja-spring-boot-starter</artifactId>
             <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
-            <artifactId>ja-agent-store-jdbc</artifactId>
+            <artifactId>ja-store-jdbc</artifactId>
             <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
-            <artifactId>ja-agent-skills</artifactId>
+            <artifactId>ja-store-local</artifactId>
             <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
-            <artifactId>ja-agent-mcp</artifactId>
+            <artifactId>ja-skills</artifactId>
             <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
-            <artifactId>ja-agent-observability</artifactId>
+            <artifactId>ja-mcp</artifactId>
+            <version>${ja.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.kongweiguang</groupId>
+            <artifactId>ja-observability</artifactId>
             <version>${ja.version}</version>
         </dependency>
 
@@ -92,7 +97,7 @@
 
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
-            <artifactId>ja-agent-testkit</artifactId>
+            <artifactId>ja-testkit</artifactId>
             <version>${ja.version}</version>
             <scope>test</scope>
         </dependency>

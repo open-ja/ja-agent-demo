@@ -1,8 +1,10 @@
 import type {
   AgentStreamEvent,
   DeliveryMode,
+  GuardrailNotice,
   LoopGuardNotice,
   RunBudgetView,
+  SubRunLiveEvent,
   SuspensionBatch,
   SuspensionItem,
   SuspensionItemKind,
@@ -113,6 +115,7 @@ function normalizeSuspensionKind(rawKind: unknown): SuspensionItemKind {
   const normalized = typeof rawKind === 'string' ? rawKind.trim().toUpperCase() : '';
   if (normalized === 'USER_INPUT' || normalized === 'INPUT') return 'INPUT';
   if (normalized === 'CHILD_WAIT') return 'CHILD_WAIT';
+  if (normalized === 'EXTERNAL_CALL') return 'EXTERNAL_CALL';
   return 'APPROVAL';
 }
 
@@ -206,6 +209,22 @@ export function normalizeWireSuspensionItem(raw: unknown, referenceTime?: string
         childRunIds,
         requireAll: request.requireAll !== false,
         timeoutSeconds: computeTimeoutSeconds(request.waitUntil, referenceTime),
+      };
+    }
+  } else if (kind === 'EXTERNAL_CALL') {
+    if (isRecord(raw.externalCall)) {
+      item.externalCall = {
+        toolCallId: asString(raw.externalCall.toolCallId) ?? '',
+        toolName: asString(raw.externalCall.toolName) ?? 'external_tool',
+        arguments: isRecord(raw.externalCall.arguments) ? raw.externalCall.arguments : {},
+        executionTarget: asString(raw.externalCall.executionTarget) ?? 'client',
+      };
+    } else if (request) {
+      item.externalCall = {
+        toolCallId: asString(request.toolCallId) ?? '',
+        toolName: asString(request.toolName) ?? 'external_tool',
+        arguments: isRecord(request.arguments) ? request.arguments : {},
+        executionTarget: asString(request.executionTarget) ?? 'client',
       };
     }
   }
@@ -797,6 +816,17 @@ export function decodeWireEvent(
       };
     }
 
+    case 'run.paused': {
+      return {
+        eventName,
+        event: {
+          ...base,
+          state: 'PAUSED',
+          ...(asString(payload.reason) !== undefined ? { reason: asString(payload.reason) } : {}),
+        },
+      };
+    }
+
     case 'run.resumed': {
       return {
         eventName,
@@ -877,6 +907,65 @@ export function decodeWireEvent(
           ...(asFiniteNumber(outcomePayload?.tokensAfter) !== undefined ? { tokensAfter: asFiniteNumber(outcomePayload?.tokensAfter) } : {}),
           ...(outcome?.durationMs !== undefined ? { details: { trigger: payload.trigger, durationMillis: outcome.durationMs } } : {}),
           ...(requiresSnapshotResync ? { requiresSnapshotResync: true } : {}),
+        },
+      };
+    }
+
+    case 'guardrail.triggered': {
+      const notice: GuardrailNotice = {
+        stage: asNonEmptyString(payload.stage) ?? 'INPUT',
+        guardrailName: asNonEmptyString(payload.guardrailName) ?? 'guardrail',
+        action: asNonEmptyString(payload.action) ?? 'WARN',
+        reason: asString(payload.reason) ?? '',
+        excerpt: asString(payload.excerpt) ?? null,
+        at: asNonEmptyString(payload.at)
+          ?? asNonEmptyString(payload.occurredAt)
+          ?? base.timestamp
+          ?? new Date().toISOString(),
+      };
+      return {
+        eventName,
+        event: {
+          ...base,
+          guardrailNotice: notice,
+          stage: notice.stage,
+          guardrailName: notice.guardrailName,
+          action: notice.action,
+          reason: notice.reason,
+          excerpt: notice.excerpt,
+          at: notice.at,
+        },
+      };
+    }
+
+    case 'sub_run.event_forwarded': {
+      const childRunKey = normalizeWireRunKey(payload.childRunKey);
+      const summaryRaw = payload.summary ?? payload.summaryPayload;
+      const summary = typeof summaryRaw === 'string'
+        ? summaryRaw
+        : summaryRaw !== undefined && summaryRaw !== null
+          ? JSON.stringify(summaryRaw)
+          : '';
+      const liveEvent: SubRunLiveEvent = {
+        childSessionId: asNonEmptyString(payload.childSessionId) ?? childRunKey.sessionId ?? '',
+        childRunId: asNonEmptyString(payload.childRunId) ?? childRunKey.runId ?? '',
+        eventType: asNonEmptyString(payload.eventType) ?? asNonEmptyString(payload.childEventType) ?? 'event',
+        summary,
+        at: asNonEmptyString(payload.at)
+          ?? asNonEmptyString(payload.occurredAt)
+          ?? base.timestamp
+          ?? new Date().toISOString(),
+      };
+      return {
+        eventName,
+        event: {
+          ...base,
+          subRunLiveEvent: liveEvent,
+          childSessionId: liveEvent.childSessionId,
+          childRunId: liveEvent.childRunId,
+          eventType: liveEvent.eventType,
+          summary: liveEvent.summary,
+          at: liveEvent.at,
         },
       };
     }

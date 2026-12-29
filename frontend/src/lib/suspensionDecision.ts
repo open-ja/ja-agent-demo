@@ -19,6 +19,9 @@ export interface SuspensionDecisionPayload {
   decision?: ApprovalDecision;
   reason?: string;
   values?: Record<string, unknown>;
+  externalContent?: string;
+  externalIsError?: boolean;
+  externalDetails?: Record<string, unknown>;
 }
 
 /** Deterministic canonical JSON serialization with sorted object keys. */
@@ -47,6 +50,9 @@ export function buildSuspensionDecisionFingerprint(payload: SuspensionDecisionPa
     decision: payload.decision ?? null,
     reason: typeof payload.reason === 'string' ? payload.reason.trim() : null,
     values: payload.values ?? null,
+    externalContent: payload.externalContent ?? null,
+    externalIsError: payload.externalIsError ?? null,
+    externalDetails: payload.externalDetails ?? null,
   });
 }
 

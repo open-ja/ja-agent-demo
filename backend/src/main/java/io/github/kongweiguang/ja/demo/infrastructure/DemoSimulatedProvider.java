@@ -204,7 +204,132 @@ public final class DemoSimulatedProvider implements ModelProvider {
             case MULTIMODAL -> emitFinalReport(accumulator, stream, request, script, scenario, cancellation);
             case SUBRUN -> emitSubrun(accumulator, stream, request, script, cancellation);
             case COMBINED -> emitCombined(accumulator, stream, request, script, cancellation);
+            case EXTERNAL_TOOL -> emitExternalTool(accumulator, stream, request, script, cancellation);
+            case LARGE_OUTPUT -> emitLargeOutput(accumulator, stream, request, script, cancellation);
+            case PAUSE_DEMO -> emitPauseDemo(accumulator, stream, request, script, cancellation);
+            case GUARDRAIL_DEMO -> emitGuardrailDemo(accumulator, stream, request, script, cancellation);
         }
+    }
+
+    /** Calls the client-executed {@code browser_capture_context} tool, then summarizes its result. */
+    private void emitExternalTool(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        if (hasTool(request, "browser_capture_context")
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "browser_capture_context") == null) {
+            emitThinking(accumulator,
+                    "用户请求读取浏览器客户端上下文。我会调用外部工具 browser_capture_context；"
+                            + "框架将通过 EXTERNAL_CALL 挂起等待前端回传真实上下文。",
+                    cancellation);
+            JsonObject args = JsonObject.builder()
+                    .put("includeSelection", true)
+                    .put("includeViewport", true)
+                    .build();
+            emitToolCall(accumulator, script, "browser_capture_context", args, cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        emitFinalReport(accumulator, stream, request, script, DemoScenario.EXTERNAL_TOOL, cancellation);
+    }
+
+    /** Calls {@code generate_large_report}, receives the offloaded preview reference, and summarizes it. */
+    private void emitLargeOutput(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        if (hasTool(request, "generate_large_report")
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "generate_large_report") == null) {
+            emitThinking(accumulator,
+                    "用户请求大日志分析。我会调用 generate_large_report 生成约 120 行诊断日志，"
+                            + "触发 OffloadingToolOutputProjector 自动卸载并生成可分页检索的 outputId。",
+                    cancellation);
+            JsonObject args = JsonObject.builder().put("lines", 120).build();
+            emitToolCall(accumulator, script, "generate_large_report", args, cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        emitFinalReport(accumulator, stream, request, script, DemoScenario.LARGE_OUTPUT, cancellation);
+    }
+
+    /**
+     * Runs a multi-turn diagnostic taking roughly 6-8 seconds across safe-boundary checkpoints so
+     * operators or E2E tests can reliably observe {@code PAUSE} and {@code RESUME}.
+     */
+    private void emitPauseDemo(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        String step1Tool = hasTool(request, "system_time") ? "system_time" : "query_order";
+        if (hasTool(request, step1Tool)
+                && DemoStructuredPayloads.lastCurrentToolResult(request, step1Tool) == null) {
+            emitThinking(accumulator, "暂停演示阶段 1/3：执行基线核对（" + step1Tool + "）。", cancellation);
+            emitText(accumulator, "阶段 1/3：正在采集基线信息，此时可点击右上角暂停按钮。", cancellation);
+            awaitPauseDemoDelay(cancellation, 2_200L);
+            JsonObject args = "query_order".equals(step1Tool)
+                    ? JsonObject.builder().put("orderId", "ORD-20261221-1024").build()
+                    : JsonObject.empty();
+            emitToolCall(accumulator, script, step1Tool, args, cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        String step2Tool = hasTool(request, "server_metrics") ? "server_metrics" : "check_inventory";
+        if (hasTool(request, step2Tool)
+                && DemoStructuredPayloads.lastCurrentToolResult(request, step2Tool) == null) {
+            emitThinking(accumulator, "暂停演示阶段 2/3：执行状态核验（" + step2Tool + "）。", cancellation);
+            emitText(accumulator, "阶段 2/3：正在核验状态指标，安全边界支持暂停与恢复。", cancellation);
+            awaitPauseDemoDelay(cancellation, 2_200L);
+            JsonObject args = "check_inventory".equals(step2Tool)
+                    ? JsonObject.builder().put("orderId", "ORD-20261221-1024").build()
+                    : JsonObject.empty();
+            emitToolCall(accumulator, script, step2Tool, args, cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        if (hasTool(request, "calculate")
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "calculate") == null) {
+            emitThinking(accumulator, "暂停演示阶段 3/3：计算诊断评分表达式。", cancellation);
+            emitText(accumulator, "阶段 3/3：正在计算综合诊断评分。", cancellation);
+            awaitPauseDemoDelay(cancellation, 2_000L);
+            emitToolCall(accumulator, script, "calculate",
+                    JsonObject.builder().put("expression", "(42 + 58) / 2").build(), cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        emitFinalReport(accumulator, stream, request, script, DemoScenario.PAUSE_DEMO, cancellation);
+    }
+
+    /**
+     * Emits mock PII (email and China mobile phone) so {@code PiiRedactionGuardrail} genuinely
+     * redacts the assistant output and emits {@code GuardrailTriggered}.
+     */
+    private void emitGuardrailDemo(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        String thinking = "用户请求安全护栏脱敏演示。我会输出包含示例邮箱与手机号的诊断文本，"
+                + "由框架的 PiiRedactionGuardrail 在输出提交前真实执行脱敏。";
+        if (DemoStructuredPayloads.isStructured(request)) {
+            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            emitStructuredPayload(accumulator, stream, request, script, payload, thinking, cancellation);
+            return;
+        }
+        String sample = "## PII 脱敏演示报告\n\n"
+                + "以下字段由模拟模型生成，应被框架 `PiiRedactionGuardrail` 自动脱敏：\n\n"
+                + "- 联系邮箱：alice.demo@example.com\n"
+                + "- 联系电话：13812345678\n"
+                + "- 说明：若你在消息中看到 `[redacted-email]` 或 `[redacted-phone]`，说明输出护栏已生效。\n";
+        emitThinking(accumulator, thinking, cancellation);
+        emitText(accumulator, sample, cancellation);
+        complete(accumulator, stream, request, script, StopReason.STOP, sample);
     }
 
     /**
@@ -651,6 +776,10 @@ public final class DemoSimulatedProvider implements ModelProvider {
             case MULTIMODAL -> "我已收到真实物化后的附件内容块，将逐项汇总模态、MIME 类型与文件名。" + steering;
             case SUBRUN -> "子任务通过独立子 Session 异步执行，我将基于真实工具返回的句柄与状态进行总结。" + steering;
             case COMBINED -> "附件、库存与退款审批的真实结果已齐备，我将按订单分析合同输出结构化结论。" + steering;
+            case EXTERNAL_TOOL -> "已收到前端浏览器回传的真实客户端工具结果，正在汇总上下文摘要。" + steering;
+            case LARGE_OUTPUT -> "已收到大日志的卸载预览引用（含 outputId），正在总结关键信息并引导分页查看。" + steering;
+            case PAUSE_DEMO -> "暂停与恢复演示的所有安全边界阶段已完成，正在汇总结果。" + steering;
+            case GUARDRAIL_DEMO -> "护栏脱敏演示输出已生成，等待框架输出护栏执行真实脱敏检查。" + steering;
         };
     }
 
@@ -746,7 +875,11 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 || stored == DemoScenario.SUBRUN
                 || stored == DemoScenario.LONG
                 || stored == DemoScenario.INCIDENT
-                || stored == DemoScenario.CALC) {
+                || stored == DemoScenario.CALC
+                || stored == DemoScenario.EXTERNAL_TOOL
+                || stored == DemoScenario.LARGE_OUTPUT
+                || stored == DemoScenario.PAUSE_DEMO
+                || stored == DemoScenario.GUARDRAIL_DEMO) {
             return stored;
         }
         if (structured) {
@@ -1253,6 +1386,21 @@ public final class DemoSimulatedProvider implements ModelProvider {
             offset = end;
         }
         return result;
+    }
+
+    /** Waits a cancellable delay between pause-demo stages so safe-boundary pauses feel responsive. */
+    private static void awaitPauseDemoDelay(CancellationToken cancellation, long millis) {
+        CountDownLatch cancelled = new CountDownLatch(1);
+        AutoCloseable registration = cancellation.onCancel(cancelled::countDown);
+        try {
+            cancelled.await(millis, TimeUnit.MILLISECONDS);
+            cancellation.throwIfCancelled();
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw JaException.cancelled("Pause demo stream was interrupted", error);
+        } finally {
+            closeRegistration(registration);
+        }
     }
 
     /** Waits a deterministic 15–25ms between chunks and wakes immediately on cancellation. */

@@ -25,6 +25,10 @@ spring:
       max-request-size: 32MB
 
 ja:
+  storage:
+    mode: jdbc
+    local:
+      dir: ${JA_DEMO_DATA_DIR:./data/ja-data}
   agent:
     enabled: true
     model:
@@ -83,6 +87,22 @@ ja:
         - wait_subtasks
         - get_subtask_result
         - cancel_subtask
+        - browser_capture_context
+        - generate_large_report
+        - read_tool_output
+    guardrail:
+      enabled: true
+      prompt-injection-enabled: true
+      prompt-injection-mode: BLOCK
+      pii-redaction-enabled: true
+      max-output-guard-retries: 2
+    tool-output:
+      offload:
+        enabled: true
+        max-bytes: 2048
+        max-lines: 40
+        preview-lines: 10
+        preview-bytes: 512
     subrun:
       enable-subtask-tool: true
   demo:

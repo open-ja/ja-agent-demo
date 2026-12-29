@@ -4,7 +4,7 @@ package io.github.kongweiguang.ja.demo.application;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.spring.properties.JaProperties;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import org.junit.jupiter.api.Test;
 
@@ -18,7 +18,7 @@ class RuntimeConfigTest {
     /** P1-06: blank provider/model/base-url plus OpenAI Chat selects the coherent Magpie preset. */
     @Test
     void blankOpenAiCompletionsConfigurationSelectsMagpiePreset() {
-        JaAgentProperties properties = new JaAgentProperties();
+        JaProperties properties = new JaProperties();
         properties.getModel().setProvider("");
         properties.getModel().setName("");
         properties.getModel().setBaseUrl("");
@@ -37,7 +37,7 @@ class RuntimeConfigTest {
     /** P1-06: explicitly selecting Anthropic with blank fields resolves Anthropic defaults, not Magpie. */
     @Test
     void blankAnthropicMessagesConfigurationSelectsAnthropicDefaults() {
-        JaAgentProperties properties = new JaAgentProperties();
+        JaProperties properties = new JaProperties();
         properties.getModel().setApi(ModelApi.ANTHROPIC_MESSAGES);
         properties.getModel().setProvider("");
         properties.getModel().setName("");
@@ -57,7 +57,7 @@ class RuntimeConfigTest {
     /** P1-06: deepseek + anthropic-messages blank endpoint resolves to DeepSeek Anthropic base. */
     @Test
     void deepSeekAnthropicBlankBaseUsesDeepSeekAnthropicEndpoint() {
-        JaAgentProperties properties = new JaAgentProperties();
+        JaProperties properties = new JaProperties();
         properties.getModel().setApi(ModelApi.ANTHROPIC_MESSAGES);
         properties.getModel().setProvider("deepseek");
         properties.getModel().setName("deepseek-chat");

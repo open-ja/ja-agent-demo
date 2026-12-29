@@ -216,7 +216,7 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
         latestBatch,
         request.batchId,
       );
-      // Bind operationKey to the immutable payload; editing decision/reason/values regenerates it.
+      // Bind operationKey to the immutable payload; editing decision/reason/values/external payload regenerates it.
       const boundOperationKey = decisionKeyCacheRef.current.resolve(
         sessionId,
         runId,
@@ -226,6 +226,9 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
           decision: request.decision,
           reason: request.reason,
           values: request.values,
+          externalContent: request.externalContent,
+          externalIsError: request.externalIsError,
+          externalDetails: request.externalDetails,
         },
         request.operationKey,
       );

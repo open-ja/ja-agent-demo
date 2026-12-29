@@ -87,5 +87,48 @@ export function useRunActions(params: UseRunActionsParams) {
     }
   }
 
-  return { abortRun };
+  async function pauseRun(reason?: string): Promise<boolean> {
+    const p = paramsRef.current;
+    const sessionId = p.selectedSessionIdRef.current;
+    if (!sessionId) return false;
+    const runs = p.getCurrentRunIds(sessionId);
+    const runId = runs.active;
+    if (!runId) return false;
+    try {
+      await api.pauseRun(sessionId, runId, reason);
+      await Promise.all([
+        p.refreshRunSnapshot(sessionId, runId, { syncStreamState: true, force: true }),
+        p.refreshSessionSnapshot(sessionId),
+      ]);
+      p.pushToast({ variant: 'info', title: '运行已暂停', description: '可点击「继续」恢复执行或停止本次运行' });
+      return true;
+    } catch (error) {
+      p.notifyError(error);
+      return false;
+    }
+  }
+
+  async function resumeRun(reason?: string): Promise<boolean> {
+    const p = paramsRef.current;
+    const sessionId = p.selectedSessionIdRef.current;
+    if (!sessionId) return false;
+    const runs = p.getCurrentRunIds(sessionId);
+    const currentSnapshot = p.runSnapshotsRef.current[sessionId];
+    const runId = runs.active ?? runs.suspended ?? currentSnapshot?.runId ?? null;
+    if (!runId) return false;
+    try {
+      await api.resumeRun(sessionId, runId, reason);
+      await Promise.all([
+        p.refreshRunSnapshot(sessionId, runId, { syncStreamState: true, force: true }),
+        p.refreshSessionSnapshot(sessionId),
+      ]);
+      p.pushToast({ variant: 'success', title: '运行已恢复', description: 'Agent 正在继续执行' });
+      return true;
+    } catch (error) {
+      p.notifyError(error);
+      return false;
+    }
+  }
+
+  return { abortRun, pauseRun, resumeRun };
 }

@@ -5,7 +5,7 @@ import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
-import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.spring.properties.JaProperties;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
@@ -217,26 +217,26 @@ public record RuntimeConfig(
     }
 
     /** Maps Starter, demo, and optional environment compaction properties into one validated route. */
-    public static RuntimeConfig from(JaAgentProperties properties, DemoProperties demoProperties) {
+    public static RuntimeConfig from(JaProperties properties, DemoProperties demoProperties) {
         return from(properties, demoProperties, null);
     }
 
     /** Maps Starter and demo properties into one validated route. */
     public static RuntimeConfig from(
-            JaAgentProperties properties,
+            JaProperties properties,
             DemoProperties demoProperties,
             org.springframework.core.env.Environment environment) {
         Objects.requireNonNull(properties, "properties");
         Objects.requireNonNull(demoProperties, "demoProperties");
-        JaAgentProperties.ModelProperties model = properties.getModel();
-        JaAgentProperties.CompactionProperties compaction = properties.getCompaction();
+        JaProperties.ModelProperties model = properties.getModel();
+        JaProperties.CompactionProperties compaction = properties.getCompaction();
         boolean autoCompactEnabled = compaction.isEnabled();
         int contextWindowTokens = compaction.getContextWindowTokens();
         int outputReserveTokens = compaction.getOutputReserveTokens();
         double autoCompactThreshold = compaction.getAutoCompactThreshold();
         int keepRecentTokens = Math.max(1, compaction.getKeepRecentTokens());
         int keepRecentTurns = Math.max(1, compaction.getKeepRecentTurns());
-        JaAgentProperties.CompactionProperties.SummaryMode boundSummaryMode =
+        JaProperties.CompactionProperties.SummaryMode boundSummaryMode =
                 compaction.getSummary().getMode();
         String summaryMode = boundSummaryMode == null
                 ? DEFAULT_SUMMARY_MODE

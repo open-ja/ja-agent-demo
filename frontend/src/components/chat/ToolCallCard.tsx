@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock3,
+  FileText,
   HelpCircle,
   LoaderCircle,
   ShieldAlert,
@@ -13,6 +14,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ToolCall } from '../../types';
+import { formatToolOutputBytes, parseToolOutputRef } from '../../lib/toolOutputRef.ts';
+import type { ToolOutputRef } from '../../lib/toolOutputRef.ts';
 import { cn, prettyValue, truncate } from '../../lib/utils';
 
 type CanonicalToolStatus =
@@ -171,9 +174,11 @@ function fallbackResultText(status: CanonicalToolStatus): string {
 function ToolCallCardBody({
   call,
   onInspectOutcome,
+  onOpenToolOutput,
 }: {
   call: ToolCall;
   onInspectOutcome?: (call: ToolCall) => void;
+  onOpenToolOutput?: (ref: ToolOutputRef) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -203,6 +208,8 @@ function ToolCallCardBody({
                   : Clock3;
   const argumentsText = prettyValue(call.arguments);
   const resultText = prettyValue(call.result);
+  const outputRef = parseToolOutputRef(call.result);
+  const outputSizeLabel = formatToolOutputBytes(outputRef?.totalBytes);
   const showResultSection = Boolean(
     resultText || call.progress || status === 'error' || status === 'denied' || status === 'expired',
   );
@@ -276,6 +283,25 @@ function ToolCallCardBody({
           aria-hidden="true"
         />
       </button>
+      {outputRef && onOpenToolOutput && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 bg-accent/[0.04] px-3 py-2">
+          <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+            <FileText className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+            <span className="rounded bg-accent/10 px-1.5 py-0.5 font-medium text-accent">
+              已转存
+              {outputRef.totalLines !== undefined ? ` · ${outputRef.totalLines.toLocaleString()} 行` : ''}
+              {outputSizeLabel ? ` · ${outputSizeLabel}` : ''}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpenToolOutput(outputRef)}
+            className="shrink-0 rounded-lg border border-accent/30 bg-surface px-2.5 py-1 text-[11px] font-semibold text-accent transition-colors hover:bg-accent/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            查看完整输出
+          </button>
+        </div>
+      )}
       {status === 'outcome_unknown' && onInspectOutcome && (
         <div className="flex items-center justify-between gap-2 border-t border-danger/20 bg-danger/[0.05] px-3 py-2">
           <span className="text-[11px] text-danger">禁止自动重试，请人工核对业务凭证</span>
@@ -334,11 +360,13 @@ export interface ToolCallCardProps {
   call?: ToolCall;
   /** Opens the OutcomeRecoveryDrawer for OUTCOME_UNKNOWN tool cards. */
   onInspectOutcome?: (call: ToolCall) => void;
+  /** Opens the ToolOutputDrawer when a tool result contains an offloaded output reference. */
+  onOpenToolOutput?: (ref: ToolOutputRef) => void;
 }
 
 /** Tool arguments, live progress, approval states and outcome share one stable collapsible card. */
-export function ToolCallCard({ toolCall, call, onInspectOutcome }: ToolCallCardProps) {
+export function ToolCallCard({ toolCall, call, onInspectOutcome, onOpenToolOutput }: ToolCallCardProps) {
   const resolved = toolCall ?? call;
   if (!resolved) return null;
-  return <ToolCallCardBody call={resolved} onInspectOutcome={onInspectOutcome} />;
+  return <ToolCallCardBody call={resolved} onInspectOutcome={onInspectOutcome} onOpenToolOutput={onOpenToolOutput} />;
 }

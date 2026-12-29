@@ -11,6 +11,7 @@ import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.store.command.SuspensionSubmitResult;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
+import io.github.kongweiguang.ja.agent.tool.ToolOutputSlice;
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
@@ -26,6 +27,7 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ResolveOutcom
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RunAcceptedResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RunCommandRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RunCommandResponse;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RunLifecycleReasonRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RunSnapshotView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SpawnChildRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.StartRunRequest;
@@ -33,8 +35,9 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.StructuredOut
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SuspensionStatusResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SuspensionSubmitRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SuspensionSubmitResponse;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolOutputSliceView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.UnknownOutcomeView;
-import io.github.kongweiguang.ja.agent.spring.web.AgentSseBridge;
+import io.github.kongweiguang.ja.spring.web.AgentSseBridge;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -150,7 +153,7 @@ public class DemoRunV1Controller {
         return sseBridge.bridge(stored.key(), cursor, SSE_TIMEOUT);
     }
 
-    /** Sends a {@code STEER}, {@code FOLLOW_UP}, or {@code CANCEL} command to an owned run. */
+    /** Sends a {@code STEER}, {@code FOLLOW_UP}, {@code CANCEL}, {@code PAUSE}, or {@code RESUME} command. */
     @PostMapping("/sessions/{sid}/runs/{rid}/commands")
     public ResponseEntity<RunCommandResponse> command(
             @PathVariable String sid,
@@ -168,6 +171,60 @@ public class DemoRunV1Controller {
                 result.state(),
                 result.newlyRequested(),
                 result.terminal()));
+    }
+
+    /** Requests a safe-boundary pause for an active owned run. */
+    @PostMapping("/sessions/{sid}/runs/{rid}/pause")
+    public ResponseEntity<RunCommandResponse> pauseRun(
+            @PathVariable String sid,
+            @PathVariable String rid,
+            @Valid @RequestBody(required = false) RunLifecycleReasonRequest request,
+            HttpServletRequest servletRequest) {
+        DemoOperatorContext operator = principalResolver.resolve(servletRequest);
+        DemoRuntimeManager.RunCommandResult result = manager.pauseRun(
+                sid, rid, request == null ? null : request.reason(), operator);
+        return ResponseEntity.accepted().body(new RunCommandResponse(
+                result.sessionId(),
+                result.runId(),
+                result.command(),
+                result.accepted(),
+                result.state(),
+                result.newlyRequested(),
+                result.terminal()));
+    }
+
+    /** Resumes a paused owned run. */
+    @PostMapping("/sessions/{sid}/runs/{rid}/resume")
+    public ResponseEntity<RunCommandResponse> resumeRun(
+            @PathVariable String sid,
+            @PathVariable String rid,
+            @Valid @RequestBody(required = false) RunLifecycleReasonRequest request,
+            HttpServletRequest servletRequest) {
+        DemoOperatorContext operator = principalResolver.resolve(servletRequest);
+        DemoRuntimeManager.RunCommandResult result = manager.resumeRun(
+                sid, rid, request == null ? null : request.reason(), operator);
+        return ResponseEntity.accepted().body(new RunCommandResponse(
+                result.sessionId(),
+                result.runId(),
+                result.command(),
+                result.accepted(),
+                result.state(),
+                result.newlyRequested(),
+                result.terminal()));
+    }
+
+    /** Reads a paged slice or literal substring search inside an offloaded tool output. */
+    @GetMapping("/sessions/{sid}/tool-outputs/{outputId}")
+    public ToolOutputSliceView toolOutput(
+            @PathVariable String sid,
+            @PathVariable String outputId,
+            @RequestParam(defaultValue = "1") int startLine,
+            @RequestParam(defaultValue = "200") int maxLines,
+            @RequestParam(required = false) String query,
+            HttpServletRequest request) {
+        DemoOperatorContext operator = principalResolver.resolve(request);
+        ToolOutputSlice slice = manager.readToolOutput(sid, outputId, startLine, maxLines, query, operator);
+        return DemoViewMapper.toolOutputSlice(slice);
     }
 
     /** Returns the open or ready unified suspension batch for an owned run. */
@@ -200,6 +257,9 @@ public class DemoRunV1Controller {
                 request.decision(),
                 request.reason(),
                 request.values(),
+                request.externalContent(),
+                request.externalIsError(),
+                request.externalDetails(),
                 operator);
         SuspensionBatch batch = result.batch();
         return ResponseEntity.accepted().body(new SuspensionSubmitResponse(
@@ -407,6 +467,8 @@ public class DemoRunV1Controller {
                 null,
                 outcomes,
                 manager.loopGuardNotices(stored.key()),
+                manager.guardrailNotices(stored.key()),
+                manager.forwardedSubRunEvents(stored.key()),
                 DemoViewMapper.contextUsage(
                         usageSnapshot.usage(),
                         usageSnapshot.config(),

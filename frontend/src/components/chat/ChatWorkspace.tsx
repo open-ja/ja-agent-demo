@@ -19,6 +19,8 @@ import {
   Moon,
   MoreHorizontal,
   PanelRightOpen,
+  Pause,
+  Play,
   RefreshCw,
   Settings2,
   ShieldAlert,
@@ -26,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
+import type { ToolOutputRef } from '../../lib/toolOutputRef.ts';
 import type {
   AttachmentMeta,
   ChatMessage,
@@ -52,6 +55,8 @@ import { AttachmentPreview } from './AttachmentPreview';
 import { SuspensionCard } from './SuspensionCard';
 import { RunBudgetIndicator } from './RunBudgetIndicator';
 import { LoopGuardNotice } from './LoopGuardNotice';
+import { GuardrailNoticeBanner } from './GuardrailNoticeBanner';
+import { ToolOutputDrawer } from './ToolOutputDrawer';
 import { OutcomeRecoveryDrawer } from './OutcomeRecoveryDrawer';
 import { ChildRunList } from './ChildRunList';
 import type { ChildWaitTarget } from './ChildRunList';
@@ -106,6 +111,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     config,
     profiles,
     isRunning,
+    isPaused,
     isWaitingApproval,
     interactionState,
     isCompacting,
@@ -114,6 +120,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     suspension,
     unknownOutcomes,
     loopGuardNotices,
+    guardrailNotices,
+    forwardedSubRunEvents,
     streamGap,
     transportExhausted,
     pendingAdmissionRecovery,
@@ -126,12 +134,16 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     returnToParentSession,
     pendingApproval,
     connection,
+    setDraftText,
     submit,
     submitSuspensionItem,
     resolveUnknownOutcome,
     manualResync,
     refreshApprovals,
     abortRun,
+    pauseRun,
+    resumeRun,
+    loadToolOutput,
     branchTo,
     compactSession,
     refreshSession,
@@ -145,10 +157,12 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   const { theme, toggleTheme } = useTheme();
   const attachmentPolicy = resolveAttachmentPolicy(config?.modelCapabilities);
   const [submitting, setSubmitting] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [resyncing, setResyncing] = useState(false);
   const [reconcilingAdmission, setReconcilingAdmission] = useState(false);
   const [activeOutcomeIntentId, setActiveOutcomeIntentId] = useState<string | null>(null);
+  const [activeToolOutput, setActiveToolOutput] = useState<ToolOutputRef | null>(null);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentMeta | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [showCompactedHistory, setShowCompactedHistory] = useState(false);
@@ -202,7 +216,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   const delegationReason = detailExtended?.childDelegationDisabledReason ?? delegationDisabledReason(detail);
   const defaultChildProfileId = detailExtended?.defaultChildProfileId ?? null;
   const delegationDisabled = !selectedSessionId || !delegationParentRunId;
-  const compactDisabled = !selectedSessionId || isRunning || isWaitingApproval || isCompacting || messages.length === 0;
+  const compactDisabled = !selectedSessionId || isRunning || isPaused || isWaitingApproval || isCompacting || messages.length === 0;
 
   const showReconnectBanner = connection === 'reconnecting' || streamGap || transportExhausted;
   // Single authoritative predicate shared by initial scroll, contentRevision scroll, and render.
@@ -210,6 +224,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     && !suspension
     && !pendingApproval
     && unknownOutcomes.length === 0
+    && guardrailNotices.length === 0
     && children.length === 0
     && !isCompacting
     && !terminalFailure;
@@ -229,6 +244,20 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       return await submit(text, mode, options);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handlePauseToggle(): Promise<void> {
+    if (pauseBusy) return;
+    setPauseBusy(true);
+    try {
+      if (interactionState.canResume) {
+        await resumeRun();
+      } else if (interactionState.canPause) {
+        await pauseRun();
+      }
+    } finally {
+      setPauseBusy(false);
     }
   }
 
@@ -343,6 +372,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   useEffect(() => {
     setSpawnOpen(false);
     setActiveOutcomeIntentId(null);
+    setActiveToolOutput(null);
     setPreviewAttachment(null);
     setShowCompactedHistory(false);
     setHighlightedEntryId(null);
@@ -391,11 +421,12 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       >
         <MessageItem
           message={message}
-          branchDisabled={isRunning || isWaitingApproval || isCompacting}
+          branchDisabled={isRunning || isPaused || isWaitingApproval || isCompacting}
           onBranch={branchTo}
           onPreviewAttachment={setPreviewAttachment}
           onJumpToEntry={handleJumpToEntry}
           onInspectOutcome={interactionState.kind === 'awaiting_reconciliation' ? handleInspectOutcome : undefined}
+          onOpenToolOutput={setActiveToolOutput}
         />
       </div>
     );
@@ -432,6 +463,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                 <HelpCircle className="h-3 w-3" aria-hidden="true" />
               ) : interactionState.kind === 'waiting_children' || interactionState.kind === 'cancel_requested' ? (
                 <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
+              ) : interactionState.kind === 'paused' ? (
+                <Pause className="h-3 w-3" aria-hidden="true" />
               ) : interactionState.kind === 'running' ? (
                 <span className="h-1.5 w-1.5 animate-soft-pulse rounded-full bg-accent" aria-hidden="true" />
               ) : interactionState.kind === 'completed' ? (
@@ -465,6 +498,25 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
               : '发送第一条消息以创建会话'}
           </p>
         </div>
+
+        {!isExtraTightHeader && (interactionState.canPause || interactionState.canResume) && (
+          <Button
+            type="button"
+            variant={interactionState.canResume ? 'primary' : 'secondary'}
+            size="sm"
+            className="h-8 shrink-0 px-2.5 text-[11px]"
+            loading={pauseBusy}
+            disabled={pauseBusy}
+            onClick={() => void handlePauseToggle()}
+            aria-label={interactionState.canResume ? '继续运行' : '暂停运行'}
+            title={interactionState.canResume ? '恢复执行当前已暂停的运行' : '在下一安全边界暂停当前运行'}
+          >
+            {!pauseBusy && (interactionState.canResume
+              ? <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              : <Pause className="h-3.5 w-3.5" aria-hidden="true" />)}
+            <span>{interactionState.canResume ? '继续' : '暂停'}</span>
+          </Button>
+        )}
 
         {!isExtraTightHeader && (
           <RunBudgetIndicator budget={runBudget} placement="header" className="hidden sm:inline-flex" />
@@ -746,7 +798,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       )}
 
       <AttachmentDropZone
-        disabled={isWaitingApproval || isRunning || isCompacting || submitting}
+        disabled={isWaitingApproval || isRunning || isPaused || isCompacting || submitting}
         onFiles={attachments.addFiles}
         title={attachmentPolicy.dropTitle}
         description={attachmentPolicy.formatSummary ? `支持 ${attachmentPolicy.formatSummary}` : '当前模型仅支持纯文本输入'}
@@ -922,6 +974,17 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                     </span>
                   </div>
                 )}
+                {guardrailNotices.length > 0 && (
+                  <div className="space-y-2">
+                    {guardrailNotices.map((notice, idx) => (
+                      <GuardrailNoticeBanner
+                        key={`${notice.stage}-${notice.guardrailName}-${notice.at}-${idx}`}
+                        notice={notice}
+                        onEditAndResend={(excerpt) => setDraftText(excerpt)}
+                      />
+                    ))}
+                  </div>
+                )}
                 {loopGuardNotices.length > 0 && (
                   <div className="space-y-2">
                     {loopGuardNotices.map((notice, idx) => (
@@ -942,6 +1005,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                 {children.length > 0 && (
                   <ChildRunList
                     children={children}
+                    forwardedSubRunEvents={forwardedSubRunEvents}
                     onOpenSession={selectSession}
                     onOpenChildSession={handleOpenChild}
                     onSpawnClick={() => setSpawnOpen(true)}
@@ -990,6 +1054,15 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
         defaultProfileId={defaultChildProfileId}
         onClose={() => setSpawnOpen(false)}
         onSubmit={handleSpawnChild}
+      />
+      <ToolOutputDrawer
+        open={Boolean(activeToolOutput)}
+        outputId={activeToolOutput?.outputId ?? null}
+        initialMeta={activeToolOutput
+          ? { totalLines: activeToolOutput.totalLines, totalBytes: activeToolOutput.totalBytes }
+          : undefined}
+        onClose={() => setActiveToolOutput(null)}
+        onLoad={loadToolOutput}
       />
       <OutcomeRecoveryDrawer
         outcome={activeOutcome}

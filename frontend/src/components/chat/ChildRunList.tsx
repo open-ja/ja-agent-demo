@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 import { useState } from 'react';
 import { Clock3, GitBranch, Plus } from 'lucide-react';
-import type { ChildRun } from '../../types';
+import type { ChildRun, SubRunLiveEvent } from '../../types';
 import { hasNonTerminalChildRuns, isTerminalChildState } from '../../lib/childRuns.ts';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/Button';
@@ -14,6 +14,7 @@ export interface ChildWaitTarget {
 
 interface ChildRunListProps {
   children: ChildRun[];
+  forwardedSubRunEvents?: SubRunLiveEvent[];
   onOpenSession?: (childSessionId: string) => void;
   onOpenChildSession?: (child: ChildRun) => void;
   onSpawnClick?: () => void;
@@ -32,6 +33,7 @@ interface ChildRunListProps {
  */
 export function ChildRunList({
   children,
+  forwardedSubRunEvents = [],
   onOpenSession,
   onOpenChildSession,
   onSpawnClick,
@@ -115,15 +117,21 @@ export function ChildRunList({
 
       {items.length > 0 ? (
         <div className="space-y-2">
-          {items.map((child) => (
-            <ChildRunCard
-              key={`${child.parentRunId}:${child.childRunId}:${child.childSessionId}`}
-              child={child}
-              onOpenSession={onOpenSession}
-              onOpenChildSession={onOpenChildSession}
-              onCancel={onCancelChild}
-            />
-          ))}
+          {items.map((child) => {
+            const liveEvents = forwardedSubRunEvents.filter((ev) =>
+              (ev.childRunId && ev.childRunId === child.childRunId)
+              || (!ev.childRunId && ev.childSessionId && ev.childSessionId === child.childSessionId));
+            return (
+              <ChildRunCard
+                key={`${child.parentRunId}:${child.childRunId}:${child.childSessionId}`}
+                child={child}
+                liveEvents={liveEvents}
+                onOpenSession={onOpenSession}
+                onOpenChildSession={onOpenChildSession}
+                onCancel={onCancelChild}
+              />
+            );
+          })}
         </div>
       ) : (
         <div className="rounded-xl border border-dashed border-line bg-subtle/30 px-3 py-4 text-center text-[11px] leading-5 text-faint">

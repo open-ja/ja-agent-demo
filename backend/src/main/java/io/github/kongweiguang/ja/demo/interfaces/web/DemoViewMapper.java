@@ -32,6 +32,8 @@ import io.github.kongweiguang.ja.agent.suspension.ChildOutcomeSummary;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitRequest;
 import io.github.kongweiguang.ja.agent.suspension.ChildWaitResult;
 import io.github.kongweiguang.ja.agent.suspension.DefaultApprovalArgumentProjector;
+import io.github.kongweiguang.ja.agent.suspension.ExternalCallAnswer;
+import io.github.kongweiguang.ja.agent.suspension.ExternalCallRequest;
 import io.github.kongweiguang.ja.agent.suspension.InputRequest;
 import io.github.kongweiguang.ja.agent.suspension.InputSubmission;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionAnswer;
@@ -39,6 +41,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionItem;
 import io.github.kongweiguang.ja.agent.suspension.SuspensionKind;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ToolOutputSlice;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonArray;
@@ -69,6 +72,8 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactRespon
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.CompactionView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ContextUsageView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ExternalCallPayloadView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.GuardrailNoticeView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.InputPayloadView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.LedgerRecordView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.LoopGuardNoticeView;
@@ -85,15 +90,17 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SessionSummar
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillCapability;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillDetailResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.StructuredOutputView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SubRunLiveEventView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SuspensionBatchView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SuspensionItemView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolCallView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolCapability;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolOutputSliceView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.TreeNode;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.TreeResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.UnknownOutcomeView;
-import io.github.kongweiguang.ja.agent.skills.SkillDescriptor;
-import io.github.kongweiguang.ja.agent.skills.SkillDocument;
+import io.github.kongweiguang.ja.skills.SkillDescriptor;
+import io.github.kongweiguang.ja.skills.SkillDocument;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -295,6 +302,27 @@ final class DemoViewMapper {
             List<AuditMiddleware.LoopGuardNotice> loopGuardNotices,
             ContextUsageView contextUsage,
             DemoRuntimeManager.StructuredOutputMeta outputMeta) {
+        return runSnapshotWithProjections(
+                stored, streamEpoch, lastCursor, suspension, children, childProjections,
+                childSummaries, unknownOutcomes, loopGuardNotices, List.of(), List.of(),
+                contextUsage, outputMeta);
+    }
+
+    /** Maps an authoritative {@link StoredRun} including guardrail and forwarded sub-run events. */
+    static RunSnapshotView runSnapshotWithProjections(
+            StoredRun stored,
+            String streamEpoch,
+            long lastCursor,
+            SuspensionBatch suspension,
+            List<StoredRun> children,
+            Map<String, DemoRuntimeManager.ChildProjection> childProjections,
+            Map<String, String> childSummaries,
+            List<DemoRuntimeManager.UnknownOutcomeDetail> unknownOutcomes,
+            List<AuditMiddleware.LoopGuardNotice> loopGuardNotices,
+            List<AuditMiddleware.GuardrailNotice> guardrailNotices,
+            List<AuditMiddleware.SubRunLiveEvent> forwardedSubRunEvents,
+            ContextUsageView contextUsage,
+            DemoRuntimeManager.StructuredOutputMeta outputMeta) {
         RunBudgetView budget = runBudget(stored.profile().budget(), stored.accounting());
         SuspensionBatchView suspensionView = suspensionBatch(suspension);
         Map<String, DemoRuntimeManager.ChildProjection> projections =
@@ -323,6 +351,20 @@ final class DemoViewMapper {
                         .map(item -> new LoopGuardNoticeView(
                                 item.turnIndex(), item.kind(), item.reason(), item.action(), item.at()))
                         .toList();
+        List<GuardrailNoticeView> guardrailViews = guardrailNotices == null
+                ? List.of()
+                : guardrailNotices.stream()
+                        .map(item -> new GuardrailNoticeView(
+                                item.stage(), item.guardrailName(), item.action(),
+                                item.reason(), item.excerpt(), item.at()))
+                        .toList();
+        List<SubRunLiveEventView> subRunEventViews = forwardedSubRunEvents == null
+                ? List.of()
+                : forwardedSubRunEvents.stream()
+                        .map(item -> new SubRunLiveEventView(
+                                item.childSessionId(), item.childRunId(),
+                                item.eventType(), item.summary(), item.at()))
+                        .toList();
         int turnCount = stored.accounting().turnCount();
         return new RunSnapshotView(
                 stored.sessionId(),
@@ -347,7 +389,22 @@ final class DemoViewMapper {
                 childViews,
                 outcomeViews,
                 outputView,
-                notices);
+                notices,
+                guardrailViews,
+                subRunEventViews);
+    }
+
+    /** Maps a {@link ToolOutputSlice} into the frozen REST {@link ToolOutputSliceView}. */
+    static ToolOutputSliceView toolOutputSlice(ToolOutputSlice slice) {
+        return new ToolOutputSliceView(
+                slice.outputId(),
+                slice.content(),
+                slice.startLine(),
+                slice.endLine(),
+                slice.totalLines(),
+                slice.totalBytes(),
+                slice.truncated(),
+                slice.matchCount());
     }
 
     /** Maps run budget ceilings and actual accounting into {@link RunBudgetView}. */
@@ -420,6 +477,7 @@ final class DemoViewMapper {
         ApprovalPayloadView approval = null;
         InputPayloadView input = null;
         ChildWaitPayloadView childWait = null;
+        ExternalCallPayloadView externalCall = null;
         if (item.request() instanceof ApprovalRequest req) {
             Map<String, Object> summary = sanitizeMap(toMap(req.argumentSummary()));
             approval = new ApprovalPayloadView(
@@ -442,6 +500,13 @@ final class DemoViewMapper {
                     req.childRuns().stream().map(RunKey::runId).toList(),
                     req.requireAll(),
                     timeoutSeconds);
+        } else if (item.request() instanceof ExternalCallRequest req) {
+            Map<String, Object> args = sanitizeMap(toMap(req.arguments()));
+            externalCall = new ExternalCallPayloadView(
+                    req.toolCallId(),
+                    req.toolName(),
+                    args == null ? Map.of() : args,
+                    "EXTERNAL");
         }
         return new SuspensionItemView(
                 item.itemId(),
@@ -455,7 +520,8 @@ final class DemoViewMapper {
                 approval,
                 input,
                 childWait,
-                suspensionAnswerMap(item.answer()));
+                suspensionAnswerMap(item.answer()),
+                externalCall);
     }
 
     /** Maps a typed {@link SuspensionAnswer} to a flat JSON-friendly map. */
@@ -476,6 +542,24 @@ final class DemoViewMapper {
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("timedOut", wait.timedOut());
             map.put("outcomes", wait.outcomes().stream().map(DemoViewMapper::childOutcome).toList());
+            return map;
+        }
+        if (answer instanceof ExternalCallAnswer external) {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("isError", external.result().isError());
+            StringBuilder text = new StringBuilder();
+            for (var block : external.result().content()) {
+                if (block instanceof io.github.kongweiguang.ja.ai.model.TextContent tc) {
+                    if (!text.isEmpty()) {
+                        text.append('\n');
+                    }
+                    text.append(tc.text());
+                }
+            }
+            map.put("content", text.toString());
+            if (external.result().details() != null) {
+                map.put("details", toMap(external.result().details()));
+            }
             return map;
         }
         return null;

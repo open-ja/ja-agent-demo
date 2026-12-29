@@ -454,3 +454,97 @@ test('decodeWireEvent parses deliveryMode REPLAY/LIVE and defaults cleanly when 
   const absent = decodeWireEvent(wrapWire('run.suspended', { batchId: 'sb-1', turnIndex: 0 }));
   assert.equal(absent.event.deliveryMode, 'LIVE');
 });
+
+test('decodeWireEvent handles run.paused, guardrail.triggered, sub_run.event_forwarded, and EXTERNAL_CALL', () => {
+  const paused = decodeWireEvent(wrapWire('run.paused', { reason: 'user paused' }));
+  assert.equal(paused.eventName, 'run.paused');
+  assert.equal(paused.event.state, 'PAUSED');
+  assert.equal(paused.event.reason, 'user paused');
+
+  const guardrail = decodeWireEvent(wrapWire('guardrail.triggered', {
+    stage: 'INPUT',
+    guardrailName: 'pii_guard',
+    action: 'REDACT',
+    reason: 'detected API key',
+    excerpt: 'sk-***',
+    at: '2026-12-29T09:00:00Z',
+  }));
+  assert.equal(guardrail.eventName, 'guardrail.triggered');
+  assert.deepEqual(guardrail.event.guardrailNotice, {
+    stage: 'INPUT',
+    guardrailName: 'pii_guard',
+    action: 'REDACT',
+    reason: 'detected API key',
+    excerpt: 'sk-***',
+    at: '2026-12-29T09:00:00Z',
+  });
+
+  const subLive = decodeWireEvent(wrapWire('sub_run.event_forwarded', {
+    childSessionId: 'child-s1',
+    childRunId: 'child-r1',
+    eventType: 'tool.execution_end',
+    summary: 'query_orders ok (12 rows)',
+    at: '2026-12-29T09:01:00Z',
+  }));
+  assert.equal(subLive.eventName, 'sub_run.event_forwarded');
+  assert.deepEqual(subLive.event.subRunLiveEvent, {
+    childSessionId: 'child-s1',
+    childRunId: 'child-r1',
+    eventType: 'tool.execution_end',
+    summary: 'query_orders ok (12 rows)',
+    at: '2026-12-29T09:01:00Z',
+  });
+
+  // Wire shape (request) and REST shape (externalCall) both normalize cleanly.
+  const extSuspension = decodeWireEvent(wrapWire('suspension.opened', {
+    batch: {
+      batchId: 'sb-ext',
+      runKey: RUN_KEY,
+      revision: 1,
+      state: 'WAITING',
+      createdAt: '2026-12-29T09:02:00Z',
+      items: [
+        {
+          itemId: 'ext-wire',
+          ordinal: 0,
+          kind: 'EXTERNAL_CALL',
+          state: 'PENDING',
+          request: {
+            kind: 'EXTERNAL_CALL',
+            toolCallId: 'tc-ext-1',
+            toolName: 'browser_capture_context',
+            arguments: { includeViewport: true },
+            executionTarget: 'browser',
+          },
+        },
+        {
+          itemId: 'ext-rest',
+          callIndex: 1,
+          kind: 'EXTERNAL_CALL',
+          state: 'PENDING',
+          externalCall: {
+            toolCallId: 'tc-ext-2',
+            toolName: 'custom_client_tool',
+            arguments: { mode: 'fast' },
+            executionTarget: 'client',
+          },
+        },
+      ],
+    },
+  }));
+  assert.equal(extSuspension.event.suspension?.items.length, 2);
+  assert.equal(extSuspension.event.suspension?.items[0].kind, 'EXTERNAL_CALL');
+  assert.deepEqual(extSuspension.event.suspension?.items[0].externalCall, {
+    toolCallId: 'tc-ext-1',
+    toolName: 'browser_capture_context',
+    arguments: { includeViewport: true },
+    executionTarget: 'browser',
+  });
+  assert.equal(extSuspension.event.suspension?.items[1].kind, 'EXTERNAL_CALL');
+  assert.deepEqual(extSuspension.event.suspension?.items[1].externalCall, {
+    toolCallId: 'tc-ext-2',
+    toolName: 'custom_client_tool',
+    arguments: { mode: 'fast' },
+    executionTarget: 'client',
+  });
+});

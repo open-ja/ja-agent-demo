@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import {
+  Activity,
   Check,
   ChevronDown,
   CircleAlert,
@@ -8,13 +9,14 @@ import {
   GitBranch,
   Square,
 } from 'lucide-react';
-import type { ChildRun } from '../../types';
+import type { ChildRun, SubRunLiveEvent } from '../../types';
 import { isTerminalChildState } from '../../lib/childRuns.ts';
 import { cn, copyText } from '../../lib/utils';
 import { Button } from '../ui/Button';
 
 interface ChildRunCardProps {
   child: ChildRun;
+  liveEvents?: SubRunLiveEvent[];
   onOpenSession?: (childSessionId: string) => void;
   onOpenChildSession?: (child: ChildRun) => void;
   onCancel?: (childRunId: string) => Promise<boolean> | void;
@@ -73,12 +75,14 @@ function formatDuration(millis: number): string {
 }
 
 /** Collapsible child-run card with live status, result summary and independent-session actions. */
-export function ChildRunCard({ child, onOpenSession, onOpenChildSession, onCancel, defaultExpanded = false, className }: ChildRunCardProps) {
+export function ChildRunCard({ child, liveEvents = [], onOpenSession, onOpenChildSession, onCancel, defaultExpanded = false, className }: ChildRunCardProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const [traceOpen, setTraceOpen] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const [cancelling, setCancelling] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const bodyId = useId();
+  const traceId = useId();
 
   useEffect(() => () => {
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -198,6 +202,42 @@ export function ChildRunCard({ child, onOpenSession, onOpenChildSession, onCance
                   : '暂无结果摘要，可打开独立会话查看完整过程。'}
             </p>
           ) : null}
+          {liveEvents.length > 0 && (
+            <div className="overflow-hidden rounded-lg border border-line/70 bg-surface">
+              <button
+                type="button"
+                aria-expanded={traceOpen}
+                aria-controls={traceId}
+                onClick={() => setTraceOpen((current) => !current)}
+                className="flex w-full items-center gap-1.5 px-2.5 py-2 text-left text-[11px] font-medium text-muted transition-colors hover:bg-subtle/60 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+              >
+                <Activity className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">实时轨迹 ({liveEvents.length})</span>
+                <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 text-faint transition-transform', !traceOpen && '-rotate-90')} aria-hidden="true" />
+              </button>
+              {traceOpen && (
+                <ul id={traceId} className="max-h-48 space-y-1 overflow-y-auto border-t border-line/60 px-2.5 py-2">
+                  {liveEvents.map((ev, idx) => {
+                    const time = (() => {
+                      const d = new Date(ev.at);
+                      return Number.isFinite(d.getTime())
+                        ? d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+                        : '';
+                    })();
+                    return (
+                      <li key={`${ev.childRunId}-${ev.eventType}-${ev.at}-${idx}`} className="flex min-w-0 items-start gap-2 text-[11px] leading-4">
+                        {time && <span className="shrink-0 font-mono text-[10px] tabular-nums text-faint">{time}</span>}
+                        <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9px] font-medium text-accent">
+                          {ev.eventType}
+                        </span>
+                        <span className="min-w-0 flex-1 break-words text-muted">{ev.summary}</span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span
               className="inline-flex min-w-0 items-center gap-1.5 rounded-md border border-line/70 bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-4 text-faint"

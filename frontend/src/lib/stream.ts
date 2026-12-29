@@ -110,6 +110,54 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     return budget ? { ...state, budget } : state;
   }
 
+  if (normalizedName === 'run.paused') {
+    return { ...state, phase: 'PAUSED' };
+  }
+
+  if (normalizedName === 'guardrail.triggered') {
+    const existing = state.guardrailNotices ?? [];
+    const notice = event.guardrailNotice ?? {
+      stage: typeof event.stage === 'string' && event.stage.trim() ? event.stage.trim() : 'INPUT',
+      guardrailName: typeof event.guardrailName === 'string' && event.guardrailName.trim()
+        ? event.guardrailName.trim()
+        : 'guardrail',
+      action: typeof event.action === 'string' && event.action.trim() ? event.action.trim() : 'WARN',
+      reason: typeof event.reason === 'string' ? event.reason : '',
+      excerpt: typeof event.excerpt === 'string' ? event.excerpt : null,
+      at: typeof event.at === 'string' && event.at ? event.at : (event.timestamp ?? new Date().toISOString()),
+    };
+    const duplicate = existing.some((item) =>
+      item.stage === notice.stage
+      && item.guardrailName === notice.guardrailName
+      && item.action === notice.action
+      && item.reason === notice.reason
+      && (item.excerpt ?? null) === (notice.excerpt ?? null)
+      && item.at === notice.at);
+    return duplicate ? state : { ...state, guardrailNotices: [...existing, notice] };
+  }
+
+  if (normalizedName === 'sub_run.event_forwarded') {
+    const existing = state.forwardedSubRunEvents ?? [];
+    const liveEvent = event.subRunLiveEvent ?? {
+      childSessionId: typeof event.childSessionId === 'string' ? event.childSessionId : '',
+      childRunId: typeof event.childRunId === 'string' ? event.childRunId : '',
+      eventType: typeof event.eventType === 'string' && event.eventType.trim() ? event.eventType.trim() : 'event',
+      summary: typeof event.summary === 'string' ? event.summary : '',
+      at: typeof event.at === 'string' && event.at ? event.at : (event.timestamp ?? new Date().toISOString()),
+    };
+    if (!liveEvent.childRunId && !liveEvent.childSessionId && !liveEvent.summary) return state;
+    const duplicate = existing.some((item) =>
+      item.childSessionId === liveEvent.childSessionId
+      && item.childRunId === liveEvent.childRunId
+      && item.eventType === liveEvent.eventType
+      && item.summary === liveEvent.summary
+      && item.at === liveEvent.at);
+    if (duplicate) return state;
+    const appended = [...existing, liveEvent];
+    const capped = appended.length > 100 ? appended.slice(appended.length - 100) : appended;
+    return { ...state, forwardedSubRunEvents: capped };
+  }
+
   if (normalizedName.startsWith('loop_guard.')) {
     const existing = state.loopGuardNotices ?? [];
     const notice = event.notice ?? {
@@ -280,6 +328,26 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
             callIndex: item.callIndex,
           }, sequence);
         }
+      } else if (item.kind === 'EXTERNAL_CALL' && item.externalCall) {
+        const isOpen = item.state === 'PENDING' || item.state === 'WAITING';
+        const isErrorAnswer = item.answer?.isError === true || item.answer?.externalIsError === true;
+        const toolStatus: ToolCallStatus = isOpen
+          ? 'awaiting_input'
+          : item.state === 'ANSWERED'
+            ? (isErrorAnswer ? 'error' : 'success')
+            : item.state === 'EXPIRED'
+              ? 'expired'
+              : 'denied';
+        next = upsertTool(next, {
+          id: item.externalCall.toolCallId || `ext-${item.itemId}`,
+          name: item.externalCall.toolName,
+          arguments: item.externalCall.arguments,
+          status: toolStatus,
+          progress: isOpen ? '等待客户端工具执行并回传…' : undefined,
+          intentId: item.intentId ?? undefined,
+          batchId: effectiveBatch?.batchId ?? event.batchId,
+          callIndex: item.callIndex,
+        }, sequence);
       }
     }
     return next;
@@ -525,6 +593,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
     });
     return {
       ...withRunningTools,
+      phase: 'RUNNING',
       suspended: false,
       pendingApproval: null,
       suspension: null,

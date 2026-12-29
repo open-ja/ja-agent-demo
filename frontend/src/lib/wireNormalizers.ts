@@ -5,6 +5,7 @@ import { normalizeDualCursor } from './dualCursor.ts';
 const VALID_RUN_STATES: ReadonlySet<string> = new Set([
   'ACCEPTED',
   'RUNNING',
+  'PAUSED',
   'SUSPENDED',
   'CANCEL_REQUESTED',
   'OUTCOME_UNKNOWN',
@@ -141,6 +142,8 @@ export function normalizeRunSnapshot(snapshot: RunSnapshot): RunSnapshot {
     output: snapshot.output ?? null,
     budget: snapshot.budget ?? null,
     contextUsage: snapshot.contextUsage ?? null,
+    guardrailNotices: Array.isArray(snapshot.guardrailNotices) ? snapshot.guardrailNotices : [],
+    forwardedSubRunEvents: Array.isArray(snapshot.forwardedSubRunEvents) ? snapshot.forwardedSubRunEvents : [],
   };
 }
 

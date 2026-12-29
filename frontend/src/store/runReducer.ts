@@ -1,9 +1,11 @@
 import type {
   AgentStreamEvent,
+  GuardrailNotice,
   LoopGuardNotice,
   RunBudgetView,
   RunSnapshot,
   SessionContextUsage,
+  SubRunLiveEvent,
   SuspensionBatch,
   UnknownOutcome,
 } from '../types.ts';
@@ -53,6 +55,77 @@ function extractLoopGuardNotice(event: AgentStreamEvent, fallbackTurn: number): 
     kind,
     reason,
     action,
+    at: typeof event.at === 'string' && event.at ? event.at : (event.timestamp ?? new Date().toISOString()),
+  };
+}
+
+const MAX_SUB_RUN_LIVE_EVENTS = 100;
+
+function isSameGuardrailNotice(a: GuardrailNotice, b: GuardrailNotice): boolean {
+  return a.stage === b.stage
+    && a.guardrailName === b.guardrailName
+    && a.action === b.action
+    && a.reason === b.reason
+    && (a.excerpt ?? null) === (b.excerpt ?? null)
+    && a.at === b.at;
+}
+
+function extractGuardrailNotice(event: AgentStreamEvent): GuardrailNotice | null {
+  if (event.guardrailNotice && typeof event.guardrailNotice === 'object') {
+    const notice = event.guardrailNotice;
+    return {
+      stage: typeof notice.stage === 'string' && notice.stage.trim() ? notice.stage.trim() : 'INPUT',
+      guardrailName: typeof notice.guardrailName === 'string' && notice.guardrailName.trim()
+        ? notice.guardrailName.trim()
+        : 'guardrail',
+      action: typeof notice.action === 'string' && notice.action.trim() ? notice.action.trim() : 'WARN',
+      reason: typeof notice.reason === 'string' ? notice.reason : '',
+      excerpt: typeof notice.excerpt === 'string' ? notice.excerpt : null,
+      at: typeof notice.at === 'string' && notice.at ? notice.at : (event.timestamp ?? new Date().toISOString()),
+    };
+  }
+  const guardrailName = typeof event.guardrailName === 'string' ? event.guardrailName.trim() : '';
+  const reason = typeof event.reason === 'string' ? event.reason.trim() : '';
+  if (!guardrailName && !reason) return null;
+  return {
+    stage: typeof event.stage === 'string' && event.stage.trim() ? event.stage.trim() : 'INPUT',
+    guardrailName: guardrailName || 'guardrail',
+    action: typeof event.action === 'string' && event.action.trim() ? event.action.trim() : 'WARN',
+    reason: typeof event.reason === 'string' ? event.reason : '',
+    excerpt: typeof event.excerpt === 'string' ? event.excerpt : null,
+    at: typeof event.at === 'string' && event.at ? event.at : (event.timestamp ?? new Date().toISOString()),
+  };
+}
+
+function isSameSubRunLiveEvent(a: SubRunLiveEvent, b: SubRunLiveEvent): boolean {
+  return a.childSessionId === b.childSessionId
+    && a.childRunId === b.childRunId
+    && a.eventType === b.eventType
+    && a.summary === b.summary
+    && a.at === b.at;
+}
+
+function extractSubRunLiveEvent(event: AgentStreamEvent): SubRunLiveEvent | null {
+  if (event.subRunLiveEvent && typeof event.subRunLiveEvent === 'object') {
+    const live = event.subRunLiveEvent;
+    if (!live.childRunId && !live.childSessionId && !live.summary) return null;
+    return {
+      childSessionId: typeof live.childSessionId === 'string' ? live.childSessionId : '',
+      childRunId: typeof live.childRunId === 'string' ? live.childRunId : '',
+      eventType: typeof live.eventType === 'string' && live.eventType.trim() ? live.eventType.trim() : 'event',
+      summary: typeof live.summary === 'string' ? live.summary : '',
+      at: typeof live.at === 'string' && live.at ? live.at : (event.timestamp ?? new Date().toISOString()),
+    };
+  }
+  const childRunId = typeof event.childRunId === 'string' ? event.childRunId.trim() : '';
+  const childSessionId = typeof event.childSessionId === 'string' ? event.childSessionId.trim() : '';
+  const summary = typeof event.summary === 'string' ? event.summary : '';
+  if (!childRunId && !childSessionId && !summary) return null;
+  return {
+    childSessionId,
+    childRunId,
+    eventType: typeof event.eventType === 'string' && event.eventType.trim() ? event.eventType.trim() : 'event',
+    summary,
     at: typeof event.at === 'string' && event.at ? event.at : (event.timestamp ?? new Date().toISOString()),
   };
 }
@@ -161,6 +234,8 @@ export function createAcceptedRunSnapshot(input: {
     unknownOutcomes: [],
     output: null,
     loopGuardNotices: [],
+    guardrailNotices: [],
+    forwardedSubRunEvents: [],
     isSynthetic: true,
   };
 }
@@ -219,7 +294,14 @@ export function reduceRunEvent(
   };
 
   // Late REPLAY frames must never regress an already-terminal run back into active/waiting states.
-  if (isReplay && isCurrentTerminal && type !== 'budget.updated' && !type.startsWith('loop_guard.')) {
+  if (
+    isReplay
+    && isCurrentTerminal
+    && type !== 'budget.updated'
+    && !type.startsWith('loop_guard.')
+    && type !== 'guardrail.triggered'
+    && type !== 'sub_run.event_forwarded'
+  ) {
     return next;
   }
 
@@ -254,6 +336,14 @@ export function reduceRunEvent(
       suspension: shouldApplySuspension(next.suspension, incomingSuspension)
         ? (incomingSuspension ?? next.suspension)
         : next.suspension,
+    };
+  }
+  if (type === 'run.paused') {
+    if (currentStateUpper === 'CANCEL_REQUESTED') return next;
+    return {
+      ...next,
+      state: 'PAUSED',
+      phase: 'PAUSED',
     };
   }
   if (type === 'run.resumed') {
@@ -499,6 +589,28 @@ export function reduceRunEvent(
     const exists = next.loopGuardNotices.some((item) => isSameNotice(item, notice));
     if (exists) return next;
     return { ...next, loopGuardNotices: [...next.loopGuardNotices, notice] };
+  }
+
+  // guardrail.triggered event
+  if (type === 'guardrail.triggered') {
+    const notice = extractGuardrailNotice(event);
+    if (!notice) return next;
+    const existing = next.guardrailNotices ?? [];
+    if (existing.some((item) => isSameGuardrailNotice(item, notice))) return next;
+    return { ...next, guardrailNotices: [...existing, notice] };
+  }
+
+  // sub_run.event_forwarded event (capped at 100 entries per run)
+  if (type === 'sub_run.event_forwarded') {
+    const liveEvent = extractSubRunLiveEvent(event);
+    if (!liveEvent) return next;
+    const existing = next.forwardedSubRunEvents ?? [];
+    if (existing.some((item) => isSameSubRunLiveEvent(item, liveEvent))) return next;
+    const appended = [...existing, liveEvent];
+    const capped = appended.length > MAX_SUB_RUN_LIVE_EVENTS
+      ? appended.slice(appended.length - MAX_SUB_RUN_LIVE_EVENTS)
+      : appended;
+    return { ...next, forwardedSubRunEvents: capped };
   }
 
   // context.* events

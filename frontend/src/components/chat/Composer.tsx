@@ -9,6 +9,8 @@ import {
   LoaderCircle,
   Navigation,
   Paperclip,
+  Pause,
+  Play,
   Square,
   X,
 } from 'lucide-react';
@@ -54,6 +56,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   const {
     config,
     isRunning,
+    isPaused,
     activeRunId,
     suspendedRunId,
     isWaitingApproval,
@@ -64,6 +67,8 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     connection,
     streamError,
     abortRun,
+    pauseRun,
+    resumeRun,
     compactSession,
     selectedSessionId,
     draftText,
@@ -92,6 +97,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   const setText = setDraftText;
   const [mode, setMode] = useState<ComposerMode>(() => storageGet('ja-studio-composer-mode') === 'follow-up' ? 'follow-up' : 'steer');
   const [stopping, setStopping] = useState(false);
+  const [pausing, setPausing] = useState(false);
   const [previewItem, setPreviewItem] = useState<DraftAttachment | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -159,7 +165,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     const staged = attachments.attachments;
     const hasUnsupported = !isRunning && unsupportedStaged.length > 0;
     const canSubmit = isRunning ? trimmed.length > 0 : (trimmed.length > 0 || staged.length > 0) && !hasUnsupported;
-    if (!canSubmit || submitting || stopping || isWaitingApproval || isCancelRequested || isCompacting) return;
+    if (!canSubmit || submitting || stopping || isPaused || isWaitingApproval || isCancelRequested || isCompacting) return;
 
     // Steer/follow-up endpoints are text-only; new runs always carry explicit 3-way outputMode.
     const sendStrategy = effectiveOutputMode === 'CONTRACT'
@@ -186,6 +192,17 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
       // while the request was in flight. No duplicate setText('')/cleanup here.
       setPreviewItem(null);
       requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+  }
+
+  async function handlePauseToggle(): Promise<void> {
+    if (pausing) return;
+    setPausing(true);
+    try {
+      if (interactionState.canResume) await resumeRun();
+      else if (interactionState.canPause) await pauseRun();
+    } finally {
+      setPausing(false);
     }
   }
 
@@ -269,13 +286,14 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   }
 
   const isCompactDraft = isCompactSlashPrefix(text);
-  const compactBlocked = isRunning || isWaitingApproval || isCancelRequested || isCompacting || !selectedSessionId || messages.length === 0;
-  const attachDisabled = isRunning || isWaitingApproval || isCancelRequested || isCompacting || submitting || stopping;
+  const compactBlocked = isRunning || isPaused || isWaitingApproval || isCancelRequested || isCompacting || !selectedSessionId || messages.length === 0;
+  const attachDisabled = isRunning || isPaused || isWaitingApproval || isCancelRequested || isCompacting || submitting || stopping;
   const pickerDisabled = attachDisabled || !attachmentPolicy.supportsAttachments;
   const hasUnsupportedStaged = !isRunning && unsupportedStaged.length > 0;
   const submitDisabled = isCompactDraft
-    ? stopping || isCompacting || isCancelRequested
+    ? stopping || isPaused || isCompacting || isCancelRequested
     : stopping
+      || isPaused
       || isWaitingApproval
       || isCancelRequested
       || isCompacting
@@ -315,20 +333,36 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                 )}
               </span>
             </div>
-            {interactionState.canCancel && (
-              <Button
-                type="button"
-                variant="danger"
-                size="sm"
-                className="h-7 px-2.5 text-[11px]"
-                onClick={() => void handleAbort()}
-                loading={stopping}
-                disabled={stopping}
-                title="终止本次运行（不会保留当前等待状态）"
-              >
-                取消本次运行
-              </Button>
-            )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {interactionState.canResume && (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  className="h-7 px-2.5 text-[11px]"
+                  onClick={() => void handlePauseToggle()}
+                  loading={pausing}
+                  disabled={pausing}
+                >
+                  {!pausing && <Play className="h-3 w-3" aria-hidden="true" />}
+                  继续
+                </Button>
+              )}
+              {interactionState.canCancel && (
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  className="h-7 px-2.5 text-[11px]"
+                  onClick={() => void handleAbort()}
+                  loading={stopping}
+                  disabled={stopping}
+                  title="终止本次运行（不会保留当前等待状态）"
+                >
+                  取消本次运行
+                </Button>
+              )}
+            </div>
           </div>
         )}
         {correctionStatus != null && (
@@ -449,7 +483,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
             }}
             rows={1}
             aria-label="消息内容"
-            placeholder={isWaitingApproval || isCancelRequested
+            placeholder={isWaitingApproval || isCancelRequested || isPaused
               ? interactionState.composerPlaceholder
               : isRunning
                 ? mode === 'steer' ? '输入即时引导，当前工具轮结束后注入…' : '输入后续任务，当前回复结束后执行…'
@@ -477,7 +511,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
               >
                 <Paperclip className="h-4 w-4" />
               </IconButton>
-              {!isRunning && !isWaitingApproval && profiles.length > 0 && (
+              {!isRunning && !isPaused && !isWaitingApproval && profiles.length > 0 && (
                 <ProfilePicker
                   profiles={profiles}
                   selectedId={selectedProfileId}
@@ -485,7 +519,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                   disabled={submitting}
                 />
               )}
-              {!isRunning && !isWaitingApproval && (
+              {!isRunning && !isPaused && !isWaitingApproval && (
                 <OutputContractPicker
                   contracts={outputContracts}
                   selectedId={selectedOutputContractId}
@@ -496,7 +530,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                   onOutputModeChange={handleOutputModeChange}
                 />
               )}
-              {!isRunning && !isWaitingApproval && config?.mode === 'demo' && (
+              {!isRunning && !isPaused && !isWaitingApproval && config?.mode === 'demo' && (
                 <button
                   type="button"
                   aria-pressed={drillOutcomeUnknown}
@@ -529,6 +563,20 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
                 <ContextBudgetMeter />
               </div>
               <div className="flex shrink-0 items-center gap-2">
+              {isRunning && interactionState.canPause && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="h-9 px-2.5 sm:hidden"
+                  onClick={() => void handlePauseToggle()}
+                  loading={pausing}
+                  disabled={pausing}
+                  aria-label="暂停运行"
+                >
+                  {!pausing && <Pause className="h-3.5 w-3.5" aria-hidden="true" />}
+                </Button>
+              )}
               {isRunning && (
                 <Button
                   type="button"

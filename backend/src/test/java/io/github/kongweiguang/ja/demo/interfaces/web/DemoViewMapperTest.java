@@ -541,24 +541,21 @@ class DemoViewMapperTest {
 
     private static StoredRun sampleStoredRun(JsonObject resultJson, String contractId, Instant now) {
         SessionKey sessionKey = SessionKey.of("session-1");
-        RunProfileSnapshot profile = new RunProfileSnapshot(
-                "order-assistant",
+        RunProfileSnapshot profile = RunProfileSnapshot.fromProfile(
+                RunProfile.builder("order-assistant", ModelRef.mock("demo-model"))
+                        .allowedTools(Set.of("query_order"))
+                        .mcpServerIds(Set.of())
+                        .defaultBudget(RunBudget.unlimited())
+                        .toolExecutionPolicy(ToolExecutionPolicy.defaults())
+                        .loopGuardPolicy(LoopGuardPolicy.defaults())
+                        .cachePolicy(PromptCachePolicy.off())
+                        .thinkingLevel(ThinkingLevel.MEDIUM)
+                        .subRunPolicy(SubRunPolicy.disabled())
+                        .defaultOutputContractId(contractId)
+                        .build(),
                 "v1",
                 "fp-1",
-                sessionKey,
-                ModelRef.mock("demo-model"),
-                List.of(ModelRef.mock("demo-model")),
-                Set.of("query_order"),
-                Set.of(),
-                RunBudget.unlimited(),
-                ToolExecutionPolicy.defaults(),
-                LoopGuardPolicy.defaults(),
-                PromptCachePolicy.off(),
-                ThinkingLevel.MEDIUM,
-                SubRunPolicy.disabled(),
-                contractId,
-                null,
-                null);
+                sessionKey);
         return new StoredRun(
                 RunKey.of(sessionKey, "run-1"),
                 RunState.COMPLETED,

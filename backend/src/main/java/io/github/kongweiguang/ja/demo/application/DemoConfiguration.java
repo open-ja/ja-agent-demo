@@ -9,9 +9,11 @@ import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
+import io.github.kongweiguang.ja.agent.session.attachment.AttachmentBlobStore;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.ToolOutputStore;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
@@ -23,22 +25,28 @@ import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
-import io.github.kongweiguang.ja.agent.mcp.McpExtension;
-import io.github.kongweiguang.ja.agent.mcp.McpServerConfig;
-import io.github.kongweiguang.ja.agent.skills.SkillCatalog;
-import io.github.kongweiguang.ja.agent.skills.SkillsExtension;
-import io.github.kongweiguang.ja.agent.skills.source.ClasspathSkillSource;
-import io.github.kongweiguang.ja.agent.spring.actuator.JaAgentHealthIndicator;
-import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
-import io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentSchema;
-import io.github.kongweiguang.ja.agent.store.jdbc.JdbcAgentStore;
+import io.github.kongweiguang.ja.mcp.McpExtension;
+import io.github.kongweiguang.ja.mcp.McpServerConfig;
+import io.github.kongweiguang.ja.skills.SkillCatalog;
+import io.github.kongweiguang.ja.skills.SkillsExtension;
+import io.github.kongweiguang.ja.skills.source.ClasspathSkillSource;
+import io.github.kongweiguang.ja.spring.actuator.JaHealthIndicator;
+import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
+import io.github.kongweiguang.ja.spring.properties.JaProperties;
+import io.github.kongweiguang.ja.spring.properties.JaStorageProperties;
+import io.github.kongweiguang.ja.store.jdbc.JdbcAgentSchema;
+import io.github.kongweiguang.ja.store.jdbc.JdbcAgentStore;
+import io.github.kongweiguang.ja.store.local.LocalFileAttachmentBlobStore;
+import io.github.kongweiguang.ja.store.local.LocalFileToolOutputStore;
+import java.nio.file.Path;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
@@ -46,23 +54,41 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
 /**
- * Clean-slate Ja 1.0 composition root for JDBC 11-table persistence ({@code ja_schema_version}
- * plus 10 store tables), shared live event delivery, Skills, optional MCP, and hot-swappable
+ * Clean-slate Ja 1.0 composition root for JDBC persistence with filesystem-backed attachment blobs
+ * and offloaded tool outputs, shared live event delivery, Skills, optional MCP, and hot-swappable
  * runtime generations.
  *
  * @author kongweiguang
  */
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties(DemoProperties.class)
+@EnableConfigurationProperties({DemoProperties.class, JaStorageProperties.class})
 public class DemoConfiguration {
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoConfiguration.class);
     private static final List<String> SKILL_NAMES = List.of("incident-triage", "java-backend-review");
 
-    /** Installs the idempotent Ja 1.0 11-table schema and provides the unified {@link AgentStore}. */
+    /** Stores attachment binaries durably on disk alongside the JDBC metadata tables. */
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean(AttachmentBlobStore.class)
+    public AttachmentBlobStore localAttachmentBlobStore(JaStorageProperties storageProperties) {
+        Path blobsDir = Path.of(storageProperties.getLocal().getDir()).resolve("blobs");
+        return new LocalFileAttachmentBlobStore(blobsDir);
+    }
+
+    /** Stores offloaded large tool outputs durably on disk partitioned by {@code SessionKey}. */
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean(ToolOutputStore.class)
+    public ToolOutputStore localToolOutputStore(JaStorageProperties storageProperties) {
+        Path toolOutputsDir = Path.of(storageProperties.getLocal().getDir()).resolve("tool-outputs");
+        return new LocalFileToolOutputStore(toolOutputsDir);
+    }
+
+    /** Installs the idempotent Ja schema and provides the unified {@link AgentStore} with disk blobs. */
     @Bean
-    public JdbcAgentStore jdbcAgentStore(DataSource dataSource) {
+    public JdbcAgentStore jdbcAgentStore(
+            DataSource dataSource, AttachmentBlobStore attachmentBlobStore) {
         JdbcAgentSchema.install(dataSource);
-        return new JdbcAgentStore(dataSource);
+        return new JdbcAgentStore(
+                dataSource, new JacksonJsonCodec(), Clock.systemUTC(), attachmentBlobStore);
     }
 
     /** Shared transient live channel preserved across configuration hot swaps. */
@@ -87,8 +113,8 @@ public class DemoConfiguration {
             AgentStore agentStore,
             LiveEventChannel liveEventChannel,
             AgentEventWireCodec wireCodec,
-            JaAgentProperties properties) {
-        JaAgentProperties.SseProperties sse = properties.getSse();
+            JaProperties properties) {
+        JaProperties.SseProperties sse = properties.getSse();
         EventDeliveryOptions options = new EventDeliveryOptions(
                 sse.getBufferSize(),
                 EventDeliveryOptions.DEFAULT_REPLAY_PAGE_SIZE,
@@ -160,7 +186,7 @@ public class DemoConfiguration {
             RetryPolicy retryPolicy,
             ObjectProvider<ModelProvider> modelProviders,
             DemoCredentialResolver credentialResolver,
-            JaAgentProperties properties,
+            JaProperties properties,
             DemoProperties demoProperties,
             JaToolBeanScanner toolScanner,
             ConfigurableApplicationContext applicationContext,
@@ -175,7 +201,8 @@ public class DemoConfiguration {
             DemoRefundLedger refundLedger,
             AuditMiddleware auditMiddleware,
             ObjectProvider<OperationalMetrics> operationalMetrics,
-            ObjectProvider<ExecutionTraceBridge> traceBridge) {
+            ObjectProvider<ExecutionTraceBridge> traceBridge,
+            ObjectProvider<ToolOutputStore> toolOutputStore) {
         return new DemoRuntimeManager(
                 agentStore,
                 liveEventChannel,
@@ -199,7 +226,8 @@ public class DemoConfiguration {
                 refundLedger,
                 auditMiddleware,
                 operationalMetrics,
-                traceBridge);
+                traceBridge,
+                toolOutputStore.getIfAvailable());
     }
 
     /** Exposes the startup generation without letting the Starter build a competing runtime. */
@@ -213,11 +241,11 @@ public class DemoConfiguration {
      * after configuration swaps close the startup generation.
      */
     @Bean
-    public JaAgentHealthIndicator jaAgentHealthIndicator(
+    public JaHealthIndicator jaHealthIndicator(
             DemoRuntimeManager manager, DataSource dataSource) {
-        return new JaAgentHealthIndicator(
+        return new JaHealthIndicator(
                 manager::currentRuntime,
-                JaAgentProperties.StoreType.JDBC.name(),
+                JaProperties.StoreType.JDBC.name(),
                 manager.currentRuntime().autoRecovery(),
                 dataSource);
     }

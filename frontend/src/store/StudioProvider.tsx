@@ -20,6 +20,7 @@ import type {
   ComposerMode,
   ConfigTestResult,
   ConnectionState,
+  GuardrailNotice,
   LoopGuardNotice,
   OpenedChildSession,
   OutcomeDispositionRequest,
@@ -33,9 +34,11 @@ import type {
   SessionDetail,
   SessionSummary,
   SessionTree,
+  SubRunLiveEvent,
   SuspensionBatch,
   SuspensionSubmitRequest,
   TerminalFailure,
+  ToolOutputSlice,
   UnknownOutcome,
   WaitChildrenResponse,
 } from '../types';
@@ -101,6 +104,8 @@ export interface StudioContextValue {
   suspension: SuspensionBatch | null;
   unknownOutcomes: UnknownOutcome[];
   loopGuardNotices: LoopGuardNotice[];
+  guardrailNotices: GuardrailNotice[];
+  forwardedSubRunEvents: SubRunLiveEvent[];
   streamGap: boolean;
   /** True when SSE retry/gap recovery exhausted while the backend run may still be active. */
   transportExhausted: boolean;
@@ -116,6 +121,7 @@ export interface StudioContextValue {
   openChildSession: (info: OpenedChildSession) => void;
   returnToParentSession: () => void;
   isRunning: boolean;
+  isPaused: boolean;
   isWaitingApproval: boolean;
   interactionState: RunInteractionState;
   pendingApproval: ApprovalBatch | null;
@@ -162,6 +168,12 @@ export interface StudioContextValue {
   cancelChild: (childRunId: string) => Promise<boolean>;
   refreshChildren: (sessionId?: string, parentRunId?: string) => Promise<void>;
   abortRun: () => Promise<void>;
+  pauseRun: (reason?: string) => Promise<boolean>;
+  resumeRun: (reason?: string) => Promise<boolean>;
+  loadToolOutput: (
+    outputId: string,
+    options?: { startLine?: number; maxLines?: number; query?: string },
+  ) => Promise<ToolOutputSlice>;
   branchTo: (targetEntryId: string) => Promise<boolean>;
   compactSession: (customInstructions?: string) => Promise<CompactOutcome>;
   refreshConfig: () => Promise<void>;
@@ -351,6 +363,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const loopGuardNotices = snapshotMatchesDisplayed
     ? (runSnapshot!.loopGuardNotices ?? [])
     : (liveStream?.loopGuardNotices ?? []);
+  const guardrailNotices = snapshotMatchesDisplayed
+    ? (runSnapshot!.guardrailNotices ?? liveStream?.guardrailNotices ?? [])
+    : (liveStream?.guardrailNotices ?? []);
+  const forwardedSubRunEvents = snapshotMatchesDisplayed
+    ? (runSnapshot!.forwardedSubRunEvents ?? liveStream?.forwardedSubRunEvents ?? [])
+    : (liveStream?.forwardedSubRunEvents ?? []);
   const effectiveRunState = snapshotMatchesDisplayed
     ? (runSnapshot!.state ?? detail?.runState ?? selectedSession?.runState ?? null)
     : (detail?.runState ?? selectedSession?.runState ?? null);
@@ -501,6 +519,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     suspension,
     unknownOutcomes,
     loopGuardNotices,
+    guardrailNotices,
+    forwardedSubRunEvents,
     streamGap: Boolean(liveStream?.streamGap),
     transportExhausted: Boolean(liveStream?.transportExhausted),
     pendingAdmissionRecovery: admission.pendingAdmissionRecovery,
@@ -511,7 +531,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     openedChildSession: catalog.openedChildSession,
     openChildSession: catalog.openChildSession,
     returnToParentSession: catalog.returnToParentSession,
-    isRunning: Boolean(activeRunId),
+    isRunning: Boolean(activeRunId) && interactionState.kind !== 'paused',
+    isPaused: interactionState.kind === 'paused',
     isWaitingApproval: interactionState.isBlocked,
     interactionState,
     pendingApproval,
@@ -564,6 +585,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     cancelChild: childRuns.cancelChild,
     refreshChildren: childRuns.refreshChildren,
     abortRun: runActions.abortRun,
+    pauseRun: runActions.pauseRun,
+    resumeRun: runActions.resumeRun,
+    loadToolOutput: async (outputId, options) => {
+      const sessionId = selectedSessionIdRef.current;
+      if (!sessionId) throw new Error('未选择会话');
+      return api.getToolOutput(sessionId, outputId, options);
+    },
     branchTo: catalog.branchTo,
     compactSession: catalog.compactSession,
   };

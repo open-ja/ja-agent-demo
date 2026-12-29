@@ -18,6 +18,7 @@ import type {
 export type RunInteractionKind =
   | 'idle'
   | 'running'
+  | 'paused'
   | 'cancel_requested'
   | 'awaiting_input'
   | 'awaiting_approval'
@@ -37,6 +38,10 @@ export interface RunInteractionState {
   blocksComposer: boolean;
   /** True when the user can abort/cancel the run. */
   canCancel: boolean;
+  /** True when the user can cooperatively pause an active run. */
+  canPause: boolean;
+  /** True when the user can resume a paused run. */
+  canResume: boolean;
   /** Concise status pill text shown in the ChatWorkspace header. */
   headerLabel: string;
   /** Descriptive tooltip / aria label for the header status pill. */
@@ -72,6 +77,7 @@ export interface DeriveRunInteractionInput {
 const SUBSCRIBABLE_RUN_STATES = new Set([
   'ACCEPTED',
   'RUNNING',
+  'PAUSED',
   'RESUME_REQUESTED',
   'CANCEL_REQUESTED',
 ]);
@@ -94,6 +100,7 @@ function normalizeKind(kind: SuspensionItemKind | string): SuspensionItemKind {
   const upper = String(kind ?? '').trim().toUpperCase();
   if (upper === 'USER_INPUT' || upper === 'INPUT') return 'INPUT';
   if (upper === 'CHILD_WAIT') return 'CHILD_WAIT';
+  if (upper === 'EXTERNAL_CALL') return 'EXTERNAL_CALL';
   return 'APPROVAL';
 }
 
@@ -112,8 +119,13 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
   const hasPendingOutcomeWarning = outcomes.length > 0 && runState !== 'OUTCOME_UNKNOWN';
   const pendingOutcomeCount = hasPendingOutcomeWarning ? outcomes.length : 0;
 
-  const withOutcomeWarning = (state: Omit<RunInteractionState, 'hasPendingOutcomeWarning' | 'pendingOutcomeCount'>): RunInteractionState => ({
+  const withOutcomeWarning = (
+    state: Omit<RunInteractionState, 'hasPendingOutcomeWarning' | 'pendingOutcomeCount' | 'canPause' | 'canResume'>
+      & Partial<Pick<RunInteractionState, 'canPause' | 'canResume'>>,
+  ): RunInteractionState => ({
     ...state,
+    canPause: state.canPause ?? false,
+    canResume: state.canResume ?? false,
     hasPendingOutcomeWarning,
     pendingOutcomeCount,
   });
@@ -128,6 +140,8 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       // Backend DefaultAgentRun.abort() rejects OUTCOME_UNKNOWN; operators reconcile or terminate
       // via OutcomeRecoveryDrawer (TERMINATE_RUN).
       canCancel: false,
+      canPause: false,
+      canResume: false,
       headerLabel: count > 1 ? `需要核对执行结果 · ${count}` : '需要核对执行结果',
       headerTitle: count > 0
         ? `有 ${count} 项工具执行结果未知，请先人工核对账本凭证`
@@ -202,6 +216,22 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       });
     }
 
+    if (onlyKind === 'EXTERNAL_CALL') {
+      return withOutcomeWarning({
+        kind: 'awaiting_input',
+        isBlocked: true,
+        blocksComposer: true,
+        canCancel: true,
+        headerLabel: count > 1 ? `等待客户端工具 · ${count}` : '等待客户端工具',
+        headerTitle: count > 1 ? `有 ${count} 项客户端工具调用等待执行并回传` : '等待在浏览器中执行客户端工具并回传结果',
+        sidebarLabel: '待回传',
+        composerBanner: '请在上方卡片执行客户端工具并回传结果',
+        composerPlaceholder: '请先在上方卡片执行客户端工具并回传结果…',
+        pendingCount: count,
+        tone: 'accent',
+      });
+    }
+
     return withOutcomeWarning({
       kind: 'awaiting_approval',
       isBlocked: true,
@@ -254,7 +284,26 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
     });
   }
 
-  // 4.5. Non-terminal cooperative cancellation requested (disable duplicate cancel spam until confirmed).
+  // 4.5. Cooperatively paused run (user can resume or cancel).
+  if (runState === 'PAUSED') {
+    return withOutcomeWarning({
+      kind: 'paused',
+      isBlocked: false,
+      blocksComposer: true,
+      canCancel: true,
+      canPause: false,
+      canResume: true,
+      headerLabel: '已暂停',
+      headerTitle: '运行已暂停，点击「继续」恢复执行，或取消本次运行',
+      sidebarLabel: '已暂停',
+      composerBanner: '运行已暂停，点击「继续」恢复执行',
+      composerPlaceholder: '运行已暂停，点击「继续」恢复后可继续输入…',
+      pendingCount: 0,
+      tone: 'warning',
+    });
+  }
+
+  // 4.6. Non-terminal cooperative cancellation requested (disable duplicate cancel spam until confirmed).
   if (runState === 'CANCEL_REQUESTED') {
     return withOutcomeWarning({
       kind: 'cancel_requested',
@@ -278,6 +327,8 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
       isBlocked: false,
       blocksComposer: false,
       canCancel: Boolean(input.activeRunId),
+      canPause: true,
+      canResume: false,
       headerLabel: '正在工作',
       headerTitle: 'Agent 正在执行当前运行',
       sidebarLabel: '正在工作',

@@ -13,7 +13,7 @@ import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.context.ContextBudget;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.demo.infrastructure.DemoSimulatedProvider;
-import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.spring.properties.JaProperties;
 import java.net.URI;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -53,8 +53,8 @@ final class RuntimeRouteFactory {
     }
 
     /** Creates the context budget from the externalized compaction policy. */
-    static ContextBudget contextBudget(JaAgentProperties properties) {
-        JaAgentProperties.CompactionProperties compaction = properties.getCompaction();
+    static ContextBudget contextBudget(JaProperties properties) {
+        JaProperties.CompactionProperties compaction = properties.getCompaction();
         return new ContextBudget(
                 compaction.getContextWindowTokens(),
                 compaction.getOutputReserveTokens(),

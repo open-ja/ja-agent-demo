@@ -4,8 +4,12 @@ import {
   ArrowUpRight,
   Braces,
   FileImage,
+  FileText,
   GitBranch,
+  Laptop,
   Layers3,
+  Pause,
+  ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
@@ -266,6 +270,48 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
                     {unsupportedStaged.length > 0 ? '存在不兼容附件' : '点击分析已选附件'}
                   </span>
                 )}
+              </button>
+            );
+          })}
+        </div>
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+          {[
+            {
+              id: 'external',
+              label: '客户端工具回传',
+              icon: Laptop,
+              prompt: '请调用客户端工具 browser_capture_context 获取我当前浏览器视口、时区与页面信息，并汇总展示',
+            },
+            {
+              id: 'large-output',
+              label: '大输出分页检索',
+              icon: FileText,
+              prompt: '请调用 generate_large_report 生成大输出诊断大日志，我将在完整输出查看器中分页并检索关键字',
+            },
+            {
+              id: 'pause-demo',
+              label: '协作暂停与恢复',
+              icon: Pause,
+              prompt: '请执行可暂停的多步诊断任务（暂停演示），方便我体验运行中暂停与继续控制',
+            },
+            {
+              id: 'guardrail-demo',
+              label: '安全护栏检测',
+              icon: ShieldAlert,
+              prompt: '请演示 PII 脱敏护栏检测，检查示例联系邮箱与手机号输出并自动脱敏',
+            },
+          ].map((chip) => {
+            const ChipIcon = chip.icon;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                disabled={locked}
+                onClick={() => onPrompt(chip.prompt, { outputMode: 'NONE', outputContractId: null, source: 'shortcut' })}
+                className="inline-flex items-center gap-1.5 rounded-full border border-line/90 bg-surface/85 px-3 py-1.5 text-[11px] font-medium text-muted shadow-sm transition-colors hover:border-accent/35 hover:bg-surface hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:pointer-events-none disabled:opacity-50"
+              >
+                <ChipIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {chip.label}
               </button>
             );
           })}

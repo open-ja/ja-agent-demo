@@ -266,7 +266,42 @@ export interface LoopGuardNotice {
   at: string;
 }
 
-export type SuspensionItemKind = 'APPROVAL' | 'INPUT' | 'CHILD_WAIT';
+export type SuspensionItemKind = 'APPROVAL' | 'INPUT' | 'CHILD_WAIT' | 'EXTERNAL_CALL';
+
+export interface SuspensionExternalCallPayload {
+  toolCallId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  executionTarget: string;
+}
+
+export interface ToolOutputSlice {
+  outputId: string;
+  content: string;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  totalBytes: number;
+  truncated: boolean;
+  totalMatches: number;
+}
+
+export interface GuardrailNotice {
+  stage: string;
+  guardrailName: string;
+  action: string;
+  reason: string;
+  excerpt?: string | null;
+  at: string;
+}
+
+export interface SubRunLiveEvent {
+  childSessionId: string;
+  childRunId: string;
+  eventType: string;
+  summary: string;
+  at: string;
+}
 
 export interface SuspensionApprovalPayload {
   toolCallId: string;
@@ -287,7 +322,7 @@ export interface SuspensionChildWaitPayload {
   timeoutSeconds: number;
 }
 
-/** Ja 1.0.0 unified suspension item covering approvals, ask_user forms, and read-only child waits. */
+/** Ja 1.0.0 unified suspension item covering approvals, ask_user forms, read-only child waits, and external tool calls. */
 export interface SuspensionItem {
   itemId: string;
   callIndex: number;
@@ -300,6 +335,7 @@ export interface SuspensionItem {
   approval?: SuspensionApprovalPayload | null;
   input?: SuspensionInputPayload | null;
   childWait?: SuspensionChildWaitPayload | null;
+  externalCall?: SuspensionExternalCallPayload | null;
   answer?: Record<string, unknown> | null;
 }
 
@@ -327,6 +363,9 @@ export interface SuspensionSubmitRequest {
   decision?: ApprovalDecision;
   reason?: string;
   values?: Record<string, unknown>;
+  externalContent?: string;
+  externalIsError?: boolean;
+  externalDetails?: Record<string, unknown>;
 }
 
 export interface SuspensionSubmitResponse {
@@ -385,7 +424,7 @@ export interface OutcomeDispositionRequest {
   confirmedResultText?: string;
 }
 
-export type RunCommandType = 'STEER' | 'FOLLOW_UP' | 'CANCEL';
+export type RunCommandType = 'STEER' | 'FOLLOW_UP' | 'CANCEL' | 'PAUSE' | 'RESUME';
 
 export interface RunCommandRequest {
   type: RunCommandType;
@@ -429,6 +468,8 @@ export interface RunSnapshot {
   unknownOutcomes: UnknownOutcome[];
   output: StructuredOutputResult | null;
   loopGuardNotices: LoopGuardNotice[];
+  guardrailNotices?: GuardrailNotice[];
+  forwardedSubRunEvents?: SubRunLiveEvent[];
   /** True only for a client-created placeholder awaiting an authoritative server snapshot. */
   isSynthetic?: boolean;
 }
@@ -954,6 +995,8 @@ export interface StreamState {
   budget?: RunBudgetView | null;
   unknownOutcomes?: UnknownOutcome[];
   loopGuardNotices?: LoopGuardNotice[];
+  guardrailNotices?: GuardrailNotice[];
+  forwardedSubRunEvents?: SubRunLiveEvent[];
   phase?: string | null;
   activeTurn?: number;
   revision?: number;
@@ -1024,6 +1067,12 @@ export interface AgentStreamEvent {
   action?: string;
   reason?: string;
   at?: string;
+  stage?: string;
+  guardrailName?: string;
+  excerpt?: string | null;
+  eventType?: string;
+  guardrailNotice?: GuardrailNotice;
+  subRunLiveEvent?: SubRunLiveEvent;
   childSessionId?: string;
   childRunId?: string;
   /** True when the decoded frame originated from an ID-only or sparse journal replay requiring RunSnapshot resync. */

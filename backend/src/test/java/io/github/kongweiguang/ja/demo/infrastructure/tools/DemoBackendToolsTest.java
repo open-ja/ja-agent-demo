@@ -219,6 +219,7 @@ class DemoBackendToolsTest {
                         "query_order",
                         "check_inventory",
                         "batch_diagnostic_job",
+                        "generate_large_report",
                         "refund_order");
 
         AgentTool refund = requireTool(scanned, "refund_order");

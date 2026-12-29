@@ -7,6 +7,10 @@ spring:
       maximum-pool-size: 5
 
 ja:
+  storage:
+    mode: jdbc
+    local:
+      dir: ${java.io.tmpdir}/ja-demo-test-data
   agent:
     model:
       provider: demo

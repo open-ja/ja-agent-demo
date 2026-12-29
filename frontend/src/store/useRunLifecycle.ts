@@ -632,6 +632,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       lastCursor: normalizedCursor,
       unknownOutcomes: Array.isArray(snapshot.unknownOutcomes) ? snapshot.unknownOutcomes : [],
       loopGuardNotices: Array.isArray(snapshot.loopGuardNotices) ? snapshot.loopGuardNotices : [],
+      guardrailNotices: Array.isArray(snapshot.guardrailNotices) ? snapshot.guardrailNotices : [],
+      forwardedSubRunEvents: Array.isArray(snapshot.forwardedSubRunEvents) ? snapshot.forwardedSubRunEvents : [],
       children: Array.isArray(snapshot.children) ? snapshot.children : [],
     };
     const existing = runSnapshotsRef.current[sessionId];
@@ -644,9 +646,11 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     const isOutcomeUnknown = stateUpper === 'OUTCOME_UNKNOWN';
     const isSuspended = stateUpper === 'SUSPENDED';
     const isCancelRequested = stateUpper === 'CANCEL_REQUESTED';
+    const isPausedState = stateUpper === 'PAUSED';
     const isRunningState = stateUpper === 'RUNNING'
       || stateUpper === 'ACCEPTED'
       || stateUpper === 'RESUME_REQUESTED'
+      || isPausedState
       || isCancelRequested;
 
     commitRunSnapshots((current) => ({ ...current, [sessionId]: normalizedSnapshot }));
@@ -701,6 +705,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           suspension: isTerminalState ? null : (normalizedSnapshot.suspension ?? null),
           unknownOutcomes: normalizedSnapshot.unknownOutcomes,
           loopGuardNotices: normalizedSnapshot.loopGuardNotices,
+          guardrailNotices: normalizedSnapshot.guardrailNotices,
+          forwardedSubRunEvents: normalizedSnapshot.forwardedSubRunEvents,
           phase: normalizedSnapshot.phase ?? stream.phase ?? null,
           activeTurn: normalizedSnapshot.activeTurn ?? stream.activeTurn ?? 0,
           revision: normalizedSnapshot.revision ?? stream.revision ?? 0,
@@ -1610,6 +1616,15 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
             runState: suspendedState,
           };
         }));
+      } else if (normalizedEvent === 'run.paused' && event.deliveryMode !== 'REPLAY') {
+        p.setDetails((current) => {
+          const detail = current[sessionId];
+          if (!detail) return current;
+          return { ...current, [sessionId]: { ...detail, activeRunId: runId, runState: 'PAUSED' } };
+        });
+        p.setSessions((current) => current.map((session) => session.sessionId === sessionId
+          ? { ...session, activeRunId: runId, runState: 'PAUSED' }
+          : session));
       } else if (normalizedEvent === 'run.cancel_requested') {
         p.setDetails((current) => {
           const detail = current[sessionId];

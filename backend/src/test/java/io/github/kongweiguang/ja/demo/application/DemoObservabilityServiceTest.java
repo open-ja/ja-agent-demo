@@ -9,7 +9,7 @@ import static org.mockito.Mockito.when;
 
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
-import io.github.kongweiguang.ja.agent.store.local.InMemoryAgentStore;
+import io.github.kongweiguang.ja.agent.store.memory.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.spi.HttpTransport;
@@ -20,13 +20,13 @@ import io.github.kongweiguang.ja.demo.infrastructure.AuditMiddleware;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ObservabilitySummary;
-import io.github.kongweiguang.ja.agent.mcp.McpExtension;
-import io.github.kongweiguang.ja.agent.observability.JaObservabilityOptions;
-import io.github.kongweiguang.ja.agent.observability.ObservabilityMiddleware;
-import io.github.kongweiguang.ja.agent.observability.micrometer.MicrometerAgentMetrics;
-import io.github.kongweiguang.ja.agent.skills.SkillCatalog;
-import io.github.kongweiguang.ja.agent.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.agent.spring.properties.JaAgentProperties;
+import io.github.kongweiguang.ja.mcp.McpExtension;
+import io.github.kongweiguang.ja.observability.JaObservabilityOptions;
+import io.github.kongweiguang.ja.observability.ObservabilityMiddleware;
+import io.github.kongweiguang.ja.observability.micrometer.MicrometerAgentMetrics;
+import io.github.kongweiguang.ja.skills.SkillCatalog;
+import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
+import io.github.kongweiguang.ja.spring.properties.JaProperties;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Timer;
@@ -271,7 +271,7 @@ class DemoObservabilityServiceTest {
                     RetryPolicy.none(),
                     emptyProvider(),
                     credentials,
-                    new JaAgentProperties(),
+                    new JaProperties(),
                     demoProperties,
                     new JaToolBeanScanner(),
                     applicationContext,

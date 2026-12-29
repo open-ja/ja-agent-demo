@@ -355,3 +355,57 @@ test('CANCEL_REQUESTED remains distinct from RUNNING and CANCELLED during snapsh
   assert.equal(isTerminalRunState(snapshot.state), true);
   assert.equal(classifyRunAdoption(snapshot.state), 'finish_terminal');
 });
+
+test('reduceRunEvent handles run.paused, run.resumed, guardrailNotices dedupe, and forwardedSubRunEvents dedupe + 100 cap', () => {
+  let snap = createAcceptedRunSnapshot({ sessionId: 'sess-1', runId: 'run-1', streamEpoch: 'ep-1' });
+  snap = reduceRunEvent(snap, { type: 'run.started', state: 'RUNNING', cursor: '1:ep-1:1', revision: 1 });
+  snap = reduceRunEvent(snap, { type: 'run.paused', reason: 'manual pause', cursor: '2:ep-1:2', revision: 2 });
+  assert.equal(snap.state, 'PAUSED');
+  assert.equal(snap.phase, 'PAUSED');
+
+  snap = reduceRunEvent(snap, { type: 'run.resumed', state: 'RUNNING', cursor: '3:ep-1:3', revision: 3 });
+  assert.equal(snap.state, 'RUNNING');
+  assert.equal(snap.phase, 'RUNNING');
+
+  const notice = {
+    stage: 'INPUT',
+    guardrailName: 'secret_guard',
+    action: 'BLOCK',
+    reason: 'contains API key',
+    excerpt: 'sk-***',
+    at: '2026-12-29T09:00:00Z',
+  };
+  snap = reduceRunEvent(snap, { type: 'guardrail.triggered', guardrailNotice: notice, cursor: '4:ep-1:4', revision: 4 });
+  snap = reduceRunEvent(snap, { type: 'guardrail.triggered', guardrailNotice: notice, cursor: '5:ep-1:5', revision: 5 });
+  assert.equal(snap.guardrailNotices?.length, 1);
+  assert.deepEqual(snap.guardrailNotices?.[0], notice);
+
+  const subEvent = {
+    childSessionId: 'cs-1',
+    childRunId: 'cr-1',
+    eventType: 'turn.started',
+    summary: 'turn 0',
+    at: '2026-12-29T09:00:01Z',
+  };
+  snap = reduceRunEvent(snap, { type: 'sub_run.event_forwarded', subRunLiveEvent: subEvent, cursor: '6:ep-1:6', revision: 6 });
+  snap = reduceRunEvent(snap, { type: 'sub_run.event_forwarded', subRunLiveEvent: subEvent, cursor: '7:ep-1:7', revision: 7 });
+  assert.equal(snap.forwardedSubRunEvents?.length, 1);
+
+  for (let i = 0; i < 110; i += 1) {
+    snap = reduceRunEvent(snap, {
+      type: 'sub_run.event_forwarded',
+      subRunLiveEvent: {
+        childSessionId: 'cs-1',
+        childRunId: 'cr-1',
+        eventType: 'message.delta',
+        summary: `event-${i}`,
+        at: `2026-12-29T09:01:${String(i).padStart(2, '0')}Z`,
+      },
+      cursor: `${8 + i}:ep-1:${8 + i}`,
+      revision: 8 + i,
+    });
+  }
+  assert.equal(snap.forwardedSubRunEvents?.length, 100);
+  assert.equal(snap.forwardedSubRunEvents?.[0].summary, 'event-10');
+  assert.equal(snap.forwardedSubRunEvents?.[99].summary, 'event-109');
+});

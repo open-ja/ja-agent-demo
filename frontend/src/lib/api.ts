@@ -32,6 +32,7 @@ import type {
   SuspensionStatusResponse,
   SuspensionSubmitRequest,
   SuspensionSubmitResponse,
+  ToolOutputSlice,
   UnknownOutcome,
   WaitChildrenResponse,
 } from '../types';
@@ -262,6 +263,30 @@ export const api = {
       method: 'POST',
       body: jsonBody(command),
     }),
+  pauseRun: (sessionId: string, runId: string, reason?: string) =>
+    apiFetch<RunCommandResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/pause`, {
+      method: 'POST',
+      body: jsonBody(reason ? { reason } : {}),
+    }),
+  resumeRun: (sessionId: string, runId: string, reason?: string) =>
+    apiFetch<RunCommandResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/resume`, {
+      method: 'POST',
+      body: jsonBody(reason ? { reason } : {}),
+    }),
+  getToolOutput: (
+    sessionId: string,
+    outputId: string,
+    options?: { startLine?: number; maxLines?: number; query?: string },
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.startLine !== undefined) params.set('startLine', String(options.startLine));
+    if (options?.maxLines !== undefined) params.set('maxLines', String(options.maxLines));
+    if (options?.query && options.query.trim()) params.set('query', options.query.trim());
+    const qs = params.toString();
+    return apiFetch<ToolOutputSlice>(
+      `/sessions/${segment(sessionId)}/tool-outputs/${segment(outputId)}${qs ? `?${qs}` : ''}`,
+    );
+  },
   getSuspension: (sessionId: string, runId: string) =>
     apiFetch<SuspensionStatusResponse>(`/sessions/${segment(sessionId)}/runs/${segment(runId)}/suspension`),
   submitSuspensionItem: (

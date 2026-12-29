@@ -537,6 +537,50 @@ public class DemoBackendTools {
                 false);
     }
 
+    /**
+     * Generates a realistic structured multi-line server diagnostic log exceeding demo offload
+     * thresholds so {@code OffloadingToolOutputProjector} offloads it to {@code ToolOutputStore}.
+     */
+    @JaTool(
+            name = "generate_large_report",
+            description = "Generate a detailed structured server diagnostic log report (~120 lines) to demonstrate large tool output offloading and paged retrieval.",
+            readOnly = true,
+            concurrencySafe = true,
+            replayPolicy = ReplayPolicy.SAFE)
+    public ToolResult generateLargeReport(
+            @JaParam(description = "Optional line count (40 to 300, defaults to 120)", required = false)
+            Integer lines) {
+        int totalLines = lines == null ? 120 : Math.max(40, Math.min(lines, 300));
+        Instant baseTime = Instant.now();
+        String[] components = {"order-api", "payment-gateway", "inventory-sync", "jdbc-pool", "sse-bridge"};
+        String[] levels = {"INFO", "INFO", "INFO", "WARN", "ERROR"};
+        StringBuilder report = new StringBuilder(totalLines * 96);
+        report.append("# Ja Server Diagnostic Report (lines=").append(totalLines)
+                .append(", generatedAt=").append(baseTime).append(")\n");
+        for (int line = 1; line <= totalLines - 2; line++) {
+            String component = components[line % components.length];
+            String level = line % 17 == 0 ? "ERROR" : line % 7 == 0 ? "WARN" : levels[line % 3];
+            String message = switch (level) {
+                case "ERROR" -> "downstream timeout observed waiting on connection lease (waitMs=" + (450 + line) + ")";
+                case "WARN" -> "retry backoff scheduled for idempotent request batch (attempt=" + ((line % 3) + 1) + ")";
+                default -> "processed request batch cleanly (latencyMs=" + (12 + (line % 35)) + ", queueDepth=" + (line % 6) + ")";
+            };
+            report.append(String.format(
+                    "%s %-5s [%s] req-%04d - %s%n",
+                    baseTime.minusSeconds((totalLines - line) * 2L),
+                    level,
+                    component,
+                    line,
+                    message));
+        }
+        report.append("# End of diagnostic report\n");
+        JsonObject details = JsonObject.builder()
+                .put("lineCount", totalLines)
+                .put("format", "structured-diagnostic-log")
+                .build();
+        return ToolResult.of(List.of(TextContent.of(report.toString().stripTrailing())), details, false);
+    }
+
     /** Preserves the direct Java calling convention for isolated non-runtime tool tests. */
     public Map<String, Object> refundOrder(String orderId, BigDecimal amount, String reason) {
         return refundOrder(orderId, amount, reason, null, null);

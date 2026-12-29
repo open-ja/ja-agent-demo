@@ -20,11 +20,27 @@ enum DemoScenario {
     STRUCTURED_RETRY,
     MULTIMODAL,
     SUBRUN,
-    COMBINED;
+    COMBINED,
+    EXTERNAL_TOOL,
+    LARGE_OUTPUT,
+    PAUSE_DEMO,
+    GUARDRAIL_DEMO;
 
     /** Selects the first matching high-value demo scenario without external services. */
     static DemoScenario detect(String text) {
         String value = text == null ? "" : text.toLowerCase(Locale.ROOT);
+        if (containsAny(value, "浏览器上下文", "客户端工具", "external tool", "browser_capture_context")) {
+            return EXTERNAL_TOOL;
+        }
+        if (containsAny(value, "大日志", "大输出", "offload", "large report", "generate_large_report")) {
+            return LARGE_OUTPUT;
+        }
+        if (containsAny(value, "暂停演示", "pause demo", "可暂停")) {
+            return PAUSE_DEMO;
+        }
+        if (containsAny(value, "脱敏", "pii", "手机号", "身份证", "guardrail demo")) {
+            return GUARDRAIL_DEMO;
+        }
         if (containsAny(value, "批量处理", "两笔退款", "批量退款", "batch refund")) {
             return APPROVAL_BATCH;
         }

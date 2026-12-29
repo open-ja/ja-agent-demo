@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.agent.execution.ExecutionPhase;
 import io.github.kongweiguang.ja.agent.governance.LoopGuardPolicy;
 import io.github.kongweiguang.ja.agent.governance.RunAccounting;
 import io.github.kongweiguang.ja.agent.governance.RunBudget;
+import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RunProfileSnapshot;
 import io.github.kongweiguang.ja.agent.run.RunKey;
 import io.github.kongweiguang.ja.agent.run.RunState;
@@ -159,24 +160,21 @@ class MonetaryJsonSerializationTest {
     private static StoredRun storedRun(JsonObject terminalJson) {
         Instant now = Instant.parse("2026-12-22T08:00:00Z");
         SessionKey sessionKey = SessionKey.of("session-1");
-        RunProfileSnapshot profile = new RunProfileSnapshot(
-                "order-assistant",
+        RunProfileSnapshot profile = RunProfileSnapshot.fromProfile(
+                RunProfile.builder("order-assistant", ModelRef.mock("demo-model"))
+                        .allowedTools(Set.of("refund_order"))
+                        .mcpServerIds(Set.of())
+                        .defaultBudget(RunBudget.unlimited())
+                        .toolExecutionPolicy(ToolExecutionPolicy.defaults())
+                        .loopGuardPolicy(LoopGuardPolicy.defaults())
+                        .cachePolicy(PromptCachePolicy.off())
+                        .thinkingLevel(ThinkingLevel.MEDIUM)
+                        .subRunPolicy(SubRunPolicy.disabled())
+                        .defaultOutputContractId(DemoOutputContracts.ORDER_ANALYSIS_ID)
+                        .build(),
                 "v1",
                 "fp-1",
-                sessionKey,
-                ModelRef.mock("demo-model"),
-                List.of(ModelRef.mock("demo-model")),
-                Set.of("refund_order"),
-                Set.of(),
-                RunBudget.unlimited(),
-                ToolExecutionPolicy.defaults(),
-                LoopGuardPolicy.defaults(),
-                PromptCachePolicy.off(),
-                ThinkingLevel.MEDIUM,
-                SubRunPolicy.disabled(),
-                DemoOutputContracts.ORDER_ANALYSIS_ID,
-                null,
-                null);
+                sessionKey);
         return new StoredRun(
                 RunKey.of(sessionKey, "run-1"),
                 RunState.COMPLETED,

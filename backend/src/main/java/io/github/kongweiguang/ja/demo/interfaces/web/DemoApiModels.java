@@ -458,6 +458,41 @@ public final class DemoApiModels {
             Instant at) {
     }
 
+    /** Notice emitted when an input or output content guardrail intervenes. */
+    public record GuardrailNoticeView(
+            String stage,
+            String guardrailName,
+            String action,
+            String reason,
+            String excerpt,
+            Instant at) {
+    }
+
+    /** Forwarded live event envelope emitted transiently from a child run to its parent. */
+    public record SubRunLiveEventView(
+            String childSessionId,
+            String childRunId,
+            String eventType,
+            String summary,
+            Instant at) {
+    }
+
+    /** Bounded slice or literal search result returned by {@code GET .../tool-outputs/{outputId}}. */
+    public record ToolOutputSliceView(
+            String outputId,
+            String content,
+            int startLine,
+            int endLine,
+            int totalLines,
+            long totalBytes,
+            boolean truncated,
+            int totalMatches) {
+    }
+
+    /** Optional body accepted by {@code POST .../pause} and {@code POST .../resume}. */
+    public record RunLifecycleReasonRequest(@Size(max = 500) String reason) {
+    }
+
     /** Authoritative snapshot returned by {@code GET /api/v1/sessions/{sid}/runs/{rid}}. */
     public record RunSnapshotView(
             String sessionId,
@@ -482,7 +517,61 @@ public final class DemoApiModels {
             List<ChildRunView> children,
             List<UnknownOutcomeView> unknownOutcomes,
             StructuredOutputView output,
-            List<LoopGuardNoticeView> loopGuardNotices) {
+            List<LoopGuardNoticeView> loopGuardNotices,
+            List<GuardrailNoticeView> guardrailNotices,
+            List<SubRunLiveEventView> forwardedSubRunEvents) {
+        /** Backward-compatible constructor defaulting guardrail and sub-run live notices to empty. */
+        public RunSnapshotView(
+                String sessionId,
+                String runId,
+                String state,
+                String phase,
+                long revision,
+                String profileId,
+                String model,
+                String streamEpoch,
+                long lastCursor,
+                int activeTurn,
+                int turnCount,
+                Instant createdAt,
+                Instant updatedAt,
+                Instant completedAt,
+                String errorCode,
+                String errorMessage,
+                RunBudgetView budget,
+                ContextUsageView contextUsage,
+                SuspensionBatchView suspension,
+                List<ChildRunView> children,
+                List<UnknownOutcomeView> unknownOutcomes,
+                StructuredOutputView output,
+                List<LoopGuardNoticeView> loopGuardNotices) {
+            this(
+                    sessionId,
+                    runId,
+                    state,
+                    phase,
+                    revision,
+                    profileId,
+                    model,
+                    streamEpoch,
+                    lastCursor,
+                    activeTurn,
+                    turnCount,
+                    createdAt,
+                    updatedAt,
+                    completedAt,
+                    errorCode,
+                    errorMessage,
+                    budget,
+                    contextUsage,
+                    suspension,
+                    children,
+                    unknownOutcomes,
+                    output,
+                    loopGuardNotices,
+                    List.of(),
+                    List.of());
+        }
     }
 
     /** Optional manual compaction request body. */
@@ -559,6 +648,14 @@ public final class DemoApiModels {
             long timeoutSeconds) {
     }
 
+    /** External client-executed tool call payload inside a suspension item. */
+    public record ExternalCallPayloadView(
+            String toolCallId,
+            String toolName,
+            Map<String, Object> arguments,
+            String executionTarget) {
+    }
+
     /** One item inside a unified suspension batch. */
     public record SuspensionItemView(
             String itemId,
@@ -572,7 +669,37 @@ public final class DemoApiModels {
             ApprovalPayloadView approval,
             InputPayloadView input,
             ChildWaitPayloadView childWait,
-            Map<String, Object> answer) {
+            Map<String, Object> answer,
+            ExternalCallPayloadView externalCall) {
+        /** Backward-compatible constructor omitting {@code externalCall}. */
+        public SuspensionItemView(
+                String itemId,
+                int callIndex,
+                String intentId,
+                String kind,
+                String state,
+                Instant expiresAt,
+                String answeredBy,
+                Instant answeredAt,
+                ApprovalPayloadView approval,
+                InputPayloadView input,
+                ChildWaitPayloadView childWait,
+                Map<String, Object> answer) {
+            this(
+                    itemId,
+                    callIndex,
+                    intentId,
+                    kind,
+                    state,
+                    expiresAt,
+                    answeredBy,
+                    answeredAt,
+                    approval,
+                    input,
+                    childWait,
+                    answer,
+                    null);
+        }
     }
 
     /** Submission body for {@code POST /api/v1/sessions/{sid}/runs/{rid}/suspension/items/{iid}}. */
@@ -582,7 +709,20 @@ public final class DemoApiModels {
             @NotBlank @Size(max = 256) String operationKey,
             @Size(max = 32) String decision,
             @Size(max = 500) String reason,
-            Map<String, Object> values) {
+            Map<String, Object> values,
+            String externalContent,
+            Boolean externalIsError,
+            Map<String, Object> externalDetails) {
+        /** Backward-compatible constructor for approval and input submissions. */
+        public SuspensionSubmitRequest(
+                String batchId,
+                long expectedRevision,
+                String operationKey,
+                String decision,
+                String reason,
+                Map<String, Object> values) {
+            this(batchId, expectedRevision, operationKey, decision, reason, values, null, null, null);
+        }
     }
 
     /** Outcome returned after submitting one suspension item answer. */
