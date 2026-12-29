@@ -121,4 +121,22 @@ class GlobalExceptionHandlerTest {
                         "action", "BLOCK",
                         "guardrailName", "PromptInjectionGuardrail"));
     }
+
+    /** Verifies ContentLengthGuardrail default safe message attaches ContentLengthGuardrail metadata. */
+    @Test
+    void contentLengthGuardrailDefaultMessageIncludesStructuredMetadata() {
+        MDC.put(RequestCorrelationFilter.MDC_KEY, "guardrail-len-1");
+        ResponseEntity<ProblemDetail> response = handler.jaError(
+                JaException.executionRejected("Content exceeds the configured length limit."));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(response.getBody().getProperties())
+                .containsEntry("code", "A0403")
+                .containsEntry("errorCode", "A0403")
+                .containsEntry("retryable", false)
+                .containsEntry("guardrail", java.util.Map.of(
+                        "stage", "INPUT",
+                        "action", "BLOCK",
+                        "guardrailName", "ContentLengthGuardrail"));
+    }
 }

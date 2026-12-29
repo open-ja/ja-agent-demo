@@ -640,7 +640,17 @@ class RuntimeRouteFactoryTest {
                 RuntimeConfig.DEFAULT_PROMPT,
                 ToolExecutionMode.PARALLEL,
                 12,
-                ModelRef.ANONYMOUS_CREDENTIAL_ID);
+                ModelRef.ANONYMOUS_CREDENTIAL_ID,
+                RuntimeConfig.AUTH_ANONYMOUS,
+                RuntimeConfig.DEFAULT_AUTO_COMPACT_ENABLED,
+                RuntimeConfig.DEFAULT_CONTEXT_WINDOW_TOKENS,
+                RuntimeConfig.DEFAULT_OUTPUT_RESERVE_TOKENS,
+                RuntimeConfig.DEFAULT_AUTO_COMPACT_THRESHOLD,
+                RuntimeConfig.DEFAULT_KEEP_RECENT_TOKENS,
+                RuntimeConfig.DEFAULT_KEEP_RECENT_TURNS,
+                RuntimeConfig.DEFAULT_SUMMARY_MODE,
+                RuntimeConfig.DEFAULT_OBSERVATION_PRUNING_ENABLED,
+                RuntimeConfig.DEFAULT_OVERFLOW_RECOVERY_ENABLED);
         ModelRef model = RuntimeRouteFactory.modelRef(keyless);
         assertThat(model.isAnonymous()).isTrue();
         assertThat(model.credentialId()).isEqualTo(ModelRef.ANONYMOUS_CREDENTIAL_ID);
@@ -708,6 +718,7 @@ class RuntimeRouteFactoryTest {
 
     /** Builds one live runtime config bound to the supplied route. */
     private static RuntimeConfig live(String provider, String api, String model, String endpoint) {
+        String credentialId = RuntimeConfig.defaultCredentialId(provider);
         return new RuntimeConfig(
                 RuntimeConfig.LIVE_MODE,
                 provider,
@@ -718,6 +729,16 @@ class RuntimeRouteFactoryTest {
                 RuntimeConfig.DEFAULT_PROMPT,
                 ToolExecutionMode.PARALLEL,
                 12,
-                RuntimeConfig.defaultCredentialId(provider));
+                credentialId,
+                RuntimeConfig.deriveAuthenticationMode(credentialId),
+                RuntimeConfig.DEFAULT_AUTO_COMPACT_ENABLED,
+                RuntimeConfig.DEFAULT_CONTEXT_WINDOW_TOKENS,
+                RuntimeConfig.DEFAULT_OUTPUT_RESERVE_TOKENS,
+                RuntimeConfig.DEFAULT_AUTO_COMPACT_THRESHOLD,
+                RuntimeConfig.DEFAULT_KEEP_RECENT_TOKENS,
+                RuntimeConfig.DEFAULT_KEEP_RECENT_TURNS,
+                RuntimeConfig.DEFAULT_SUMMARY_MODE,
+                RuntimeConfig.DEFAULT_OBSERVATION_PRUNING_ENABLED,
+                RuntimeConfig.DEFAULT_OVERFLOW_RECOVERY_ENABLED);
     }
 }

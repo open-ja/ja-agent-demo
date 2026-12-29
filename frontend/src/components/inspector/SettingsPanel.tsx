@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../../store/StudioProvider';
 import { readScopedCredentialDraft } from '../../store/useConfigController';
-import type { LiveConnectionDraft, useConfigController } from '../../store/useConfigController';
+import type { LiveConnectionDraft } from '../../store/useConfigController';
 import type {
   AgentConfig,
   AuthenticationMode,
@@ -52,8 +52,6 @@ import { errorMessage, errorTitle } from '../../lib/api';
 import { useToast } from '../ui/ToastProvider';
 import { Button } from '../ui/Button';
 import { MarkdownView } from '../chat/MarkdownView';
-
-type ExtendedConfigController = ReturnType<typeof useConfigController>;
 
 const DEFAULT_FORM: ConfigUpdate = {
   mode: 'live',
@@ -176,21 +174,26 @@ function parseStrictInteger(raw: string): number | null {
 
 /** Settings keeps secrets strictly in memory; only validated edits are sent on explicit save. */
 export function SettingsPanel() {
-  const studio = useStudio();
   const {
     config,
     configLoading,
+    saving,
     health,
     profiles,
     settingsDraft,
     updateSettingsDraft,
     resetSettingsDraft,
+    lastLiveDraft,
+    setLastLiveDraft,
+    credentialDraft,
+    updateApiKeyDraft,
+    updateClearApiKeyDraft,
+    clearUnsavedCredential: clearControllerCredential,
     refreshConfig,
+    saveConfig,
+    validateConfig,
     testConfig,
-  } = studio;
-  // Access newly added controller fields safely while StudioContextValue catches up.
-  const configExtras = studio as Partial<ExtendedConfigController>;
-  const saveConfigWithGuards = studio.saveConfig as ExtendedConfigController['saveConfig'];
+  } = useStudio();
   const { pushToast } = useToast();
 
   const baseForm = useMemo(() => (config ? configToForm(config) : DEFAULT_FORM), [config]);
@@ -202,16 +205,7 @@ export function SettingsPanel() {
     ),
   }), [baseForm, settingsDraft.draft]);
 
-  // Fallback ephemeral refs when mounted against an older StudioContextValue shape.
-  const [localApiKey, setLocalApiKey] = useState('');
-  const [localClearApiKey, setLocalClearApiKey] = useState(false);
-  const [localSaving, setLocalSaving] = useState(false);
-  const localCredRevRef = useRef(0);
-  const localCredScopeRef = useRef('');
-  const localLiveDraftRef = useRef<LiveConnectionDraft | null>(null);
-
   const [showApiKey, setShowApiKey] = useState(false);
-  const saving = configExtras.saving ?? localSaving;
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConfigTestResult | null>(null);
   const [maxTurnsText, setMaxTurnsText] = useState(() => String(form.maxTurns));
@@ -241,18 +235,10 @@ export function SettingsPanel() {
     authenticationMode: authMode,
   }), [form.provider, form.api, form.endpoint, authMode]);
 
-  const scopedCredential = useMemo(() => {
-    if (configExtras.credentialDraft) {
-      return readScopedCredentialDraft(configExtras.credentialDraft, currentScopeKey);
-    }
-    const matches = localCredScopeRef.current === currentScopeKey;
-    return {
-      apiKey: matches ? localApiKey : '',
-      clearApiKey: matches ? localClearApiKey : false,
-      revision: matches ? localCredRevRef.current : undefined,
-      matches,
-    };
-  }, [configExtras.credentialDraft, currentScopeKey, localApiKey, localClearApiKey]);
+  const scopedCredential = useMemo(
+    () => readScopedCredentialDraft(credentialDraft, currentScopeKey),
+    [credentialDraft, currentScopeKey],
+  );
 
   const apiKey = scopedCredential.apiKey;
   const clearApiKey = scopedCredential.clearApiKey;
@@ -273,8 +259,7 @@ export function SettingsPanel() {
     ? serverValidationState.result
     : null;
   const awaitingServerValidation = Boolean(
-    configExtras.validateConfig
-    && connectionFieldsChanged
+    connectionFieldsChanged
     && validating,
   );
 
@@ -338,12 +323,10 @@ export function SettingsPanel() {
   // Debounced server-side route validation; sends connection fields only so unrelated edits
   // (e.g. systemPrompt) never trigger redundant checks or send stale non-connection fields.
   useEffect(() => {
-    const validateFn = configExtras.validateConfig;
     const reqRev = validationRevisionRef.current + 1;
     validationRevisionRef.current = reqRev;
     if (
-      !validateFn
-      || form.mode !== 'live'
+      form.mode !== 'live'
       || !form.provider.trim()
       || form.provider.trim().length > MAX_PROVIDER_LENGTH
       || !form.model.trim()
@@ -367,7 +350,7 @@ export function SettingsPanel() {
     setValidating(true);
 
     const timer = window.setTimeout(() => {
-      void validateFn(payload)
+      void validateConfig(payload)
         .then((result) => {
           if (validationRevisionRef.current !== reqRev) return;
           setValidating(false);
@@ -385,7 +368,7 @@ export function SettingsPanel() {
     };
     // Depend only on connection fields and local endpoint validity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form.mode, liveValidationKey, endpointPreview.ok, configExtras.validateConfig]);
+  }, [form.mode, liveValidationKey, endpointPreview.ok, validateConfig]);
 
   const formValidation = useMemo(() => {
     const errors: Record<string, string> = {};
@@ -467,56 +450,27 @@ export function SettingsPanel() {
   ), [form, baseForm, maxTurnsText, baseMaxTurnsStr, keepRecentTokensText, baseKeepRecentStr, hasCredentialChange]);
 
   function clearUnsavedCredential(submittedRev?: number, submittedScope?: string): void {
-    if (configExtras.clearUnsavedCredential) {
-      configExtras.clearUnsavedCredential(submittedRev, submittedScope);
-      return;
-    }
-    if (submittedRev !== undefined && localCredRevRef.current !== submittedRev) return;
-    if (submittedScope !== undefined && localCredScopeRef.current && localCredScopeRef.current !== submittedScope) {
-      return;
-    }
-    localCredRevRef.current += 1;
-    localCredScopeRef.current = '';
-    setLocalApiKey('');
-    setLocalClearApiKey(false);
+    clearControllerCredential(submittedRev, submittedScope);
   }
 
   function setApiKeyValue(value: string): void {
     configRevisionRef.current += 1;
     setTestResult(null);
-    if (configExtras.updateApiKeyDraft) {
-      configExtras.updateApiKeyDraft(value, currentScopeKey);
-      return;
-    }
-    localCredRevRef.current += 1;
-    localCredScopeRef.current = currentScopeKey;
-    setLocalApiKey(value);
-    setLocalClearApiKey(false);
+    updateApiKeyDraft(value, currentScopeKey);
   }
 
   function setClearApiKeyValue(checked: boolean): void {
     configRevisionRef.current += 1;
     setTestResult(null);
-    if (configExtras.updateClearApiKeyDraft) {
-      configExtras.updateClearApiKeyDraft(checked, currentScopeKey);
-      return;
-    }
-    localCredRevRef.current += 1;
-    localCredScopeRef.current = currentScopeKey;
-    setLocalClearApiKey(checked);
-    if (checked) setLocalApiKey('');
+    updateClearApiKeyDraft(checked, currentScopeKey);
   }
 
   function saveLastLiveDraft(draft: LiveConnectionDraft | null): void {
-    if (configExtras.setLastLiveDraft) {
-      configExtras.setLastLiveDraft(draft);
-      return;
-    }
-    localLiveDraftRef.current = draft;
+    setLastLiveDraft(draft);
   }
 
   function readLastLiveDraft(): LiveConnectionDraft | null {
-    return configExtras.lastLiveDraft ?? localLiveDraftRef.current;
+    return lastLiveDraft;
   }
 
   function update<K extends keyof ConfigUpdate>(key: K, value: ConfigUpdate[K]): void {
@@ -665,9 +619,7 @@ export function SettingsPanel() {
     if (saving || !dirty || !formValidation.canSave) return;
     const submittedDraftRevision = settingsDraft.revision;
     const submittedScopeKey = currentScopeKey;
-    const latestCredential = configExtras.credentialDraft
-      ? readScopedCredentialDraft(configExtras.credentialDraft, submittedScopeKey)
-      : scopedCredential;
+    const latestCredential = readScopedCredentialDraft(credentialDraft, submittedScopeKey);
     const safeApiKey = latestCredential.matches ? latestCredential.apiKey.trim() : '';
     const safeClearApiKey = latestCredential.matches ? latestCredential.clearApiKey : false;
     const submittedCredentialRevision = latestCredential.matches ? latestCredential.revision : undefined;
@@ -682,19 +634,12 @@ export function SettingsPanel() {
       ...(form.mode === 'live' && !isAnonymous && safeApiKey ? { apiKey: safeApiKey } : {}),
       ...(form.mode === 'live' && !isAnonymous && safeClearApiKey ? { clearApiKey: true } : {}),
     };
-    const controllerOwnsSaving = configExtras.saving !== undefined;
-    if (!controllerOwnsSaving) setLocalSaving(true);
-    const success = await saveConfigWithGuards(
+    await saveConfig(
       payload,
       submittedDraftRevision,
       submittedCredentialRevision,
       submittedScopeKey,
     );
-    // Fallback cleanup only when using local refs; useConfigController owns guarded settlement.
-    if (success && !configExtras.clearUnsavedCredential) {
-      clearUnsavedCredential(submittedCredentialRevision, submittedScopeKey);
-    }
-    if (!controllerOwnsSaving) setLocalSaving(false);
   }
 
   /**

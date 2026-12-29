@@ -55,7 +55,9 @@ export function ContextBudgetMeter() {
     contextUsage,
     contextUsageLoading,
     isRunning,
+    isPaused,
     isWaitingApproval,
+    canMutateSession,
     interactionState,
     isCompacting,
     compactSession,
@@ -88,7 +90,7 @@ export function ContextBudgetMeter() {
 
   const compactBlockedReason = !selectedSessionId
     ? '发送第一条消息创建会话后可压缩'
-    : isWaitingApproval
+    : isWaitingApproval || isPaused || interactionState.kind === 'cancel_requested'
       ? `${interactionState.headerLabel}期间暂不可压缩上下文`
       : isRunning
         ? '运行结束后可压缩上下文'
@@ -97,7 +99,7 @@ export function ContextBudgetMeter() {
           : messages.length === 0
             ? '当前会话暂无可压缩历史'
             : null;
-  const compactDisabled = Boolean(compactBlockedReason);
+  const compactDisabled = !selectedSessionId || !canMutateSession || messages.length === 0;
 
   const segmentBase = Math.max(inputLimit || 1, effectiveTokens || 1);
   const segments: BreakdownRow[] = contextUsage ? [

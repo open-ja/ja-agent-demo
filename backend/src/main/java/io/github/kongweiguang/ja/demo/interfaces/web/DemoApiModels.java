@@ -229,40 +229,6 @@ public final class DemoApiModels {
             boolean hasRuns,
             String defaultChildProfileId,
             String childDelegationDisabledReason) {
-        /** Backward-compatible constructor omitting delegation metadata fields. */
-        public SessionDetail(
-                String sessionId,
-                String title,
-                long version,
-                String tipEntryId,
-                String activeRunId,
-                String suspendedRunId,
-                String runState,
-                SuspensionBatchView suspension,
-                List<MessageView> messages,
-                List<ChildRunView> children,
-                String streamEpoch,
-                String latestRunId,
-                String eligibleParentRunId,
-                boolean hasRuns) {
-            this(
-                    sessionId,
-                    title,
-                    version,
-                    tipEntryId,
-                    activeRunId,
-                    suspendedRunId,
-                    runState,
-                    suspension,
-                    messages,
-                    children,
-                    streamEpoch,
-                    latestRunId,
-                    eligibleParentRunId,
-                    hasRuns,
-                    null,
-                    null);
-        }
     }
 
     /** Durable operation-key lookup response. */
@@ -344,31 +310,6 @@ public final class DemoApiModels {
             Boolean drillOutcomeUnknown,
             @Size(max = 32) String outputMode,
             @Size(max = 32) String outputStrategy) {
-        /** Backward-compatible constructor defaulting outputMode and outputStrategy to null. */
-        public StartRunRequest(
-                String text,
-                String profileId,
-                String outputContractId,
-                String operationKey,
-                String mode,
-                Double temperature,
-                Integer maxTokens,
-                String thinkingLevel,
-                Boolean drillOutcomeUnknown) {
-            this(
-                    text,
-                    profileId,
-                    outputContractId,
-                    operationKey,
-                    mode,
-                    temperature,
-                    maxTokens,
-                    thinkingLevel,
-                    drillOutcomeUnknown,
-                    null,
-                    null);
-        }
-
         /** Returns whether non-blank prompt text is present. */
         public boolean hasText() {
             return text != null && !text.isBlank();
@@ -520,58 +461,6 @@ public final class DemoApiModels {
             List<LoopGuardNoticeView> loopGuardNotices,
             List<GuardrailNoticeView> guardrailNotices,
             List<SubRunLiveEventView> forwardedSubRunEvents) {
-        /** Backward-compatible constructor defaulting guardrail and sub-run live notices to empty. */
-        public RunSnapshotView(
-                String sessionId,
-                String runId,
-                String state,
-                String phase,
-                long revision,
-                String profileId,
-                String model,
-                String streamEpoch,
-                long lastCursor,
-                int activeTurn,
-                int turnCount,
-                Instant createdAt,
-                Instant updatedAt,
-                Instant completedAt,
-                String errorCode,
-                String errorMessage,
-                RunBudgetView budget,
-                ContextUsageView contextUsage,
-                SuspensionBatchView suspension,
-                List<ChildRunView> children,
-                List<UnknownOutcomeView> unknownOutcomes,
-                StructuredOutputView output,
-                List<LoopGuardNoticeView> loopGuardNotices) {
-            this(
-                    sessionId,
-                    runId,
-                    state,
-                    phase,
-                    revision,
-                    profileId,
-                    model,
-                    streamEpoch,
-                    lastCursor,
-                    activeTurn,
-                    turnCount,
-                    createdAt,
-                    updatedAt,
-                    completedAt,
-                    errorCode,
-                    errorMessage,
-                    budget,
-                    contextUsage,
-                    suspension,
-                    children,
-                    unknownOutcomes,
-                    output,
-                    loopGuardNotices,
-                    List.of(),
-                    List.of());
-        }
     }
 
     /** Optional manual compaction request body. */
@@ -671,35 +560,6 @@ public final class DemoApiModels {
             ChildWaitPayloadView childWait,
             Map<String, Object> answer,
             ExternalCallPayloadView externalCall) {
-        /** Backward-compatible constructor omitting {@code externalCall}. */
-        public SuspensionItemView(
-                String itemId,
-                int callIndex,
-                String intentId,
-                String kind,
-                String state,
-                Instant expiresAt,
-                String answeredBy,
-                Instant answeredAt,
-                ApprovalPayloadView approval,
-                InputPayloadView input,
-                ChildWaitPayloadView childWait,
-                Map<String, Object> answer) {
-            this(
-                    itemId,
-                    callIndex,
-                    intentId,
-                    kind,
-                    state,
-                    expiresAt,
-                    answeredBy,
-                    answeredAt,
-                    approval,
-                    input,
-                    childWait,
-                    answer,
-                    null);
-        }
     }
 
     /** Submission body for {@code POST /api/v1/sessions/{sid}/runs/{rid}/suspension/items/{iid}}. */
@@ -713,16 +573,6 @@ public final class DemoApiModels {
             String externalContent,
             Boolean externalIsError,
             Map<String, Object> externalDetails) {
-        /** Backward-compatible constructor for approval and input submissions. */
-        public SuspensionSubmitRequest(
-                String batchId,
-                long expectedRevision,
-                String operationKey,
-                String decision,
-                String reason,
-                Map<String, Object> values) {
-            this(batchId, expectedRevision, operationKey, decision, reason, values, null, null, null);
-        }
     }
 
     /** Outcome returned after submitting one suspension item answer. */

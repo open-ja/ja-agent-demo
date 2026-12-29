@@ -196,7 +196,8 @@ class DemoViewMapperTest {
                 null,
                 null,
                 now,
-                ToolOrigin.local());
+                ToolOrigin.local(),
+                null);
         DemoRefundLedger.RefundRecord voucher = new DemoRefundLedger.RefundRecord(
                 "RF-ORD-1-abc",
                 "default",
@@ -447,7 +448,7 @@ class DemoViewMapperTest {
         ToolIntent intent = new ToolIntent(
                 runKey, "batch-1", 0, "call-1", "refund_order", leakyArgs, "hash-1",
                 ReplayPolicy.NEVER, "exec-1", ToolIntentState.OUTCOME_UNKNOWN, 1, 1L,
-                null, null, null, now, ToolOrigin.local());
+                null, null, null, now, ToolOrigin.local(), null);
         UnknownOutcomeView outcomeView = DemoViewMapper.unknownOutcome(
                 new DemoRuntimeManager.UnknownOutcomeDetail(intent, 2L, null, "hint"));
         assertThat(String.valueOf(outcomeView.argumentSummary().get("apiKey")))

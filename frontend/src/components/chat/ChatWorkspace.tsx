@@ -111,8 +111,8 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     config,
     profiles,
     isRunning,
-    isPaused,
     isWaitingApproval,
+    canMutateSession,
     interactionState,
     isCompacting,
     compacting,
@@ -133,7 +133,6 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     openedChildSession,
     openChildSession,
     returnToParentSession,
-    pendingApproval,
     connection,
     setDraftText,
     submit,
@@ -217,13 +216,12 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
   const delegationReason = detailExtended?.childDelegationDisabledReason ?? delegationDisabledReason(detail);
   const defaultChildProfileId = detailExtended?.defaultChildProfileId ?? null;
   const delegationDisabled = !selectedSessionId || !delegationParentRunId;
-  const compactDisabled = !selectedSessionId || isRunning || isPaused || isWaitingApproval || isCompacting || messages.length === 0;
+  const compactDisabled = !selectedSessionId || !canMutateSession || messages.length === 0;
 
   const showReconnectBanner = connection === 'reconnecting' || streamGap || transportExhausted;
   // Single authoritative predicate shared by initial scroll, contentRevision scroll, and render.
   const showWelcome = messages.length === 0
     && !suspension
-    && !pendingApproval
     && unknownOutcomes.length === 0
     && guardrailNotices.length === 0
     && children.length === 0
@@ -422,7 +420,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       >
         <MessageItem
           message={message}
-          branchDisabled={isRunning || isPaused || isWaitingApproval || isCompacting}
+          branchDisabled={!canMutateSession}
           onBranch={branchTo}
           onPreviewAttachment={setPreviewAttachment}
           onJumpToEntry={handleJumpToEntry}
@@ -623,6 +621,25 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       >
         <div className="space-y-1">
           <div className="px-2.5 py-1.5 text-[11px] font-semibold text-faint">快捷操作</div>
+          {isExtraTightHeader && (interactionState.canPause || interactionState.canResume) && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={pauseBusy}
+              onClick={() => {
+                setOverflowOpen(false);
+                void handlePauseToggle();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-ink transition-colors hover:bg-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {pauseBusy
+                ? <LoaderCircle className="h-4 w-4 shrink-0 animate-spin text-accent" aria-hidden="true" />
+                : interactionState.canResume
+                  ? <Play className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
+                  : <Pause className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />}
+              <span className="min-w-0 flex-1 truncate">{interactionState.canResume ? '继续运行' : '暂停运行'}</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -799,7 +816,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
       )}
 
       <AttachmentDropZone
-        disabled={isWaitingApproval || isRunning || isPaused || isCompacting || submitting}
+        disabled={!canMutateSession || submitting}
         onFiles={attachments.addFiles}
         title={attachmentPolicy.dropTitle}
         description={attachmentPolicy.formatSummary ? `支持 ${attachmentPolicy.formatSummary}` : '当前模型仅支持纯文本输入'}

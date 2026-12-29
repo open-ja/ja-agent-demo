@@ -132,7 +132,7 @@ class DemoRuntimeManagerTest {
         try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             DemoRuntimeManager manager = harness.manager();
             String customPrompt = "CUSTOM-PROFILE-PROMPT-2026";
-            RuntimeConfigUpdate update = new RuntimeConfigUpdate(
+            RuntimeConfigUpdate update = configUpdate(
                     RuntimeConfig.DEMO_MODE,
                     null,
                     null,
@@ -163,7 +163,7 @@ class DemoRuntimeManagerTest {
                 request -> new MockModelProvider().enqueueText("ok"));
         try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             DemoRuntimeManager manager = harness.manager();
-            RuntimeConfigUpdate update = new RuntimeConfigUpdate(
+            RuntimeConfigUpdate update = configUpdate(
                     RuntimeConfig.LIVE_MODE,
                     "custom-gateway",
                     ModelApi.OPENAI_COMPLETIONS,
@@ -1191,130 +1191,22 @@ class DemoRuntimeManagerTest {
         assertThat(bounded.size()).isEqualTo(OutputMetadataCache.DEFAULT_CAPACITY);
     }
 
-    /** Verifies legacy POST /runs steer/follow-up routes share idempotency and stale-run conflict checks. */
+    /** Verifies legacy mode=steer and mode=follow-up on startOrEnqueueRun are rejected loudly. */
     @Test
-    void legacyStartOrEnqueueSteerAndFollowUpRejectStaleRunAndDeduplicateOperationKey()
-            throws Exception {
-        TestProvider provider = new TestProvider(request -> new MockModelProvider()
-                .enqueueDelay(Duration.ofSeconds(5))
-                .enqueueText("done"));
+    void legacyStartOrEnqueueSteerAndFollowUpModesAreRejected() throws Exception {
+        TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("done"));
         try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             DemoRuntimeManager manager = harness.manager();
-            String sessionId = manager.createSession("legacy-steer-guard", DEFAULT_OP).sessionId();
-            StoredRun active = manager.startOrEnqueueRun(
-                    sessionId, "slow run", List.of(), "general-assistant", null, "legacy-start-1",
-                    "start", null, null, null, false, DEFAULT_OP).run();
+            String sessionId = manager.createSession("reject-legacy-mode", DEFAULT_OP).sessionId();
 
-            var first = manager.startOrEnqueueRun(
-                    sessionId, "focus on latency", List.of(), null, null, "legacy-steer-1",
-                    "steer", null, null, null, false, DEFAULT_OP);
-            var replay = manager.startOrEnqueueRun(
-                    sessionId, "focus on latency", List.of(), null, null, "legacy-steer-1",
-                    "steer", null, null, null, false, DEFAULT_OP);
-            assertThat(replay.run().runId()).isEqualTo(first.run().runId());
-            assertThat(replay.operationKey()).isEqualTo("legacy-steer-1");
-
-            assertThatThrownBy(() -> manager.startOrEnqueueRun(
-                    sessionId, "conflicting text", List.of(), null, null, "legacy-steer-1",
-                    "steer", null, null, null, false, DEFAULT_OP))
-                    .isInstanceOf(SessionConflictException.class);
-
-            manager.sendCommand(sessionId, active.runId(), "CANCEL", null, "stop", "legacy-cancel", DEFAULT_OP);
-            awaitTerminal(manager, sessionId, active.runId(), DEFAULT_OP);
-
-            assertThatThrownBy(() -> manager.startOrEnqueueRun(
-                    sessionId, "too late steer", List.of(), null, null, "legacy-steer-2",
-                    "steer", null, null, null, false, DEFAULT_OP))
-                    .isInstanceOf(SessionConflictException.class);
-            assertThatThrownBy(() -> manager.startOrEnqueueRun(
-                    sessionId, "too late follow-up", List.of(), null, null, "legacy-followup-1",
-                    "follow-up", null, null, null, false, DEFAULT_OP))
-                    .isInstanceOf(SessionConflictException.class);
-        }
-    }
-
-    /**
-     * Verifies legacy POST /runs steer idempotency stays pinned to Run A after Run A completes
-     * and Run B starts, never leaking Run A's steer text into Run B.
-     */
-    @Test
-    void legacySteerRetryAfterRunCompletedAndNewRunStartedDoesNotLeakIntoRunB() throws Exception {
-        CountDownLatch runAEntered = new CountDownLatch(1);
-        CountDownLatch runARelease = new CountDownLatch(1);
-        CountDownLatch runBEntered = new CountDownLatch(1);
-        CountDownLatch runBRelease = new CountDownLatch(1);
-        List<String> seenRunBMessages = java.util.Collections.synchronizedList(new ArrayList<>());
-        TestProvider provider = new TestProvider(request -> {
-            String rendered = request.messages().toString();
-            if (rendered.contains("run-b task")) {
-                seenRunBMessages.add(rendered);
-                runBEntered.countDown();
-                try {
-                    runBRelease.await(5, TimeUnit.SECONDS);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-                return new MockModelProvider().enqueueText("run-b done");
+            for (String legacyMode : List.of("steer", "follow-up", "STEER", "unknown")) {
+                assertThatThrownBy(() -> manager.startOrEnqueueRun(
+                        sessionId, "text", List.of(), null, null, "legacy-" + legacyMode,
+                        legacyMode, null, null, null, false, DEFAULT_OP))
+                        .isInstanceOf(JaException.class)
+                        .extracting(error -> ((JaException) error).errorCode())
+                        .isEqualTo(JaErrorCode.INVALID_ARGUMENT);
             }
-            if (rendered.contains("run-a task") && !rendered.contains("steer-A-text")) {
-                runAEntered.countDown();
-                try {
-                    runARelease.await(5, TimeUnit.SECONDS);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-            return new MockModelProvider().enqueueText("run-a done");
-        });
-        try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
-            DemoRuntimeManager manager = harness.manager();
-            String sessionId = manager.createSession("legacy-steer-boundary", DEFAULT_OP).sessionId();
-            StoredRun runA = manager.startOrEnqueueRun(
-                    sessionId, "run-a task", List.of(), "general-assistant", null, "run-a-start",
-                    "start", null, null, null, false, DEFAULT_OP).run();
-            assertThat(runAEntered.await(5, TimeUnit.SECONDS)).isTrue();
-
-            var first = manager.startOrEnqueueRun(
-                    sessionId, "steer-A-text", List.of(), null, null, "steer-A",
-                    "steer", null, null, null, false, DEFAULT_OP);
-            assertThat(first.run().runId()).isEqualTo(runA.runId());
-
-            runARelease.countDown();
-            StoredRun completedA = awaitTerminal(manager, sessionId, runA.runId(), DEFAULT_OP);
-            assertThat(completedA.state()).isEqualTo(RunState.COMPLETED);
-
-            StoredRun runB = manager.startOrEnqueueRun(
-                    sessionId, "run-b task", List.of(), "general-assistant", null, "run-b-start",
-                    "start", null, null, null, false, DEFAULT_OP).run();
-            assertThat(runBEntered.await(5, TimeUnit.SECONDS)).isTrue();
-
-            var replayed = manager.startOrEnqueueRun(
-                    sessionId, "steer-A-text", List.of(), null, null, "steer-A",
-                    "steer", null, null, null, false, DEFAULT_OP);
-            assertThat(replayed.run().runId()).isEqualTo(runA.runId());
-            assertEquals(RunState.COMPLETED.name(), replayed.state());
-            assertThat(replayed.operationKey()).isEqualTo("steer-A");
-
-            assertThatThrownBy(() -> manager.startOrEnqueueRun(
-                    sessionId, "conflicting-steer-text", List.of(), null, null, "steer-A",
-                    "steer", null, null, null, false, DEFAULT_OP))
-                    .isInstanceOf(SessionConflictException.class);
-
-            runBRelease.countDown();
-            StoredRun completedB = awaitTerminal(manager, sessionId, runB.runId(), DEFAULT_OP);
-            assertThat(completedB.state()).isEqualTo(RunState.COMPLETED);
-            assertThat(seenRunBMessages)
-                    .hasSize(1)
-                    .allSatisfy(msg -> {
-                        int runBIndex = msg.indexOf("run-b task");
-                        assertThat(runBIndex).isGreaterThanOrEqualTo(0);
-                        // Historical Run A turn remains in session context, but no steer-A-text is
-                        // injected after Run B starts (and Run B finishes in a single model call).
-                        assertThat(msg.substring(runBIndex)).doesNotContain("steer-A-text");
-                    });
-        } finally {
-            runARelease.countDown();
-            runBRelease.countDown();
         }
     }
 
@@ -1453,7 +1345,7 @@ class DemoRuntimeManagerTest {
         TestProvider provider = new TestProvider(request -> new MockModelProvider().enqueueText("ok"));
         try (Harness harness = Harness.create(new InMemoryAgentStore(), provider, List.of())) {
             DemoRuntimeManager manager = harness.manager();
-            RuntimeConfigUpdate sequential = new RuntimeConfigUpdate(
+            RuntimeConfigUpdate sequential = configUpdate(
                     RuntimeConfig.DEMO_MODE,
                     "demo",
                     DemoSimulatedProvider.API,
@@ -1595,7 +1487,7 @@ class DemoRuntimeManagerTest {
     }
 
     private static RuntimeConfigUpdate switchRouteUpdate() {
-        return new RuntimeConfigUpdate(
+        return configUpdate(
                 RuntimeConfig.LIVE_MODE,
                 "magpie",
                 "openai-completions",
@@ -1605,6 +1497,43 @@ class DemoRuntimeManagerTest {
                 null,
                 ToolExecutionMode.PARALLEL,
                 12,
+                null,
+                null);
+    }
+
+    /** Test helper invoking the canonical 21-arg {@link RuntimeConfigUpdate} constructor. */
+    private static RuntimeConfigUpdate configUpdate(
+            String mode,
+            String provider,
+            String api,
+            String model,
+            String endpoint,
+            ThinkingLevel thinkingLevel,
+            String systemPrompt,
+            ToolExecutionMode toolExecutionMode,
+            Integer maxTurns,
+            String apiKey,
+            Boolean clearApiKey) {
+        return new RuntimeConfigUpdate(
+                mode,
+                provider,
+                api,
+                model,
+                endpoint,
+                thinkingLevel,
+                systemPrompt,
+                toolExecutionMode,
+                maxTurns,
+                apiKey,
+                clearApiKey,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
                 null,
                 null);
     }
@@ -1636,7 +1565,7 @@ class DemoRuntimeManagerTest {
             try {
                 // Hot-swap must reject with conflict while manual compaction holds the reservation.
                 assertThatThrownBy(() -> manager.updateConfig(
-                        new RuntimeConfigUpdate(
+                        configUpdate(
                                 RuntimeConfig.DEMO_MODE, null, null, null, null,
                                 ThinkingLevel.LOW, null, null, null, null, null)))
                         .isInstanceOf(SessionConflictException.class);
@@ -1649,7 +1578,7 @@ class DemoRuntimeManagerTest {
 
             // After compaction finishes and releases its reservation, hot-swap succeeds cleanly.
             RuntimeConfig updated = manager.updateConfig(
-                    new RuntimeConfigUpdate(
+                    configUpdate(
                             RuntimeConfig.DEMO_MODE, null, null, null, null,
                             ThinkingLevel.LOW, null, null, null, null, null));
             assertThat(updated.thinkingLevel()).isEqualTo(ThinkingLevel.LOW);
@@ -1811,7 +1740,8 @@ class DemoRuntimeManagerTest {
                     refundLedger,
                     auditMiddleware,
                     emptyProvider(),
-                    emptyProvider());
+                    emptyProvider(),
+                    null);
         }
 
         static Harness create(AgentStore store, ModelProvider provider, List<AgentTool> tools) {

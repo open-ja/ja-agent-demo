@@ -9,7 +9,6 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ToolMetricsVi
 import io.github.kongweiguang.ja.observability.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.observability.micrometer.MicrometerAgentMetrics;
 import io.micrometer.core.instrument.Counter;
-import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.distribution.CountAtBucket;
@@ -21,7 +20,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
-import java.util.function.LongSupplier;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -92,8 +90,9 @@ public class DemoObservabilityService {
         }
         try {
             DemoRuntimeManager.RunStateCounts counts = runtimeManager.runStateCounts();
-            long activeRuns = gauge(MicrometerAgentMetrics.RUN_ACTIVE, counts::activeRuns);
-            long waitingRuns = gauge(MicrometerAgentMetrics.RUN_WAITING, counts::waitingRuns);
+            // Always use durable store aggregation so stale in-process gauges cannot drift.
+            long activeRuns = Math.max(0L, counts.activeRuns());
+            long waitingRuns = Math.max(0L, counts.waitingRuns());
             long unknownOutcomeRuns = counts.unknownOutcomeRuns();
             BigDecimal totalEstimatedCost = counts.totalEstimatedCost();
             long completedRuns = Math.round(
@@ -174,18 +173,6 @@ public class DemoObservabilityService {
         } catch (RuntimeException error) {
             return unavailable(capturedAt);
         }
-    }
-
-    /** Returns a gauge value and falls back to the authoritative store query when absent. */
-    private long gauge(String name, LongSupplier fallback) {
-        Gauge gauge = meterRegistry.find(name).gauge();
-        if (gauge != null) {
-            double value = gauge.value();
-            if (Double.isFinite(value)) {
-                return Math.max(0L, Math.round(value));
-            }
-        }
-        return Math.max(0L, fallback.getAsLong());
     }
 
     /** Sums every counter matching the meter name and optional single tag filter. */

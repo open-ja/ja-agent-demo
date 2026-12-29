@@ -417,7 +417,6 @@ test('P2 #20: wire normalizers align pendingSuspensionCount, suspension, and sum
     updatedAt: '',
   });
   assert.equal(summary.pendingSuspensionCount, 3);
-  assert.equal(summary.pendingApprovalCount, 3);
 
   const detail = normalizeSessionDetail({
     sessionId: 's1',

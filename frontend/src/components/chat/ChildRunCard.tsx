@@ -38,8 +38,17 @@ interface ChildStateMeta {
 /** Maps every child run lifecycle state to a distinct badge tone and live indicator. */
 function childStateMeta(state: string): ChildStateMeta {
   const normalized = (state ?? '').toUpperCase();
+  if (normalized === 'ACCEPTED') {
+    return { kind: 'running', label: '已接受', badgeClassName: 'bg-accent/10 text-accent', dotClassName: 'bg-accent', pulse: true };
+  }
   if (normalized === 'RUNNING' || normalized === 'IN_PROGRESS' || normalized === 'ACTIVE') {
     return { kind: 'running', label: '正在工作', badgeClassName: 'bg-accent/10 text-accent', dotClassName: 'bg-accent', pulse: true };
+  }
+  if (normalized === 'PAUSED') {
+    return { kind: 'waiting', label: '已暂停', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: false };
+  }
+  if (normalized === 'OUTCOME_UNKNOWN') {
+    return { kind: 'failed', label: '结果未知', badgeClassName: 'bg-danger/10 text-danger', dotClassName: 'bg-danger', pulse: true };
   }
   if (normalized === 'CANCEL_REQUESTED') {
     return { kind: 'cancel_requested', label: '正在取消…', badgeClassName: 'bg-warning/10 text-warning', dotClassName: 'bg-warning', pulse: true };

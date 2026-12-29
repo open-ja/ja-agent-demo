@@ -481,7 +481,6 @@ export function useSessionCatalog(options: CatalogOptions) {
           suspendedRunId: null,
           runState: null,
           suspension: null,
-          pendingApproval: null,
           messages: [],
           children: [],
         },

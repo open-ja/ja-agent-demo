@@ -129,3 +129,73 @@ export function formatToolOutputBytes(bytes: number | undefined): string | null 
   const mb = bytes / (1024 * 1024);
   return `${mb.toFixed(1)} MB`;
 }
+
+export interface ToolOutputFooterInput {
+  activeQuery: string;
+  startLine: number;
+  loading: boolean;
+  slice: {
+    startLine: number;
+    endLine: number;
+    totalLines: number;
+    truncated: boolean;
+    totalMatches: number;
+  } | null;
+  fallbackTotalLines?: number;
+}
+
+export interface ToolOutputFooterState {
+  isSearching: boolean;
+  showPagination: boolean;
+  canPrev: boolean;
+  canNext: boolean;
+  summaryText: string;
+  truncationHint: string | null;
+}
+
+/**
+ * Computes footer summary and pagination visibility for `ToolOutputDrawer`.
+ * Search mode ignores `startLine` on the backend, so line-offset Previous/Next
+ * controls are hidden and replaced with a match-range summary.
+ *
+ * @author kongweiguang
+ */
+export function resolveToolOutputFooterState(input: ToolOutputFooterInput): ToolOutputFooterState {
+  const isSearching = Boolean(input.activeQuery.trim());
+  const totalLines = input.slice?.totalLines ?? input.fallbackTotalLines;
+  if (!input.slice) {
+    return {
+      isSearching,
+      showPagination: !isSearching,
+      canPrev: false,
+      canNext: false,
+      summaryText: '—',
+      truncationHint: null,
+    };
+  }
+  const rangeStart = input.slice.startLine;
+  const rangeEnd = input.slice.endLine;
+  const totalSuffix = totalLines !== undefined ? ` / 共 ${totalLines.toLocaleString()} 行` : '';
+  if (isSearching) {
+    return {
+      isSearching: true,
+      showPagination: false,
+      canPrev: false,
+      canNext: false,
+      summaryText: `命中 ${input.slice.totalMatches} 处（分布于第 ${rangeStart}–${rangeEnd} 行${totalSuffix}）`,
+      truncationHint: input.slice.truncated ? '匹配结果最多显示 200 条' : null,
+    };
+  }
+  const canPrev = input.startLine > 1 && !input.loading;
+  const canNext = Boolean(
+    input.slice.truncated || (totalLines !== undefined && input.slice.endLine < totalLines),
+  ) && !input.loading;
+  return {
+    isSearching: false,
+    showPagination: true,
+    canPrev,
+    canNext,
+    summaryText: `第 ${rangeStart}–${rangeEnd} 行${totalSuffix}`,
+    truncationHint: null,
+  };
+}

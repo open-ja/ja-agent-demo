@@ -67,85 +67,6 @@ public record RuntimeConfig(
     private static final Set<String> SUPPORTED_SUMMARY_MODES = Set.of(
             "auto", "model", "deterministic");
 
-    /** Backward-compatible constructor deriving authenticationMode and default compaction settings. */
-    public RuntimeConfig(
-            String mode,
-            String provider,
-            String api,
-            String model,
-            String endpoint,
-            ThinkingLevel thinkingLevel,
-            String systemPrompt,
-            ToolExecutionMode toolExecutionMode,
-            int maxTurns,
-            String credentialId) {
-        this(
-                mode,
-                provider,
-                api,
-                model,
-                endpoint,
-                thinkingLevel,
-                systemPrompt,
-                toolExecutionMode,
-                maxTurns,
-                credentialId,
-                deriveAuthenticationMode(credentialId),
-                DEFAULT_AUTO_COMPACT_ENABLED,
-                DEFAULT_CONTEXT_WINDOW_TOKENS,
-                DEFAULT_OUTPUT_RESERVE_TOKENS,
-                DEFAULT_AUTO_COMPACT_THRESHOLD,
-                DEFAULT_KEEP_RECENT_TOKENS,
-                DEFAULT_KEEP_RECENT_TURNS,
-                DEFAULT_SUMMARY_MODE,
-                DEFAULT_OBSERVATION_PRUNING_ENABLED,
-                DEFAULT_OVERFLOW_RECOVERY_ENABLED);
-    }
-
-    /** Backward-compatible constructor deriving authenticationMode from credentialId. */
-    public RuntimeConfig(
-            String mode,
-            String provider,
-            String api,
-            String model,
-            String endpoint,
-            ThinkingLevel thinkingLevel,
-            String systemPrompt,
-            ToolExecutionMode toolExecutionMode,
-            int maxTurns,
-            String credentialId,
-            boolean autoCompactEnabled,
-            int contextWindowTokens,
-            int outputReserveTokens,
-            double autoCompactThreshold,
-            int keepRecentTokens,
-            int keepRecentTurns,
-            String summaryMode,
-            boolean observationPruningEnabled,
-            boolean overflowRecoveryEnabled) {
-        this(
-                mode,
-                provider,
-                api,
-                model,
-                endpoint,
-                thinkingLevel,
-                systemPrompt,
-                toolExecutionMode,
-                maxTurns,
-                credentialId,
-                deriveAuthenticationMode(credentialId),
-                autoCompactEnabled,
-                contextWindowTokens,
-                outputReserveTokens,
-                autoCompactThreshold,
-                keepRecentTokens,
-                keepRecentTurns,
-                summaryMode,
-                observationPruningEnabled,
-                overflowRecoveryEnabled);
-    }
-
     /** Normalizes and validates every non-secret value at the application boundary. */
     public RuntimeConfig {
         api = requireText(api, "api", 64).toLowerCase(Locale.ROOT);
@@ -213,7 +134,17 @@ public record RuntimeConfig(
                 DEFAULT_PROMPT,
                 ToolExecutionMode.PARALLEL,
                 12,
-                "DEMO_API_KEY");
+                "DEMO_API_KEY",
+                AUTH_API_KEY,
+                DEFAULT_AUTO_COMPACT_ENABLED,
+                DEFAULT_CONTEXT_WINDOW_TOKENS,
+                DEFAULT_OUTPUT_RESERVE_TOKENS,
+                DEFAULT_AUTO_COMPACT_THRESHOLD,
+                DEFAULT_KEEP_RECENT_TOKENS,
+                DEFAULT_KEEP_RECENT_TURNS,
+                DEFAULT_SUMMARY_MODE,
+                DEFAULT_OBSERVATION_PRUNING_ENABLED,
+                DEFAULT_OVERFLOW_RECOVERY_ENABLED);
     }
 
     /** Maps Starter, demo, and optional environment compaction properties into one validated route. */

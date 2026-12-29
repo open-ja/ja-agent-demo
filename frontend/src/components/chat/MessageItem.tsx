@@ -139,7 +139,7 @@ export function MessageItem({ message, branchDisabled, onBranch, onPreviewAttach
         )}
         {(userText || attachments.length === 0) && (
           <div className={cn(
-            'max-w-[88%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-[#4f46e5] px-4 py-3 text-[14px] leading-6 text-white shadow-sm ring-1 ring-black/5 sm:max-w-[78%]',
+            'max-w-[88%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-[rgb(var(--accent-solid))] px-4 py-3 text-[14px] leading-6 text-[rgb(var(--on-accent-solid))] shadow-sm ring-1 ring-black/5 sm:max-w-[78%]',
             message.pending && 'opacity-75',
           )}>
             {userText}

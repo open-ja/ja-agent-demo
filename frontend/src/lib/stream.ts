@@ -111,7 +111,13 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
   }
 
   if (normalizedName === 'run.paused') {
-    return { ...state, phase: 'PAUSED' };
+    return {
+      ...state,
+      phase: 'PAUSED',
+      suspended: false,
+      paused: true,
+      connection: event.deliveryMode === 'REPLAY' ? state.connection : 'closed',
+    };
   }
 
   if (normalizedName === 'guardrail.triggered') {
@@ -595,7 +601,7 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
       ...withRunningTools,
       phase: 'RUNNING',
       suspended: false,
-      pendingApproval: null,
+      paused: false,
       suspension: null,
       connection: 'connected',
       error: null,
@@ -709,8 +715,8 @@ function applyStreamEvent(state: StreamState, eventName: string, event: AgentStr
       terminal: true,
       phase: isCompleted ? 'COMPLETED' : isFailed ? 'FAILED' : 'CANCELLED',
       suspended: false,
+      paused: false,
       streamGap: false,
-      pendingApproval: null,
       suspension: null,
       correctionStatus: null,
       isCompacting: false,
@@ -971,7 +977,7 @@ export function emptyStream(sessionId: string, runId: string, connection: Connec
     transportCursor: null,
     streamGap: false,
     suspended: false,
-    pendingApproval: null,
+    paused: false,
     suspension: null,
     budget: null,
     unknownOutcomes: [],

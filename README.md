@@ -3,12 +3,12 @@
 # Ja Agent Demo
 
 [![OpenJa](https://img.shields.io/badge/Community-OpenJa-06D6E8.svg)](https://github.com/open-ja)
-[![Ja Core](https://img.shields.io/badge/Framework-Ja%200.3.3-111316.svg)](https://github.com/open-ja/ja)
+[![Ja Core](https://img.shields.io/badge/Framework-Ja%200.3.4-111316.svg)](https://github.com/open-ja/ja)
 [![Docs](https://img.shields.io/badge/Docs-Starlight-111827.svg)](https://open-ja.github.io/ja-docs/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#快速启动本机-magpie-零配置)
 
-`ja-agent-demo` 是 **[OpenJa](https://github.com/open-ja)** 社区下 `io.github.kongweiguang:ja-agent-*` 的独立参考应用：后端使用 Java 21、Spring Boot 3.5 和真实 [Ja Agent Runtime](https://github.com/open-ja/ja)（[官方文档](https://open-ja.github.io/ja-docs/)），前端使用 Vite。兼容协议 API 包括 OpenAI Completions / Responses、Anthropic Messages、DeepSeek（OpenAI-compatible）和 Google Gemini。
+`ja-agent-demo` 是 **[OpenJa](https://github.com/open-ja)** 社区下 `io.github.kongweiguang:ja-*`（`0.3.4`）的独立参考应用：后端使用 Java 21、Spring Boot 3.5 与真实 [Ja Agent Runtime](https://github.com/open-ja/ja)（[官方文档](https://open-ja.github.io/ja-docs/)），引入短坐标模块 `ja-spring-boot-starter`、`ja-store-jdbc`、`ja-store-local`、`ja-skills`、`ja-mcp`、`ja-observability` 与 `ja-testkit`，前端使用 Vite。兼容协议 API 包括 OpenAI Completions / Responses、Anthropic Messages、DeepSeek（OpenAI-compatible）和 Google Gemini。
 
 - Maven 后端：`backend/`，独立 Maven 工程，根包 `io.github.kongweiguang.ja.demo`
 - 前端：`frontend/`，独立前端工程；后端不修改该目录
@@ -42,7 +42,7 @@ pnpm dev -- --host 127.0.0.1
 
 Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后端默认为 `http://127.0.0.1:8088`。后端已允许这两个开发源及 `Last-Event-ID`、`X-Request-Id` 请求头。
 
-默认使用文件 H2：`jdbc:h2:file:./data/ja-demo;AUTO_SERVER=TRUE;MODE=PostgreSQL`（由 `JdbcAgentSchema.install` 安装 `ja_schema_version` + 10 张存储表）。工作目录不同会改变相对目录；生产建议显式设置绝对 JDBC URL。重启后会话与分支历史保留。
+默认使用统一存储配置 `ja.storage.mode: jdbc`（`ja.storage.local.dir: ./data/ja-data`），数据库采用文件 H2：`jdbc:h2:file:./data/ja-demo;AUTO_SERVER=TRUE;MODE=PostgreSQL`（由 `JdbcAgentSchema.install` 安装 `ja_schema_version` + 11 张存储表，共 12 表且零数据库 BLOB，含 `ja_run_command`），二进制附件与卸载工具输出由 `ja-store-local` 落在本地单层 64 字符 SHA-256 分区目录。工作目录不同会改变相对目录；生产建议显式设置绝对 JDBC URL。重启后会话与分支历史保留。
 
 ## 密钥解析与安全边界
 
@@ -105,13 +105,16 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 - 创建与查询运行：`POST /sessions/{sid}/runs`（支持 `application/json` 与 `multipart/form-data`，通过 `operationKey` 保证幂等，返回 `202`）、`GET /sessions/{sid}/runs/{rid}`（权威 `RunSnapshot`）、`GET /sessions/{sid}/runs/{rid}/output`
 - 双游标 SSE 流：`GET /sessions/{sid}/runs/{rid}/events` 返回 `text/event-stream` 与 `X-Ja-Stream-Epoch`，支持 `Last-Event-ID` 与 `afterCursor`（`journalCursor:streamEpoch:liveSequence`）；连接断开或超时仅释放订阅，不会取消后台运行
 - 命令、审批、子任务与未知结果核对：
-  - `POST /sessions/{sid}/runs/{rid}/commands`（`STEER` / `FOLLOW_UP` / `CANCEL`）
+  - `POST /sessions/{sid}/runs/{rid}/commands`（`STEER` / `FOLLOW_UP` / `PAUSE` / `RESUME` / `CANCEL`）
   - `GET /sessions/{sid}/runs/{rid}/suspension`、`POST /sessions/{sid}/runs/{rid}/suspension/items/{iid}`
   - `GET/POST /sessions/{sid}/runs/{rid}/children`、`POST /sessions/{sid}/runs/{rid}/children/wait`、`POST /sessions/{sid}/runs/{rid}/children/{cid}/cancel`
   - `GET /sessions/{sid}/runs/{rid}/outcomes`、`POST /sessions/{sid}/runs/{rid}/outcomes/{intentId}`
 
-### Ja 0.3.3 关键语义与对齐说明
+### Ja 0.3.4 关键语义与对齐说明
 
+- **短坐标与 12 表零 BLOB 存储**：后端依赖已切换为 `io.github.kongweiguang:ja-*` `0.3.4` 短坐标与统一 `ja.storage.*` 配置；`ja-store-jdbc` 安装 12 张表（含 `ja_run_command`，零 DB BLOB，标量 `estimated_cost_currency`/`estimated_cost_amount` + `idx_ja_run_cost`），附件与卸载工具输出由 `ja-store-local`（单层 64 字符 SHA-256 分区目录）管理。
+- **持久控制命令、`PAUSED` 与 `EXTERNAL_CALL`**：`STEER`、`FOLLOW_UP`、`PAUSE` 与 `RESUME` 均经 `ja_run_command` 持久化；支持安全边界暂停/恢复（`RunState.PAUSED`）以及客户端执行的外部工具委派（`SuspensionKind.EXTERNAL_CALL` / `browser_capture_context`）。
+- **内置内容守卫与大输出卸载**：默认启用 `PromptInjectionGuardrail`（`BLOCK`）、`PiiRedactionGuardrail` 与工具输出卸载（`OffloadingToolOutputProjector` + `read_tool_output`）。
 - **`CANCEL_REQUESTED` 与 `CANCELLED` 分离**：取消请求通过 `CancelResult` 区分意图落盘（`CANCEL_REQUESTED`，活动节点仍会续租并安全提交已确认工具事实）与终态已确认（`CANCELLED`）；子任务取消同样返回真实状态。前端与子任务父句柄选择严格区分两者，不把 `CANCEL_REQUESTED` 当作已完成取消或可用父 Run。
 - **`maxCost` 预算与 `CostEstimator`**：Demo Profile 配置了 `maxCost`（USD `1.00` / `5.00`），运行时通过 `DEMO_COST_ESTIMATOR`（`CostEstimator`）满足 `REQUIRE_PRICING` 定价校验并在视图层展示预算比例。
 - **回放标识 `deliveryMode` 与未知结果码 `C0409`**：SSE 帧载荷携带 `deliveryMode`（`REPLAY` | `LIVE`），前端在重放历史挂起/未知结果里程碑（`run.suspended` / `run.outcome_unknown`）时不提前断流，仅在实时挂起/未知结果处暂停；启动提交结果不确定时返回 `RUN_ADMISSION_OUTCOME_UNKNOWN`（`C0409`），调用方应按原 `operationKey` 通过 `GET /sessions/{sessionId}/operations/{operationKey}` 核对，不得换 key 盲目重试。

@@ -189,7 +189,7 @@ class DemoCredentialResolverTest {
         DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
 
         // Arbitrary custom gateway: no env secret may be sent.
-        RuntimeConfig customGateway = new RuntimeConfig(
+        RuntimeConfig customGateway = route(
                 RuntimeConfig.LIVE_MODE,
                 "openai",
                 "openai-completions",
@@ -205,7 +205,7 @@ class DemoCredentialResolverTest {
         assertThat(resolver.status(customGateway).hasApiKey()).isFalse();
 
         // Trusted canonical OpenAI origin: env fallback is allowed.
-        RuntimeConfig officialOpenAi = new RuntimeConfig(
+        RuntimeConfig officialOpenAi = route(
                 RuntimeConfig.LIVE_MODE,
                 "openai",
                 "openai-completions",
@@ -220,7 +220,7 @@ class DemoCredentialResolverTest {
         assertThat(resolver.resolve(officialOpenAi.credentialId())).contains(OPENAI_KEY);
 
         // Trusted canonical DeepSeek origin: DeepSeek key is allowed, OpenAI key is not leaked.
-        RuntimeConfig officialDeepSeek = new RuntimeConfig(
+        RuntimeConfig officialDeepSeek = route(
                 RuntimeConfig.LIVE_MODE,
                 "deepseek",
                 "openai-completions",
@@ -236,7 +236,7 @@ class DemoCredentialResolverTest {
                 .contains("sk-test-deepseek-not-real-0008");
 
         // A custom DeepSeek-compatible gateway on a non-canonical host gets nothing.
-        RuntimeConfig customDeepSeekGateway = new RuntimeConfig(
+        RuntimeConfig customDeepSeekGateway = route(
                 RuntimeConfig.LIVE_MODE,
                 "deepseek",
                 "openai-completions",
@@ -260,12 +260,12 @@ class DemoCredentialResolverTest {
         MockEnvironment environment = new MockEnvironment();
         DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
 
-        RuntimeConfig completions = new RuntimeConfig(
+        RuntimeConfig completions = route(
                 RuntimeConfig.LIVE_MODE, "openai", "openai-completions", "gpt-4.1-mini",
                 "https://api.openai.com/v1/chat/completions",
                 ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
                 12, "OPENAI_API_KEY");
-        RuntimeConfig responses = new RuntimeConfig(
+        RuntimeConfig responses = route(
                 RuntimeConfig.LIVE_MODE, "openai", "openai-responses", "gpt-4.1-mini",
                 "https://api.openai.com/v1/responses",
                 ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
@@ -291,12 +291,12 @@ class DemoCredentialResolverTest {
         MockEnvironment environment = new MockEnvironment();
         DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
 
-        RuntimeConfig openai = new RuntimeConfig(
+        RuntimeConfig openai = route(
                 RuntimeConfig.LIVE_MODE, "openai", "openai-completions", "gpt-4.1-mini",
                 "https://api.openai.com/v1/chat/completions",
                 ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
                 12, "OPENAI_API_KEY");
-        RuntimeConfig customProvider = new RuntimeConfig(
+        RuntimeConfig customProvider = route(
                 RuntimeConfig.LIVE_MODE, "my-custom-provider", "openai-completions", "gpt-4.1-mini",
                 "https://api.openai.com/v1/chat/completions",
                 ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
@@ -343,7 +343,7 @@ class DemoCredentialResolverTest {
         environment.setProperty("JA_LLM_API_KEY", UNIVERSAL_KEY);
         DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
 
-        RuntimeConfig arbitraryPort = new RuntimeConfig(
+        RuntimeConfig arbitraryPort = route(
                 RuntimeConfig.LIVE_MODE, "openai", "openai-completions", "gpt-4.1-mini",
                 "https://api.openai.com:8443/v1/chat/completions",
                 ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
@@ -364,7 +364,7 @@ class DemoCredentialResolverTest {
         MockEnvironment environment = new MockEnvironment();
         DemoCredentialResolver resolver = new DemoCredentialResolver(new DemoProperties(), environment);
 
-        RuntimeConfig upperRoute = new RuntimeConfig(
+        RuntimeConfig upperRoute = route(
                 RuntimeConfig.LIVE_MODE, "magpie", "openai-completions",
                 RuntimeConfig.DEFAULT_MAGPIE_MODEL, LOCAL_ENDPOINT,
                 ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
@@ -373,7 +373,7 @@ class DemoCredentialResolverTest {
         assertThat(resolver.resolve("MAGPIE_API_KEY")).contains(MANUAL_KEY);
 
         // Same route but credential id in a different case: the manual secret must NOT match.
-        RuntimeConfig lowerRoute = new RuntimeConfig(
+        RuntimeConfig lowerRoute = route(
                 RuntimeConfig.LIVE_MODE, "magpie", "openai-completions",
                 RuntimeConfig.DEFAULT_MAGPIE_MODEL, LOCAL_ENDPOINT,
                 ThinkingLevel.HIGH, RuntimeConfig.DEFAULT_PROMPT, ToolExecutionMode.PARALLEL,
@@ -487,7 +487,7 @@ class DemoCredentialResolverTest {
         DemoCredentialResolver resolver = new DemoCredentialResolver(properties, environment);
 
         for (String placeholder : new String[] {"{model}", "{modelId}"}) {
-            RuntimeConfig gemini = new RuntimeConfig(
+            RuntimeConfig gemini = route(
                     RuntimeConfig.LIVE_MODE,
                     "google",
                     "google-gemini",
@@ -516,7 +516,7 @@ class DemoCredentialResolverTest {
         DemoProperties properties = new DemoProperties();
         properties.setReadLocalPiAuth(false);
         DemoCredentialResolver resolver = new DemoCredentialResolver(properties, new MockEnvironment());
-        RuntimeConfig liveRoute = new RuntimeConfig(
+        RuntimeConfig liveRoute = route(
                 RuntimeConfig.LIVE_MODE,
                 "openai",
                 "openai-completions",
@@ -530,7 +530,7 @@ class DemoCredentialResolverTest {
         resolver.bind(liveRoute, MANUAL_KEY, false);
         assertEquals(true, resolver.status(liveRoute).hasApiKey());
 
-        RuntimeConfig anonymous = new RuntimeConfig(
+        RuntimeConfig anonymous = route(
                 RuntimeConfig.LIVE_MODE,
                 "ollama",
                 "openai-completions",
@@ -570,7 +570,7 @@ class DemoCredentialResolverTest {
         DemoProperties properties = new DemoProperties();
         properties.setReadLocalPiAuth(false);
         DemoCredentialResolver resolver = new DemoCredentialResolver(properties, new MockEnvironment());
-        RuntimeConfig routeA = new RuntimeConfig(
+        RuntimeConfig routeA = route(
                 RuntimeConfig.LIVE_MODE,
                 "openai",
                 "openai-completions",
@@ -581,7 +581,7 @@ class DemoCredentialResolverTest {
                 ToolExecutionMode.PARALLEL,
                 12,
                 "OPENAI_API_KEY");
-        RuntimeConfig sameScopeDifferentModel = new RuntimeConfig(
+        RuntimeConfig sameScopeDifferentModel = route(
                 RuntimeConfig.LIVE_MODE,
                 "openai",
                 "openai-completions",
@@ -592,7 +592,7 @@ class DemoCredentialResolverTest {
                 ToolExecutionMode.PARALLEL,
                 12,
                 "OPENAI_API_KEY");
-        RuntimeConfig differentOrigin = new RuntimeConfig(
+        RuntimeConfig differentOrigin = route(
                 RuntimeConfig.LIVE_MODE,
                 "openai",
                 "openai-completions",
@@ -603,7 +603,7 @@ class DemoCredentialResolverTest {
                 ToolExecutionMode.PARALLEL,
                 12,
                 "OPENAI_API_KEY");
-        RuntimeConfig anonymous = new RuntimeConfig(
+        RuntimeConfig anonymous = route(
                 RuntimeConfig.LIVE_MODE,
                 "ollama",
                 "openai-completions",
@@ -656,7 +656,7 @@ class DemoCredentialResolverTest {
 
     /** Creates a live Magpie route without any credential material in the value object. */
     private static RuntimeConfig config(String endpoint) {
-        return new RuntimeConfig(
+        return route(
                 RuntimeConfig.LIVE_MODE,
                 "magpie",
                 "openai-completions",
@@ -667,5 +667,40 @@ class DemoCredentialResolverTest {
                 ToolExecutionMode.PARALLEL,
                 12,
                 "MAGPIE_API_KEY");
+    }
+
+    /** Test helper delegating to the canonical {@link RuntimeConfig} constructor with default compaction settings. */
+    private static RuntimeConfig route(
+            String mode,
+            String provider,
+            String api,
+            String model,
+            String endpoint,
+            ThinkingLevel thinkingLevel,
+            String systemPrompt,
+            ToolExecutionMode toolExecutionMode,
+            int maxTurns,
+            String credentialId) {
+        return new RuntimeConfig(
+                mode,
+                provider,
+                api,
+                model,
+                endpoint,
+                thinkingLevel,
+                systemPrompt,
+                toolExecutionMode,
+                maxTurns,
+                credentialId,
+                RuntimeConfig.deriveAuthenticationMode(credentialId),
+                RuntimeConfig.DEFAULT_AUTO_COMPACT_ENABLED,
+                RuntimeConfig.DEFAULT_CONTEXT_WINDOW_TOKENS,
+                RuntimeConfig.DEFAULT_OUTPUT_RESERVE_TOKENS,
+                RuntimeConfig.DEFAULT_AUTO_COMPACT_THRESHOLD,
+                RuntimeConfig.DEFAULT_KEEP_RECENT_TOKENS,
+                RuntimeConfig.DEFAULT_KEEP_RECENT_TURNS,
+                RuntimeConfig.DEFAULT_SUMMARY_MODE,
+                RuntimeConfig.DEFAULT_OBSERVATION_PRUNING_ENABLED,
+                RuntimeConfig.DEFAULT_OVERFLOW_RECOVERY_ENABLED);
     }
 }

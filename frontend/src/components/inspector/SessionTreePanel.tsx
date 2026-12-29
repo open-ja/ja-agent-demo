@@ -101,7 +101,7 @@ function TreeBranch({ node, depth, childrenMap, tipEntryId, branchingId, disable
 
 /** Tree actions use the same branch/compact commands as the message canvas and header. */
 export function SessionTreePanel() {
-  const { tree, treeLoading, treeError, detail, isRunning, isWaitingApproval, interactionState, isCompacting, refreshTree, branchTo, compactSession, selectedSessionId } = useStudio();
+  const { tree, treeLoading, treeError, detail, canMutateSession, interactionState, isCompacting, refreshTree, branchTo, compactSession, selectedSessionId } = useStudio();
   const [branchingId, setBranchingId] = useState<string | null>(null);
   const childrenMap = useMemo(() => {
     const map = new Map<string, SessionTreeNode[]>();
@@ -122,7 +122,7 @@ export function SessionTreePanel() {
    * branch switching and manual compaction are both blocked while a run is executing OR
    * suspended waiting for approval (SUSPENDED).
    */
-  const actionsBlocked = isRunning || isWaitingApproval || isCompacting;
+  const actionsBlocked = !canMutateSession;
 
   async function handleSelect(entryId: string): Promise<void> {
     if (entryId === tipEntryId) return;

@@ -8,6 +8,7 @@ import {
   isAdmissionOutcomeUnknownError,
   isOutcomeUnknownError,
 } from '../lib/errorCodes.ts';
+import { detectInputGuardrailNoticeFromError } from '../lib/inputGuardrail.ts';
 import { matchOperationKey } from '../lib/operationRecovery.ts';
 import { requiresAdmissionReconciliation, validateAcceptedRunResponse, validateRunCommandResponse } from '../lib/runAdmissionResponse.ts';
 import { createOperationKey, sessionStorageRemove, sessionStorageSet, titleFromText } from '../lib/utils';
@@ -203,30 +204,15 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
 
   function detectInputGuardrailNotice(error: unknown, submittedText: string): GuardrailNotice | null {
     if (!(error instanceof ApiError)) return null;
-    const meta = error.problem?.guardrail;
-    const msg = errorMessage(error);
-    const lower = msg.toLowerCase();
-    const looksLikeInputGuard = Boolean(
-      meta && (meta.stage ?? '').toUpperCase() === 'INPUT',
-    ) || (
-      error.status === 403
-      && error.errorCode === 'A0403'
-      && (lower.includes('prompt-injection')
-        || lower.includes('prompt injection')
-        || lower.includes('safety policy')
-        || lower.includes('content length')
-        || lower.includes('input guardrail'))
+    return detectInputGuardrailNoticeFromError(
+      {
+        status: error.status,
+        errorCode: error.errorCode,
+        message: errorMessage(error),
+        problem: error.problem,
+      },
+      submittedText,
     );
-    if (!looksLikeInputGuard) return null;
-    return {
-      stage: meta?.stage ?? 'INPUT',
-      guardrailName: meta?.guardrailName
-        ?? (lower.includes('prompt') ? 'PromptInjectionGuardrail' : 'InputGuardrail'),
-      action: meta?.action ?? 'BLOCK',
-      reason: msg,
-      excerpt: submittedText || null,
-      at: new Date().toISOString(),
-    };
   }
 
   function setAdmissionRecovery(sessionId: string, recovery: PendingAdmissionRecovery | null): void {
@@ -642,6 +628,15 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     const files = selectSubmissionFiles(source, options.files, staged.map((item) => item.file), Boolean(selectedRuns.active));
     const hasFiles = files.length > 0;
     if (!normalized && !hasFiles) return false;
+
+    if (selectedRuns.paused) {
+      p.pushToast({
+        variant: 'info',
+        title: '当前运行已暂停',
+        description: '请先点击恢复继续执行，或取消当前运行',
+      });
+      return false;
+    }
 
     if (selectedRuns.suspended) {
       p.pushToast({

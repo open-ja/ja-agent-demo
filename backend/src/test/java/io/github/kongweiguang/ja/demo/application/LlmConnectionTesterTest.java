@@ -208,6 +208,16 @@ class LlmConnectionTesterTest {
                 ToolExecutionMode.PARALLEL,
                 12,
                 apiKey,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
                 null);
     }
 
@@ -313,7 +323,8 @@ class LlmConnectionTesterTest {
                     ledger,
                     auditMiddleware,
                     emptyProvider(),
-                    emptyProvider());
+                    emptyProvider(),
+                    null);
             tester = new LlmConnectionTester(manager, demoProperties);
         }
 

@@ -275,6 +275,7 @@ export function mergeSubscribableStream(
       ...existing,
       ...(shouldSeedMessages ? { messages: input.initialMessages ?? [] } : {}),
       ...(existing.suspended ? { suspended: false } : {}),
+      ...(existing.paused ? { paused: false } : {}),
       ...(nextEpoch ? { streamEpoch: nextEpoch } : {}),
       ...(epochChanged ? { lastCursor: null, lastSequence: undefined } : {}),
       transportCursor: nextTransportCursor,

@@ -38,6 +38,7 @@ import io.github.kongweiguang.ja.agent.middleware.GuardrailDecision;
 import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
 import io.github.kongweiguang.ja.agent.output.OutputContract;
 import io.github.kongweiguang.ja.agent.output.OutputStrategyMode;
+import io.github.kongweiguang.ja.agent.profile.AccessScope;
 import io.github.kongweiguang.ja.agent.profile.RunProfile;
 import io.github.kongweiguang.ja.agent.profile.RuntimeDescription;
 import io.github.kongweiguang.ja.agent.profile.ValidationReport;
@@ -178,7 +179,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
     private static final int SESSION_LIST_PAGE_SIZE = 200;
     private static final int MAX_COMMAND_IDEMPOTENCY_ENTRIES = 2_048;
-    private static final int MAX_IDEMPOTENCY_CACHE_SIZE = 4_096;
     private static final int MAX_OUTPUT_STRATEGY_ENTRIES = 512;
     private static final int MAX_CHILD_TITLE_CODE_POINTS = 48;
     private static final Duration DRAIN_TIMEOUT = Duration.ofSeconds(5);
@@ -262,65 +262,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final ConcurrentHashMap<SessionKey, Object> sessionCommandLocks = new ConcurrentHashMap<>();
     private final Map<CommandIdempotencyKey, CommandIdempotencyEntry> commandIdempotencyCache =
             boundedLruMap(MAX_COMMAND_IDEMPOTENCY_ENTRIES);
-    private final Map<LegacyCommandIdempotencyKey, CommandIdempotencyEntry> legacyCommandIdempotencyCache =
-            boundedLruMap(MAX_IDEMPOTENCY_CACHE_SIZE);
     private final Map<RunKey, String> effectiveOutputStrategies =
             boundedLruMap(MAX_OUTPUT_STRATEGY_ENTRIES);
     private final OutputMetadataCache outputMetadataCache = new OutputMetadataCache();
 
     private volatile boolean closed;
-
-    /** Creates the coordinator with an optional disk-backed {@link ToolOutputStore}. */
-    public DemoRuntimeManager(
-            AgentStore store,
-            LiveEventChannel liveEventChannel,
-            EventDelivery eventDelivery,
-            HttpTransport httpTransport,
-            RetryPolicy retryPolicy,
-            ObjectProvider<ModelProvider> modelProviders,
-            DemoCredentialResolver credentialResolver,
-            JaProperties properties,
-            DemoProperties demoProperties,
-            JaToolBeanScanner toolScanner,
-            ConfigurableApplicationContext applicationContext,
-            ObjectProvider<AgentTool> agentTools,
-            ObjectProvider<AgentExtension> extensions,
-            ObjectProvider<AgentMiddleware> middlewares,
-            ObjectProvider<ToolGuardrail> guardrails,
-            ObjectProvider<PromptSection> promptSections,
-            SkillCatalog skillCatalog,
-            McpExtension mcpExtension,
-            DemoBackendTools backendTools,
-            DemoRefundLedger refundLedger,
-            AuditMiddleware auditMiddleware,
-            ObjectProvider<OperationalMetrics> operationalMetricsProvider,
-            ObjectProvider<ExecutionTraceBridge> traceBridgeProvider) {
-        this(
-                store,
-                liveEventChannel,
-                eventDelivery,
-                httpTransport,
-                retryPolicy,
-                modelProviders,
-                credentialResolver,
-                properties,
-                demoProperties,
-                toolScanner,
-                applicationContext,
-                agentTools,
-                extensions,
-                middlewares,
-                guardrails,
-                promptSections,
-                skillCatalog,
-                mcpExtension,
-                backendTools,
-                refundLedger,
-                auditMiddleware,
-                operationalMetricsProvider,
-                traceBridgeProvider,
-                null);
-    }
 
     /** Creates the coordinator and builds the initial immutable runtime generation. */
     public DemoRuntimeManager(
@@ -793,15 +739,23 @@ public final class DemoRuntimeManager implements AutoCloseable {
         }
     }
 
-    /** Switches the active branch tip for an owned session. */
+    /**
+     * Switches the active branch tip for an owned session while reserving its runtime generation
+     * so concurrent hot-swaps cannot close the active runtime mid-branch.
+     */
     public SessionSnapshot branch(
             String sessionId, String targetEntryId, DemoOperatorContext operator) {
+        Objects.requireNonNull(operator, "operator");
         String target = requireId(targetEntryId, "targetEntryId");
-        AgentSession session = session(sessionId, operator);
-        if (session.readTree().findEntry(target).isEmpty()) {
-            throw new DemoNotFoundException("Session entry not found: " + target);
+        try (GenerationReservation reservation = reserveGeneration()) {
+            AgentSession session = sessionOn(
+                    reservation.generation().runtime(),
+                    operator.sessionKey(requireId(sessionId, "sessionId")));
+            if (session.readTree().findEntry(target).isEmpty()) {
+                throw new DemoNotFoundException("Session entry not found: " + target);
+            }
+            return session.branch(target);
         }
-        return session.branch(target);
     }
 
     /** Permanently deletes an idle session inside the operator's partition. */
@@ -828,9 +782,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
             synchronized (commandIdempotencyCache) {
                 commandIdempotencyCache.keySet().removeIf(entryKey -> key.equals(entryKey.sessionKey()));
             }
-            synchronized (legacyCommandIdempotencyCache) {
-                legacyCommandIdempotencyCache.keySet().removeIf(entryKey -> key.equals(entryKey.sessionKey()));
-            }
             synchronized (effectiveOutputStrategies) {
                 effectiveOutputStrategies.keySet().removeIf(runKey -> key.equals(runKey.sessionKey()));
             }
@@ -856,8 +807,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     }
 
     /**
-     * Starts a run or routes steering/follow-up messages onto an active run under the unified
-     * Ja 1.0 {@link AgentSession#start(RunRequest)} admission contract.
+     * Starts a run under the unified Ja 1.0 {@link AgentSession#start(RunRequest)} admission
+     * contract. Steering and follow-up commands must use {@link #sendCommand}.
      */
     public RunSubmissionResult startOrEnqueueRun(
             String sessionId,
@@ -910,50 +861,12 @@ public final class DemoRuntimeManager implements AutoCloseable {
             DemoOperatorContext operator) {
         Objects.requireNonNull(operator, "operator");
         String id = requireId(sessionId, "sessionId");
-        String normalizedMode = mode == null || mode.isBlank()
-                ? "start"
-                : mode.trim().toLowerCase(Locale.ROOT);
-        if ("steer".equals(normalizedMode) || "follow-up".equals(normalizedMode)) {
-            AgentSession session = session(id, operator);
-            String commandType = "steer".equals(normalizedMode) ? "STEER" : "FOLLOW_UP";
-            String commandText = requireText(text, "text", 20_000);
-            String opKey = normalizeOperationKey(operationKey);
-            // Lock per session BEFORE checking cache or resolving active run so legacy retries stay
-            // pinned to their original run and never leak into a newer run after completion.
-            Object guard = sessionCommandLocks.computeIfAbsent(
-                    session.key(), ignored -> new Object());
-            synchronized (guard) {
-                LegacyCommandIdempotencyKey legacyKey = opKey == null
-                        ? null
-                        : new LegacyCommandIdempotencyKey(session.key(), commandType, opKey);
-                String fingerprint = legacyKey == null ? null : sha256Hex(commandText);
-                if (legacyKey != null) {
-                    CommandIdempotencyEntry existing = legacyCommandIdempotencyCache.get(legacyKey);
-                    if (existing != null) {
-                        if (!existing.textFingerprint().equals(fingerprint)) {
-                            throw new SessionConflictException(
-                                    id,
-                                    "Operation key '" + opKey
-                                            + "' was already used with different " + commandType + " text");
-                        }
-                        RunCommandResult original = existing.result();
-                        StoredRun originalRun = store.findRun(RunKey.of(session.key(), original.runId()))
-                                .orElseThrow(() -> new SessionConflictException(
-                                        id,
-                                        "Original run '" + original.runId()
-                                                + "' for operation key '" + opKey + "' is no longer available"));
-                        return new RunSubmissionResult(originalRun, effectiveRunState(originalRun), opKey);
-                    }
-                }
-                StoredRun targetRun = resolveLegacyCommandTargetRun(session.key(), id);
-                RunCommandResult result = dispatchActiveRunCommand(
-                        targetRun, session, commandType, commandText, opKey);
-                if (legacyKey != null) {
-                    legacyCommandIdempotencyCache.put(
-                            legacyKey, new CommandIdempotencyEntry(fingerprint, result));
-                }
-                StoredRun refreshed = store.findRun(targetRun.key()).orElse(targetRun);
-                return new RunSubmissionResult(refreshed, effectiveRunState(refreshed), opKey);
+        if (mode != null && !mode.isBlank()) {
+            String normalizedMode = mode.trim().toLowerCase(Locale.ROOT);
+            if (!"start".equals(normalizedMode)) {
+                throw JaException.invalidArgument(
+                        "Unsupported run mode '" + mode
+                                + "'. Use POST /api/v1/sessions/{sid}/runs/{rid}/commands for STEER or FOLLOW_UP.");
             }
         }
 
@@ -1217,6 +1130,15 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .orElseThrow(() -> new DemoNotFoundException("Run not found: " + runId));
     }
 
+    /** Looks up one owned durable run against a specific reserved runtime generation. */
+    private StoredRun requireRunOn(
+            AgentRuntime runtime, String sessionId, String runId, DemoOperatorContext operator) {
+        AgentSession session = sessionOn(runtime, operator.sessionKey(requireId(sessionId, "sessionId")));
+        RunKey runKey = RunKey.of(session.key(), requireId(runId, "runId"));
+        return store.findRun(runKey)
+                .orElseThrow(() -> new DemoNotFoundException("Run not found: " + runId));
+    }
+
     /** Returns the highest committed milestone journal cursor for an owned run. */
     public long lastCursor(RunKey runKey) {
         return store.highWatermark(runKey);
@@ -1270,7 +1192,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     /**
      * Dispatches {@code STEER}, {@code FOLLOW_UP}, {@code CANCEL}, {@code PAUSE}, or {@code RESUME}
-     * against an owned run.
+     * against an owned run while holding a single generation reservation so hot-swaps cannot close
+     * the runtime mid-command.
      *
      * <p>For {@code CANCEL}, records a durable {@link CancelRequest} via
      * {@link AgentStore#requestCancel(CancelRequest)} so callers observe the truthful
@@ -1286,56 +1209,72 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String operationKey,
             DemoOperatorContext operator) {
         String normalizedType = requireText(type, "type", 32).toUpperCase(Locale.ROOT);
-        if ("PAUSE".equals(normalizedType)) {
-            return pauseRun(sessionId, runId, reason, operator);
-        }
-        if ("RESUME".equals(normalizedType)) {
-            return resumeRun(sessionId, runId, reason, operator);
-        }
-        StoredRun stored = requireRun(sessionId, runId, operator);
-        AgentSession session = session(stored.sessionKey());
-        switch (normalizedType) {
-            case "STEER", "FOLLOW_UP" -> {
-                return dispatchActiveRunCommand(stored, session, normalizedType, text, operationKey);
+        try (GenerationReservation reservation = reserveGeneration()) {
+            AgentRuntime runtime = reservation.generation().runtime();
+            if ("PAUSE".equals(normalizedType)) {
+                return pauseRunOn(runtime, sessionId, runId, reason, operator);
             }
-            case "CANCEL" -> {
-                String cancelReason = reason == null || reason.isBlank()
-                        ? "Cancelled by operator " + operator.identity()
-                        : reason.trim();
-                String cancelOpKey = normalizeOperationKey(operationKey);
-                if (cancelOpKey == null) {
-                    cancelOpKey = "cancel:" + stored.runId() + ":" + UUID.randomUUID();
+            if ("RESUME".equals(normalizedType)) {
+                return resumeRunOn(runtime, sessionId, runId, reason, operator);
+            }
+            StoredRun stored = requireRunOn(runtime, sessionId, runId, operator);
+            AgentSession session = sessionOn(runtime, stored.sessionKey());
+            switch (normalizedType) {
+                case "STEER", "FOLLOW_UP" -> {
+                    return dispatchActiveRunCommand(stored, session, normalizedType, text, operationKey);
                 }
-                CancelResult cancelResult = session.cancel(
-                        runId,
-                        new CancelRequest(
-                                stored.key(), cancelOpKey, operator.identity(), cancelReason));
-                StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
-                String reportedState = effectiveRunState(refreshed);
-                boolean terminal = refreshed.state().isTerminal() || cancelResult.terminal();
-                return new RunCommandResult(
-                        refreshed.sessionId(),
-                        refreshed.runId(),
-                        normalizedType,
-                        true,
-                        reportedState,
-                        cancelResult.newlyRequested(),
-                        terminal);
+                case "CANCEL" -> {
+                    String cancelReason = reason == null || reason.isBlank()
+                            ? "Cancelled by operator " + operator.identity()
+                            : reason.trim();
+                    String cancelOpKey = normalizeOperationKey(operationKey);
+                    if (cancelOpKey == null) {
+                        cancelOpKey = "cancel:" + stored.runId() + ":" + UUID.randomUUID();
+                    }
+                    CancelResult cancelResult = session.cancel(
+                            runId,
+                            new CancelRequest(
+                                    stored.key(), cancelOpKey, operator.identity(), cancelReason));
+                    StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
+                    String reportedState = effectiveRunState(refreshed);
+                    boolean terminal = refreshed.state().isTerminal() || cancelResult.terminal();
+                    return new RunCommandResult(
+                            refreshed.sessionId(),
+                            refreshed.runId(),
+                            normalizedType,
+                            true,
+                            reportedState,
+                            cancelResult.newlyRequested(),
+                            terminal);
+                }
+                default -> throw JaException.invalidArgument("Unsupported command type: " + type);
             }
-            default -> throw JaException.invalidArgument("Unsupported command type: " + type);
         }
     }
 
     /**
-     * Requests a safe-boundary pause for an owned run and returns the truthful observed state.
+     * Requests a safe-boundary pause for an owned run while reserving its runtime generation to
+     * avoid hot-swap races.
      */
     public RunCommandResult pauseRun(
             String sessionId,
             String runId,
             String reason,
             DemoOperatorContext operator) {
-        StoredRun stored = requireRun(sessionId, runId, operator);
-        AgentSession session = session(stored.sessionKey());
+        try (GenerationReservation reservation = reserveGeneration()) {
+            return pauseRunOn(reservation.generation().runtime(), sessionId, runId, reason, operator);
+        }
+    }
+
+    /** Executes pause against a caller-reserved runtime generation (avoids double reservation). */
+    private RunCommandResult pauseRunOn(
+            AgentRuntime runtime,
+            String sessionId,
+            String runId,
+            String reason,
+            DemoOperatorContext operator) {
+        StoredRun stored = requireRunOn(runtime, sessionId, runId, operator);
+        AgentSession session = sessionOn(runtime, stored.sessionKey());
         String pauseReason = reason == null || reason.isBlank()
                 ? "Paused by operator " + operator.identity()
                 : reason.trim();
@@ -1362,24 +1301,34 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String reason,
             DemoOperatorContext operator) {
         try (GenerationReservation reservation = reserveGeneration()) {
-            StoredRun stored = requireRun(sessionId, runId, operator);
-            AgentSession session = sessionOn(reservation.generation().runtime(), stored.sessionKey());
-            String resumeReason = reason == null || reason.isBlank()
-                    ? "Resumed by operator " + operator.identity()
-                    : reason.trim();
-            RunCommandAck ack = session.resume(stored.runId(), operator.identity(), resumeReason);
-            StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
-            String reportedState = effectiveRunState(refreshed);
-            boolean terminal = refreshed.state().isTerminal();
-            return new RunCommandResult(
-                    refreshed.sessionId(),
-                    refreshed.runId(),
-                    "RESUME",
-                    true,
-                    reportedState,
-                    !ack.duplicate(),
-                    terminal);
+            return resumeRunOn(reservation.generation().runtime(), sessionId, runId, reason, operator);
         }
+    }
+
+    /** Executes resume against a caller-reserved runtime generation (avoids double reservation). */
+    private RunCommandResult resumeRunOn(
+            AgentRuntime runtime,
+            String sessionId,
+            String runId,
+            String reason,
+            DemoOperatorContext operator) {
+        StoredRun stored = requireRunOn(runtime, sessionId, runId, operator);
+        AgentSession session = sessionOn(runtime, stored.sessionKey());
+        String resumeReason = reason == null || reason.isBlank()
+                ? "Resumed by operator " + operator.identity()
+                : reason.trim();
+        RunCommandAck ack = session.resume(stored.runId(), operator.identity(), resumeReason);
+        StoredRun refreshed = store.findRun(stored.key()).orElse(stored);
+        String reportedState = effectiveRunState(refreshed);
+        boolean terminal = refreshed.state().isTerminal();
+        return new RunCommandResult(
+                refreshed.sessionId(),
+                refreshed.runId(),
+                "RESUME",
+                true,
+                reportedState,
+                !ack.duplicate(),
+                terminal);
     }
 
     /**
@@ -1600,26 +1549,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
      */
     public String childRunSummary(StoredRun child) {
         return childRunProjection(child).summary();
-    }
-
-    /**
-     * Resolves the target run for legacy {@code POST /runs} steer/follow-up requests so they pass
-     * through the exact same active-run conflict guard as {@link #sendCommand}.
-     */
-    private StoredRun resolveLegacyCommandTargetRun(SessionKey sessionKey, String sessionId) {
-        SessionSnapshot snapshot = store.find(sessionKey)
-                .orElseThrow(() -> new DemoNotFoundException("Session not found: " + sessionId));
-        String activeRunId = snapshot.activeRunId();
-        if (activeRunId != null && !activeRunId.isBlank()) {
-            return store.findRun(RunKey.of(sessionKey, activeRunId))
-                    .orElseThrow(() -> new SessionConflictException(
-                            sessionId, "Active run '" + activeRunId + "' is no longer available"));
-        }
-        StoredRun latest = latestRun(sessionKey)
-                .orElseThrow(() -> new DemoNotFoundException("No active run in session: " + sessionId));
-        throw new SessionConflictException(
-                sessionId,
-                "Run '" + latest.runId() + "' is no longer the active run for session '" + sessionId + "'");
     }
 
     /**
@@ -1993,7 +1922,10 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return session.spawnChild(parentRunId, request);
     }
 
-    /** Performs a bounded wait across selected (or all) child runs of an owned parent run. */
+    /**
+     * Performs a bounded wait across selected (or all) child runs of an owned parent run while
+     * holding a generation reservation so hot-swaps cannot close the runtime mid-wait.
+     */
     public ChildWaitResult waitChildren(
             String sessionId,
             String parentRunId,
@@ -2001,37 +1933,40 @@ public final class DemoRuntimeManager implements AutoCloseable {
             boolean requireAll,
             int timeoutSeconds,
             DemoOperatorContext operator) {
-        StoredRun parent = requireRun(sessionId, parentRunId, operator);
-        AgentSession session = session(parent.sessionKey());
-        List<StoredRun> knownChildren = store.findChildren(parent.key());
-        Set<RunKey> targetKeys = new LinkedHashSet<>();
-        if (childRunIds == null || childRunIds.isEmpty()) {
-            knownChildren.forEach(child -> targetKeys.add(child.key()));
-        } else {
-            Map<String, StoredRun> knownById = new LinkedHashMap<>();
-            for (StoredRun child : knownChildren) {
-                knownById.put(child.runId(), child);
-            }
-            for (String childId : childRunIds) {
-                if (childId == null || childId.isBlank()) {
-                    throw JaException.invalidArgument("childRunId cannot be blank");
+        try (GenerationReservation reservation = reserveGeneration()) {
+            AgentRuntime runtime = reservation.generation().runtime();
+            StoredRun parent = requireRunOn(runtime, sessionId, parentRunId, operator);
+            AgentSession session = sessionOn(runtime, parent.sessionKey());
+            List<StoredRun> knownChildren = store.findChildren(parent.key());
+            Set<RunKey> targetKeys = new LinkedHashSet<>();
+            if (childRunIds == null || childRunIds.isEmpty()) {
+                knownChildren.forEach(child -> targetKeys.add(child.key()));
+            } else {
+                Map<String, StoredRun> knownById = new LinkedHashMap<>();
+                for (StoredRun child : knownChildren) {
+                    knownById.put(child.runId(), child);
                 }
-                String normalizedChildId = childId.trim();
-                StoredRun match = knownById.get(normalizedChildId);
-                if (match == null) {
-                    throw JaException.invalidArgument(
-                            "Child run '" + normalizedChildId
-                                    + "' does not exist under parent run '" + parentRunId + "'");
+                for (String childId : childRunIds) {
+                    if (childId == null || childId.isBlank()) {
+                        throw JaException.invalidArgument("childRunId cannot be blank");
+                    }
+                    String normalizedChildId = childId.trim();
+                    StoredRun match = knownById.get(normalizedChildId);
+                    if (match == null) {
+                        throw JaException.invalidArgument(
+                                "Child run '" + normalizedChildId
+                                        + "' does not exist under parent run '" + parentRunId + "'");
+                    }
+                    targetKeys.add(match.key());
                 }
-                targetKeys.add(match.key());
             }
+            int boundedSeconds = Math.max(1, Math.min(timeoutSeconds <= 0 ? 15 : timeoutSeconds, 120));
+            if (targetKeys.isEmpty()) {
+                return new ChildWaitResult(List.of(), false);
+            }
+            return session.waitForChildren(
+                    parentRunId, List.copyOf(targetKeys), requireAll, Duration.ofSeconds(boundedSeconds));
         }
-        int boundedSeconds = Math.max(1, Math.min(timeoutSeconds <= 0 ? 15 : timeoutSeconds, 120));
-        if (targetKeys.isEmpty()) {
-            return new ChildWaitResult(List.of(), false);
-        }
-        return session.waitForChildren(
-                parentRunId, List.copyOf(targetKeys), requireAll, Duration.ofSeconds(boundedSeconds));
     }
 
     /**
@@ -2318,7 +2253,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .approvalPolicy(approvalPolicy)
                 .subRunPolicy(subRunPolicy)
                 .enableAskUserTool(true)
-                .enableSubtaskTool(true)
+                .enableSubtaskTool(properties.getSubrun().isEnableSubtaskTool())
                 .thinkingLevel(config.thinkingLevel())
                 .maxTurns(config.maxTurns())
                 .steeringMode(properties.getSteeringMode())
@@ -2511,8 +2446,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .systemPrompt(composeProfileSystemPrompt(
                         "你是订单退款分析助手。处理退款前应核验订单与库存，必要时使用 ask_user 补充退款原因，派生 risk-reviewer 子任务审核风险，最后通过 refund_order 发起人工审批退款。",
                         savedSystemPrompt))
-                .allowedTools(ORDER_ASSISTANT_TOOLS)
-                .mcpServerIds(Set.of())
+                .toolScope(AccessScope.only(ORDER_ASSISTANT_TOOLS))
+                .mcpServerScope(AccessScope.none())
                 .defaultBudget(RunBudget.builder()
                         .maxModelCalls(24)
                         .maxToolCalls(32)
@@ -2538,8 +2473,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .systemPrompt(composeProfileSystemPrompt(
                         "你是只读风险审核员。仅使用 query_order、check_inventory 与 calculate 核验风险，严禁发起退款或修改状态。",
                         savedSystemPrompt))
-                .allowedTools(RISK_REVIEWER_TOOLS)
-                .mcpServerIds(Set.of())
+                .toolScope(AccessScope.only(RISK_REVIEWER_TOOLS))
+                .mcpServerScope(AccessScope.none())
                 .defaultBudget(RunBudget.builder()
                         .maxModelCalls(8)
                         .maxToolCalls(12)
@@ -2565,8 +2500,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .systemPrompt(composeProfileSystemPrompt(
                         "你是 Ja 1.0 通用后端助手，善于排查故障、计算分析、加载技能与协作提问。",
                         savedSystemPrompt))
-                .allowedTools(GENERAL_ASSISTANT_TOOLS)
-                .mcpServerIds(Set.of())
+                .toolScope(AccessScope.only(GENERAL_ASSISTANT_TOOLS))
+                .mcpServerScope(AccessScope.none())
                 .defaultBudget(RunBudget.builder()
                         .maxModelCalls(24)
                         .maxToolCalls(32)
@@ -2666,7 +2601,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
     public record RunSubmissionResult(StoredRun run, String state, String operationKey) {
     }
 
-    /** Result of submitting a {@code STEER}, {@code FOLLOW_UP}, or {@code CANCEL} command. */
+    /** Result of submitting a {@code STEER}, {@code FOLLOW_UP}, {@code CANCEL}, {@code PAUSE}, or {@code RESUME} command. */
     public record RunCommandResult(
             String sessionId,
             String runId,
@@ -2675,11 +2610,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String state,
             Boolean newlyRequested,
             Boolean terminal) {
-        /** Backward-compatible constructor for non-cancel commands without cancel metadata. */
-        public RunCommandResult(
-                String sessionId, String runId, String command, boolean accepted, String state) {
-            this(sessionId, runId, command, accepted, state, null, null);
-        }
     }
 
     /** Result of cancelling one child run with truthful {@link CancelResult} semantics. */
@@ -2689,10 +2619,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
             boolean cancelled,
             boolean newlyRequested,
             boolean terminal) {
-        /** Backward-compatible constructor deriving {@code terminal} from {@code cancelled}. */
-        public CancelChildResult(String childRunId, String state, boolean cancelled) {
-            this(childRunId, state, cancelled, cancelled, cancelled);
-        }
     }
 
     /** Enriched {@code OUTCOME_UNKNOWN} intent joined with its real refund ledger voucher. */
@@ -2772,11 +2698,6 @@ public final class DemoRuntimeManager implements AutoCloseable {
     /** Idempotency key scoping {@code STEER} and {@code FOLLOW_UP} retries cleanly. */
     private record CommandIdempotencyKey(
             SessionKey sessionKey, String runId, String commandType, String operationKey) {
-    }
-
-    /** Idempotency key pinning legacy {@code POST /runs} steer/follow-up retries to their original run. */
-    private record LegacyCommandIdempotencyKey(
-            SessionKey sessionKey, String commandType, String operationKey) {
     }
 
     /** Cached response bound to the exact SHA-256 fingerprint of the original command text. */

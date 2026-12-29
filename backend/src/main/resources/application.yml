@@ -27,6 +27,8 @@ spring:
 ja:
   storage:
     mode: jdbc
+    jdbc:
+      auto-install-schema: ${JA_DEMO_AUTO_INSTALL_SCHEMA:true}
     local:
       dir: ${JA_DEMO_DATA_DIR:./data/ja-data}
   agent:

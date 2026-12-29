@@ -220,9 +220,9 @@ export function MetricsPanel({ visible }: MetricsPanelProps) {
             <div className="grid grid-cols-2 gap-2">
               <MetricValue label="活跃 Run" value={formatCompact(summary.activeRuns)} sub="执行中" tone="accent" />
               <MetricValue
-                label="等待审批"
+                label="挂起 / 暂停"
                 value={formatCompact(summary.waitingRuns)}
-                sub={summary.waitingRuns > 0 ? '挂起中' : '无挂起'}
+                sub={summary.waitingRuns > 0 ? '挂起或暂停中' : '无挂起'}
                 tone={summary.waitingRuns > 0 ? 'warning' : 'neutral'}
               />
               <MetricValue label="已完成" value={formatCompact(summary.completedRuns)} sub="本次启动" tone="success" />

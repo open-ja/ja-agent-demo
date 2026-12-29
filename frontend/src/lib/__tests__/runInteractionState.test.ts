@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveRunInteractionState, isSubscribableRunState } from '../runInteractionState.ts';
+import {
+  canMutateSessionState,
+  deriveRunInteractionState,
+  isSubscribableRunState,
+} from '../runInteractionState.ts';
 import type { SuspensionBatch, UnknownOutcome } from '../../types.ts';
 
 function makeBatch(items: SuspensionBatch['items']): SuspensionBatch {
@@ -257,4 +261,28 @@ test('PAUSED and EXTERNAL_CALL interaction states expose accurate controls and c
   assert.equal(externalCall.canCancel, true);
   assert.equal(externalCall.blocksComposer, true);
   assert.equal(externalCall.isBlocked, true);
+});
+
+test('canMutateSessionState blocks running, paused, waiting, compacting, and cancel_requested', () => {
+  assert.equal(canMutateSessionState({
+    isRunning: false, isPaused: false, isWaitingApproval: false, isCompacting: false, interactionKind: 'idle',
+  }), true);
+  assert.equal(canMutateSessionState({
+    isRunning: false, isPaused: false, isWaitingApproval: false, isCompacting: false, interactionKind: 'completed',
+  }), true);
+  assert.equal(canMutateSessionState({
+    isRunning: true, isPaused: false, isWaitingApproval: false, isCompacting: false, interactionKind: 'running',
+  }), false);
+  assert.equal(canMutateSessionState({
+    isRunning: false, isPaused: true, isWaitingApproval: false, isCompacting: false, interactionKind: 'paused',
+  }), false);
+  assert.equal(canMutateSessionState({
+    isRunning: false, isPaused: false, isWaitingApproval: true, isCompacting: false, interactionKind: 'awaiting_approval',
+  }), false);
+  assert.equal(canMutateSessionState({
+    isRunning: false, isPaused: false, isWaitingApproval: false, isCompacting: true, interactionKind: 'idle',
+  }), false);
+  assert.equal(canMutateSessionState({
+    isRunning: false, isPaused: false, isWaitingApproval: false, isCompacting: false, interactionKind: 'cancel_requested',
+  }), false);
 });

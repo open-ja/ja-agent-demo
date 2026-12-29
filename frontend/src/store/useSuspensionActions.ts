@@ -38,7 +38,7 @@ interface UseSuspensionActionsParams {
   detailsRef: MutableRefObject<Record<string, SessionDetail>>;
   setDetails: (updater: (current: Record<string, SessionDetail>) => Record<string, SessionDetail>) => void;
   runSnapshotsRef: MutableRefObject<Record<string, RunSnapshot>>;
-  getCurrentRunIds: (sessionId: string) => { active: string | null; suspended: string | null };
+  getCurrentRunIds: (sessionId: string) => { active: string | null; suspended: string | null; paused?: string | null };
   commitRunSnapshots: (updater: (current: Record<string, RunSnapshot>) => Record<string, RunSnapshot>) => void;
   applyAuthoritativeSnapshot: (
     sessionId: string,
@@ -72,6 +72,30 @@ function hasExpiredOpenItem(batch: SuspensionBatch | null): boolean {
     const expiresAt = Date.parse(item.expiresAt);
     return Number.isFinite(expiresAt) && expiresAt <= now;
   });
+}
+
+/**
+ * Decides whether bounded reconciliation polling should run for a parked session.
+ * Cooperatively `paused` runs MUST NEVER trigger suspension polling.
+ *
+ * @author kongweiguang
+ */
+export function shouldPollSuspendedRun(input: {
+  selectedSessionId: string | null;
+  suspendedRunId: string | null;
+  interactionKind: string;
+  suspension: SuspensionBatch | null;
+  batchExpired: boolean;
+}): boolean {
+  if (!input.selectedSessionId || !input.suspendedRunId) return false;
+  if (input.interactionKind === 'paused') return false;
+  const isReconciliation = input.interactionKind === 'awaiting_reconciliation';
+  return (
+    input.interactionKind === 'waiting_children'
+    || input.batchExpired
+    || (!input.suspension && !isReconciliation)
+    || isReconciliation
+  );
 }
 
 /**
@@ -431,12 +455,13 @@ export function useSuspensionActions(params: UseSuspensionActionsParams) {
   const batchExpired = hasExpiredOpenItem(params.suspension);
   useEffect(() => {
     const isReconciliation = params.interactionKind === 'awaiting_reconciliation';
-    const shouldPollSuspended = Boolean(params.selectedSessionId && params.suspendedRunId) && (
-      params.interactionKind === 'waiting_children'
-      || batchExpired
-      || (!params.suspension && !isReconciliation)
-      || isReconciliation
-    );
+    const shouldPollSuspended = shouldPollSuspendedRun({
+      selectedSessionId: params.selectedSessionId,
+      suspendedRunId: params.suspendedRunId,
+      interactionKind: params.interactionKind,
+      suspension: params.suspension,
+      batchExpired,
+    });
     if (!shouldPollSuspended || !params.selectedSessionId || !params.suspendedRunId) return;
     let cancelled = false;
     let timer: number | null = null;

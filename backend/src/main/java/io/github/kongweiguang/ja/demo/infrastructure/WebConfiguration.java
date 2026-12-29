@@ -35,8 +35,13 @@ public class WebConfiguration implements WebMvcConfigurer {
         registry.addMapping("/api/v1/**")
                 .allowedOrigins(origins.toArray(String[]::new))
                 .allowedMethods("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
-                .allowedHeaders("Content-Type", "Accept", "Last-Event-ID", RequestCorrelationFilter.HEADER)
-                .exposedHeaders(RequestCorrelationFilter.HEADER)
+                .allowedHeaders(
+                        "Content-Type",
+                        "Accept",
+                        "Last-Event-ID",
+                        "Cache-Control",
+                        RequestCorrelationFilter.HEADER)
+                .exposedHeaders(RequestCorrelationFilter.HEADER, "X-Ja-Stream-Epoch")
                 .allowCredentials(false)
                 .maxAge(3_600);
     }

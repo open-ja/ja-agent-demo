@@ -10,9 +10,11 @@ import io.github.kongweiguang.ja.agent.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
 import io.github.kongweiguang.ja.agent.session.attachment.AttachmentBlobStore;
+import io.github.kongweiguang.ja.agent.session.attachment.InMemoryAttachmentBlobStore;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
+import io.github.kongweiguang.ja.agent.tool.InMemoryToolOutputStore;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputStore;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
@@ -42,16 +44,22 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.ConfigurationCondition;
 import org.springframework.core.env.Environment;
+import org.springframework.core.type.AnnotatedTypeMetadata;
 
 /**
  * Clean-slate Ja 1.0 composition root for JDBC persistence with filesystem-backed attachment blobs
@@ -66,27 +74,72 @@ public class DemoConfiguration {
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoConfiguration.class);
     private static final List<String> SKILL_NAMES = List.of("incident-triage", "java-backend-review");
 
-    /** Stores attachment binaries durably on disk alongside the JDBC metadata tables. */
+    /**
+     * Resolves the normalized lowercase effective storage mode from {@link JaStorageProperties}
+     * and {@link DataSource} availability so health endpoints and {@link JaHealthIndicator} stay
+     * consistent across {@code jdbc}, {@code local}, {@code ephemeral}, and {@code auto}.
+     */
+    public static String resolveEffectiveStorageMode(
+            JaStorageProperties storageProperties, boolean hasDataSource) {
+        JaStorageProperties.Mode mode = storageProperties == null
+                ? JaStorageProperties.Mode.AUTO
+                : storageProperties.getMode();
+        if (mode == JaStorageProperties.Mode.AUTO) {
+            return hasDataSource ? "jdbc" : "local";
+        }
+        return mode.name().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Stores attachment binaries in memory under {@code ephemeral} mode, or durably on disk under
+     * {@code {localDir}/blobs} for persistent storage modes.
+     */
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(AttachmentBlobStore.class)
     public AttachmentBlobStore localAttachmentBlobStore(JaStorageProperties storageProperties) {
+        if (storageProperties.getMode() == JaStorageProperties.Mode.EPHEMERAL) {
+            return new InMemoryAttachmentBlobStore();
+        }
         Path blobsDir = Path.of(storageProperties.getLocal().getDir()).resolve("blobs");
         return new LocalFileAttachmentBlobStore(blobsDir);
     }
 
-    /** Stores offloaded large tool outputs durably on disk partitioned by {@code SessionKey}. */
-    @Bean(destroyMethod = "close")
+    /**
+     * Stores offloaded large tool outputs in memory under {@code ephemeral} mode, or durably on
+     * disk partitioned by {@code SessionKey} for persistent modes.
+     *
+     * <p>Uses Spring's inferred destroy method so {@code LocalFileToolOutputStore#close()} runs on
+     * shutdown while {@code InMemoryToolOutputStore} requires no close hook.
+     */
+    @Bean
     @ConditionalOnMissingBean(ToolOutputStore.class)
     public ToolOutputStore localToolOutputStore(JaStorageProperties storageProperties) {
+        if (storageProperties.getMode() == JaStorageProperties.Mode.EPHEMERAL) {
+            return new InMemoryToolOutputStore();
+        }
         Path toolOutputsDir = Path.of(storageProperties.getLocal().getDir()).resolve("tool-outputs");
         return new LocalFileToolOutputStore(toolOutputsDir);
     }
 
-    /** Installs the idempotent Ja schema and provides the unified {@link AgentStore} with disk blobs. */
+    /**
+     * Installs or verifies the Ja schema and provides the unified {@link JdbcAgentStore} when
+     * {@code ja.storage.mode} resolves to {@code jdbc}.
+     *
+     * <p>Honors {@code ja.storage.jdbc.auto-install-schema}; when {@code false}, startup verifies
+     * the existing schema instead of mutating DDL.
+     */
     @Bean
+    @Conditional(JdbcStoreModeCondition.class)
+    @ConditionalOnMissingBean(AgentStore.class)
     public JdbcAgentStore jdbcAgentStore(
-            DataSource dataSource, AttachmentBlobStore attachmentBlobStore) {
-        JdbcAgentSchema.install(dataSource);
+            DataSource dataSource,
+            AttachmentBlobStore attachmentBlobStore,
+            JaStorageProperties storageProperties) {
+        if (storageProperties.getJdbc().isAutoInstallSchema()) {
+            JdbcAgentSchema.install(dataSource);
+        } else {
+            JdbcAgentSchema.verify(dataSource);
+        }
         return new JdbcAgentStore(
                 dataSource, new JacksonJsonCodec(), Clock.systemUTC(), attachmentBlobStore);
     }
@@ -238,15 +291,51 @@ public class DemoConfiguration {
 
     /**
      * Tracks the live hot-swappable runtime via supplier so {@code /actuator/health} remains UP
-     * after configuration swaps close the startup generation.
+     * after configuration swaps close the startup generation, reporting the effective normalized
+     * storage mode and probing JDBC only when active mode is {@code jdbc}.
      */
     @Bean
     public JaHealthIndicator jaHealthIndicator(
-            DemoRuntimeManager manager, DataSource dataSource) {
+            DemoRuntimeManager manager,
+            ObjectProvider<DataSource> dataSourceProvider,
+            JaStorageProperties storageProperties) {
+        DataSource dataSource = dataSourceProvider.getIfAvailable();
+        String effectiveMode = resolveEffectiveStorageMode(storageProperties, dataSource != null);
+        DataSource probeDataSource = "jdbc".equals(effectiveMode) ? dataSource : null;
         return new JaHealthIndicator(
                 manager::currentRuntime,
-                JaProperties.StoreType.JDBC.name(),
+                effectiveMode,
                 manager.currentRuntime().autoRecovery(),
-                dataSource);
+                probeDataSource);
+    }
+
+    /**
+     * Activates the demo {@link JdbcAgentStore} bean only when {@code ja.storage.mode} is
+     * {@code jdbc}, or {@code auto} with a {@link DataSource} bean present.
+     *
+     * @author kongweiguang
+     */
+    static final class JdbcStoreModeCondition implements ConfigurationCondition {
+        @Override
+        public ConfigurationPhase getConfigurationPhase() {
+            return ConfigurationPhase.REGISTER_BEAN;
+        }
+
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            String raw = context.getEnvironment().getProperty("ja.storage.mode");
+            String mode = raw == null || raw.isBlank()
+                    ? "auto"
+                    : raw.trim().toLowerCase(Locale.ROOT);
+            if ("jdbc".equals(mode)) {
+                return true;
+            }
+            if (!"auto".equals(mode)) {
+                return false;
+            }
+            ConfigurableListableBeanFactory beanFactory = context.getBeanFactory();
+            return beanFactory != null
+                    && beanFactory.getBeanNamesForType(DataSource.class, true, false).length > 0;
+        }
     }
 }

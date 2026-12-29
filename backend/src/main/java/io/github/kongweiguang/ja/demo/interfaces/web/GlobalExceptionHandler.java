@@ -159,7 +159,13 @@ public class GlobalExceptionHandler {
                     "action", "BLOCK",
                     "guardrailName", "PromptInjectionGuardrail");
         }
-        if (lower.contains("input") && (lower.contains("length") || lower.contains("too long") || lower.contains("maxchars") || lower.contains("max chars"))) {
+        if (lower.contains("length limit")
+                || lower.contains("exceeds the configured length")
+                || (lower.contains("input")
+                        && (lower.contains("length")
+                                || lower.contains("too long")
+                                || lower.contains("maxchars")
+                                || lower.contains("max chars")))) {
             return Map.of(
                     "stage", "INPUT",
                     "action", "BLOCK",

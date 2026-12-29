@@ -60,6 +60,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
     activeRunId,
     suspendedRunId,
     isWaitingApproval,
+    canMutateSession,
     interactionState,
     isCompacting,
     messages,
@@ -135,7 +136,7 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
         pushToast({ variant: 'info', title: '暂无需压缩', description: '请先开始对话，有可压缩历史后再使用 /compact' });
         return;
       }
-      if (isWaitingApproval || isCancelRequested) {
+      if (isWaitingApproval || isPaused || isCancelRequested) {
         pushToast({
           variant: 'info',
           title: `${interactionState.headerLabel}，暂不能压缩`,
@@ -286,8 +287,8 @@ export function Composer({ submitting, onSubmit }: ComposerProps) {
   }
 
   const isCompactDraft = isCompactSlashPrefix(text);
-  const compactBlocked = isRunning || isPaused || isWaitingApproval || isCancelRequested || isCompacting || !selectedSessionId || messages.length === 0;
-  const attachDisabled = isRunning || isPaused || isWaitingApproval || isCancelRequested || isCompacting || submitting || stopping;
+  const compactBlocked = !canMutateSession || !selectedSessionId || messages.length === 0;
+  const attachDisabled = !canMutateSession || submitting || stopping;
   const pickerDisabled = attachDisabled || !attachmentPolicy.supportsAttachments;
   const hasUnsupportedStaged = !isRunning && unsupportedStaged.length > 0;
   const submitDisabled = isCompactDraft

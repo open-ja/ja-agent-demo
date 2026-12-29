@@ -151,8 +151,8 @@ test('run.resumed clears suspension and starts only approved tools', () => {
     turnIndex: 0,
   });
   assert.equal(state.suspended, false);
+  assert.equal(state.paused, false);
   assert.equal(state.suspension, null);
-  assert.equal(state.pendingApproval, null);
   assert.equal(state.connection, 'connected');
   assert.equal(state.messages[0].toolCalls?.[0].status, 'running');
   assert.equal(state.messages[0].toolCalls?.[1].status, 'denied');

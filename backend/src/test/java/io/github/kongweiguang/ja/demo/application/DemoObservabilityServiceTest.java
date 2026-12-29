@@ -121,8 +121,9 @@ class DemoObservabilityServiceTest {
 
             assertThat(summary.available()).isTrue();
             assertThat(summary.capturedAt()).isNotNull();
-            assertThat(summary.activeRuns()).isEqualTo(1L);
-            assertThat(summary.waitingRuns()).isEqualTo(1L);
+            // Active and waiting counts reflect authoritative durable store state rather than gauges.
+            assertThat(summary.activeRuns()).isZero();
+            assertThat(summary.waitingRuns()).isZero();
             assertThat(summary.unknownOutcomeRuns()).isZero();
             assertThat(summary.totalEstimatedCost()).isEqualTo("0");
             assertThat(summary.completedRuns()).isEqualTo(2L);
@@ -218,24 +219,29 @@ class DemoObservabilityServiceTest {
         }
     }
 
-    /** Verifies waiting gauge prevents fallback scan while unknown-outcome and cost still surface. */
+    /** Verifies authoritative store counts override stale Micrometer active/waiting gauges. */
     @Test
-    void waitingGaugeDoesNotInvokeDurableFallbackAndExposesCostAndUnknownRuns() {
+    void authoritativeStoreCountsOverrideStaleActiveAndWaitingGauges() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        AtomicLong active = new AtomicLong(9);
         AtomicLong waiting = new AtomicLong(7);
+        Gauge.builder(MicrometerAgentMetrics.RUN_ACTIVE, active, AtomicLong::doubleValue)
+                .register(registry);
         Gauge.builder(MicrometerAgentMetrics.RUN_WAITING, waiting, AtomicLong::doubleValue)
                 .register(registry);
         DemoRuntimeManager manager = mock(DemoRuntimeManager.class);
         when(manager.runStateCounts()).thenReturn(
-                new DemoRuntimeManager.RunStateCounts(0, 0, 2, new BigDecimal("1.23")));
+                new DemoRuntimeManager.RunStateCounts(1, 3, 2, new BigDecimal("1.23")));
 
         ObservabilitySummary summary = new DemoObservabilityService(
                 registry, manager, (ObservabilityMiddleware) null, new DemoLatencyRecorder()).summary();
 
         assertThat(summary.available()).isTrue();
-        assertThat(summary.waitingRuns()).isEqualTo(7L);
+        assertThat(summary.activeRuns()).isEqualTo(1L);
+        assertThat(summary.waitingRuns()).isEqualTo(3L);
         assertThat(summary.unknownOutcomeRuns()).isEqualTo(2L);
         assertThat(summary.totalEstimatedCost()).isEqualTo("1.23");
+        verify(manager, never()).activeRunCount();
         verify(manager, never()).waitingRunCount();
     }
 
@@ -286,7 +292,8 @@ class DemoObservabilityServiceTest {
                     ledger,
                     auditMiddleware,
                     emptyProvider(),
-                    emptyProvider());
+                    emptyProvider(),
+                    null);
         }
 
         private DemoRuntimeManager manager() {

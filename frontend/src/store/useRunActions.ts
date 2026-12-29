@@ -12,7 +12,7 @@ interface UseRunActionsParams {
   detailsRef: MutableRefObject<Record<string, SessionDetail>>;
   runSnapshotsRef: MutableRefObject<Record<string, RunSnapshot>>;
   setDetails: (updater: (current: Record<string, SessionDetail>) => Record<string, SessionDetail>) => void;
-  getCurrentRunIds: (sessionId: string) => { active: string | null; suspended: string | null };
+  getCurrentRunIds: (sessionId: string) => { active: string | null; suspended: string | null; paused?: string | null };
   getCanCancel: (sessionId: string) => boolean;
   getManager: () => RunStreamManager;
   refreshRunSnapshot: (sessionId?: string, runId?: string, options?: { syncStreamState?: boolean; force?: boolean }) => Promise<RunSnapshot | null>;
@@ -41,7 +41,7 @@ export function useRunActions(params: UseRunActionsParams) {
     const detailPausedRunId = (currentDetail?.runState ?? '').trim().toUpperCase() === 'PAUSED'
       ? currentDetail?.latestRunId ?? null
       : null;
-    const runId = runs.active ?? runs.suspended ?? detailPausedRunId;
+    const runId = runs.active ?? runs.suspended ?? runs.paused ?? detailPausedRunId;
     if (!runId) return;
     const snapshotMatchesTarget = Boolean(currentSnapshot && currentSnapshot.runId === runId);
     const targetRunState = (snapshotMatchesTarget
@@ -100,12 +100,17 @@ export function useRunActions(params: UseRunActionsParams) {
     const runId = runs.active ?? currentSnapshot?.runId ?? currentDetail?.activeRunId ?? null;
     if (!runId) return false;
     try {
-      await api.pauseRun(sessionId, runId, reason);
-      await Promise.all([
+      const commandResult = await api.pauseRun(sessionId, runId, reason);
+      const [refreshed] = await Promise.all([
         p.refreshRunSnapshot(sessionId, runId, { syncStreamState: true, force: true }),
         p.refreshSessionSnapshot(sessionId),
       ]);
-      p.pushToast({ variant: 'info', title: '运行已暂停', description: '可点击「继续」恢复执行或停止本次运行' });
+      const confirmedState = (commandResult?.state || refreshed?.state || '').trim().toUpperCase();
+      if (confirmedState === 'PAUSED') {
+        p.pushToast({ variant: 'info', title: '运行已暂停', description: '可点击「继续」恢复执行或停止本次运行' });
+      } else {
+        p.pushToast({ variant: 'info', title: '已请求暂停，将在当前步骤完成后暂停', description: '到达安全边界后会自动暂停' });
+      }
       return true;
     } catch (error) {
       p.notifyError(error);
@@ -120,7 +125,7 @@ export function useRunActions(params: UseRunActionsParams) {
     const runs = p.getCurrentRunIds(sessionId);
     const currentSnapshot = p.runSnapshotsRef.current[sessionId];
     const currentDetail = p.detailsRef.current[sessionId];
-    const runId = runs.active ?? runs.suspended ?? currentSnapshot?.runId ?? currentDetail?.latestRunId ?? null;
+    const runId = runs.paused ?? runs.active ?? runs.suspended ?? currentSnapshot?.runId ?? currentDetail?.latestRunId ?? null;
     if (!runId) return false;
     try {
       await api.resumeRun(sessionId, runId, reason);

@@ -93,9 +93,7 @@ export function countOpenSuspensionItems(
 export function normalizeSessionSummary(summary: SessionSummary): SessionSummary {
   const pendingSuspensionCount = typeof summary.pendingSuspensionCount === 'number' && Number.isFinite(summary.pendingSuspensionCount)
     ? Math.max(0, Math.floor(summary.pendingSuspensionCount))
-    : (typeof summary.pendingApprovalCount === 'number' && Number.isFinite(summary.pendingApprovalCount)
-      ? Math.max(0, Math.floor(summary.pendingApprovalCount))
-      : 0);
+    : 0;
   return {
     ...summary,
     activeRunId: summary.activeRunId ?? null,
@@ -103,7 +101,6 @@ export function normalizeSessionSummary(summary: SessionSummary): SessionSummary
     latestRunId: summary.latestRunId ?? null,
     runState: summary.runState ?? null,
     pendingSuspensionCount,
-    pendingApprovalCount: pendingSuspensionCount,
   };
 }
 
@@ -118,7 +115,6 @@ export function normalizeSessionDetail(detail: SessionDetail): SessionDetail {
     latestRunId: detail.latestRunId ?? null,
     runState: detail.runState ?? null,
     suspension: detail.suspension ?? null,
-    pendingApproval: detail.pendingApproval ?? null,
     streamEpoch: detail.streamEpoch ?? null,
     ...(Object.prototype.hasOwnProperty.call(detail, 'eligibleParentRunId')
       ? { eligibleParentRunId: detail.eligibleParentRunId ?? null }

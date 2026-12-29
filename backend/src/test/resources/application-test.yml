@@ -9,6 +9,8 @@ spring:
 ja:
   storage:
     mode: jdbc
+    jdbc:
+      auto-install-schema: true
     local:
       dir: ${java.io.tmpdir}/ja-demo-test-data
   agent:

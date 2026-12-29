@@ -3,11 +3,13 @@ import {
   AlertTriangle,
   Archive,
   Check,
+  CircleAlert,
   HelpCircle,
   LoaderCircle,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Pause,
   Pencil,
   Plus,
   Search,
@@ -52,7 +54,7 @@ function sessionRunStatus(
     activeRunId: session.activeRunId,
     suspendedRunId: session.suspendedRunId,
     runState: session.runState,
-    pendingApprovalCount: session.pendingSuspensionCount ?? session.pendingApprovalCount,
+    pendingSuspensionCount: session.pendingSuspensionCount,
     hasSession: true,
   });
 }
@@ -218,10 +220,12 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                 const sessionCompacting = Boolean(compactingBySessionId[session.sessionId]) || (selected && isCompacting);
                 const status = sessionRunStatus(session, selected, interactionState);
                 const waiting = status.isBlocked;
+                const paused = status.kind === 'paused';
+                const failed = status.kind === 'failed';
                 const cancelling = status.kind === 'cancel_requested';
                 const running = status.kind === 'running';
                 const waitingLabel = status.sidebarLabel || status.headerLabel;
-                const statusTitle = waiting || cancelling
+                const statusTitle = waiting || paused || failed || cancelling
                   ? status.headerTitle
                   : running ? '正在工作' : '';
                 if (collapsed) {
@@ -265,8 +269,10 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                           )} aria-hidden="true" />
                         )
                       )}
-                      {!waiting && cancelling && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-warning ring-2 ring-sidebar" />}
-                      {!waiting && !cancelling && running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
+                      {!waiting && paused && <span className="absolute right-0 top-0 h-2.5 w-2.5 rounded-full bg-warning ring-2 ring-sidebar" aria-hidden="true" />}
+                      {!waiting && !paused && cancelling && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-warning ring-2 ring-sidebar" />}
+                      {!waiting && !paused && !cancelling && running && <span className="absolute right-0 top-0 h-2 w-2 animate-soft-pulse rounded-full bg-success ring-2 ring-sidebar" />}
+                      {!waiting && !paused && !cancelling && !running && failed && <span className="absolute right-0 top-0 h-2 w-2 rounded-full bg-danger ring-2 ring-sidebar" aria-hidden="true" />}
                       <span className="sr-only">{index + 1}</span>
                     </button>
                   );
@@ -337,6 +343,10 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                             ) : (
                               <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
                             )
+                          ) : paused ? (
+                            <Pause className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
+                          ) : failed ? (
+                            <CircleAlert className="h-3.5 w-3.5 shrink-0 text-danger" aria-hidden="true" />
                           ) : cancelling ? (
                             <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin text-warning" aria-hidden="true" />
                           ) : running ? (
@@ -368,7 +378,24 @@ export function SessionSidebar({ collapsed, onToggleCollapsed, onCloseMobile, on
                               {waitingLabel}
                             </span>
                           )}
-                          {!sessionCompacting && cancelling && (
+                          {!sessionCompacting && paused && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-md border border-warning/25 bg-warning/10 px-1.5 py-0.5 text-[10px] font-semibold leading-4 text-warning"
+                              title={statusTitle}
+                            >
+                              <Pause className="h-2.5 w-2.5" aria-hidden="true" />
+                              已暂停
+                            </span>
+                          )}
+                          {!sessionCompacting && !paused && failed && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-md border border-danger/20 bg-danger/[0.07] px-1.5 py-0.5 text-[10px] font-medium leading-4 text-danger"
+                              title={statusTitle}
+                            >
+                              失败
+                            </span>
+                          )}
+                          {!sessionCompacting && !paused && cancelling && (
                             <span
                               className="inline-flex items-center gap-1 rounded-md border border-warning/25 bg-warning/10 px-1.5 py-0.5 text-[10px] font-semibold leading-4 text-warning"
                               title={statusTitle}

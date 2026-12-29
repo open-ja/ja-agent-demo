@@ -99,7 +99,7 @@ public class DemoRunV1Controller {
         return manager.profiles().stream().map(DemoViewMapper::profile).toList();
     }
 
-    /** Accepts a JSON run start, steering, or follow-up request and returns HTTP 202. */
+    /** Accepts a JSON run start request and returns HTTP 202. */
     @PostMapping(value = "/sessions/{sid}/runs", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<RunAcceptedResponse> startRun(
             @PathVariable String sid,
@@ -494,12 +494,14 @@ public class DemoRunV1Controller {
 
     private static StartRunRequest parseRequest(String requestJson) {
         if (requestJson == null || requestJson.isBlank()) {
-            return new StartRunRequest(null, null, null, null, null, null, null, null, false);
+            return new StartRunRequest(
+                    null, null, null, null, null, null, null, null, false, null, null);
         }
         try {
             StartRunRequest parsed = REQUEST_MAPPER.readValue(requestJson, StartRunRequest.class);
             return parsed == null
-                    ? new StartRunRequest(null, null, null, null, null, null, null, null, false)
+                    ? new StartRunRequest(
+                            null, null, null, null, null, null, null, null, false, null, null)
                     : parsed;
         } catch (JsonProcessingException error) {
             throw JaException.invalidArgument("Malformed run request JSON");

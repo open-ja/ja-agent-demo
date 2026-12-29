@@ -661,7 +661,7 @@ function ChildWaitSuspensionItem({ item }: { item: SuspensionItem }) {
   );
 }
 
-/** Captures real browser viewport/locale context for client-executed `EXTERNAL_CALL` tools. */
+/** Captures real browser viewport/locale/selection context for client-executed `EXTERNAL_CALL` tools. */
 function captureBrowserExternalPayload(toolName: string, args: Record<string, unknown>): {
   content: string;
   details: Record<string, unknown>;
@@ -673,12 +673,23 @@ function captureBrowserExternalPayload(toolName: string, args: Record<string, un
       return '';
     }
   })();
+  const includeViewport = args.includeViewport !== false;
+  const includeSelection = args.includeSelection === true;
   const snapshot: Record<string, unknown> = {
     url: typeof window !== 'undefined' ? window.location.href : '',
     title: typeof document !== 'undefined' ? document.title : '',
-    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
-    viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
-    devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio : 1,
+    ...(includeViewport
+      ? {
+        viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
+        viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
+        devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio : 1,
+      }
+      : {}),
+    ...(includeSelection
+      ? {
+        selection: typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '') : '',
+      }
+      : {}),
     language: typeof navigator !== 'undefined' ? navigator.language : '',
     timezone,
     userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',

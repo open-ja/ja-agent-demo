@@ -1,5 +1,4 @@
 import type {
-  ApprovalBatch,
   SuspensionBatch,
   SuspensionItem,
   SuspensionItemKind,
@@ -68,9 +67,8 @@ export interface DeriveRunInteractionInput {
   runState?: string | null;
   isRunning?: boolean;
   suspension?: SuspensionBatch | null;
-  pendingApproval?: ApprovalBatch | null;
   unknownOutcomes?: UnknownOutcome[] | null;
-  pendingApprovalCount?: number;
+  pendingSuspensionCount?: number;
   hasSession?: boolean;
 }
 
@@ -106,7 +104,7 @@ function normalizeKind(kind: SuspensionItemKind | string): SuspensionItemKind {
 /**
  * Derives a single authoritative `RunInteractionState` for any session/run projection.
  * Priority: authoritative `OUTCOME_UNKNOWN` > open suspension items (`mixed` / `INPUT` / `APPROVAL` / `CHILD_WAIT`)
- * > legacy `pendingApproval` > bare `SUSPENDED` > `CANCEL_REQUESTED` > active `RUNNING` > terminal states > `idle`.
+ * > `pendingSuspensionCount` > bare `SUSPENDED` > `PAUSED` > `CANCEL_REQUESTED` > active `RUNNING` > terminal states > `idle`.
  *
  * When `unknownOutcomes` arrive while `runState` is still `RUNNING` or `CANCEL_REQUESTED`, expose
  * informational warning fields without blocking Cancel or opening premature reconciliation UI.
@@ -246,22 +244,20 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
     });
   }
 
-  // 3. Legacy pendingApproval fallback.
-  const legacyPendingCount = input.pendingApproval?.approvals?.filter((item) => item.status === 'PENDING').length
-    ?? input.pendingApprovalCount
-    ?? 0;
-  if (legacyPendingCount > 0) {
+  // 3. Summary pending suspension count fallback (when full batch is not yet loaded).
+  const summaryPendingCount = input.pendingSuspensionCount ?? 0;
+  if (summaryPendingCount > 0) {
     return withOutcomeWarning({
       kind: 'awaiting_approval',
       isBlocked: true,
       blocksComposer: true,
       canCancel: true,
-      headerLabel: legacyPendingCount > 1 ? `等待审批 · ${legacyPendingCount}` : '等待审批',
-      headerTitle: `${legacyPendingCount} 项受保护操作等待审批`,
+      headerLabel: summaryPendingCount > 1 ? `等待审批 · ${summaryPendingCount}` : '等待审批',
+      headerTitle: `${summaryPendingCount} 项受保护操作等待审批`,
       sidebarLabel: '待审批',
       composerBanner: '请确认上方操作是否允许执行',
       composerPlaceholder: '请先确认上方操作是否允许执行，或取消本次运行…',
-      pendingCount: legacyPendingCount,
+      pendingCount: summaryPendingCount,
       tone: 'warning',
     });
   }
@@ -398,4 +394,27 @@ export function deriveRunInteractionState(input: DeriveRunInteractionInput): Run
     pendingCount: 0,
     tone: 'neutral',
   });
+}
+
+/**
+ * Shared mutation-eligibility guard used by ChatWorkspace, SessionTreePanel,
+ * ContextBudgetMeter, and Composer so tree branching, compaction, and attachments
+ * stay aligned and never fire doomed 409 conflicts during PAUSED or CANCEL_REQUESTED.
+ *
+ * @author kongweiguang
+ */
+export function canMutateSessionState(input: {
+  isRunning: boolean;
+  isPaused: boolean;
+  isWaitingApproval: boolean;
+  isCompacting: boolean;
+  interactionKind: RunInteractionKind;
+}): boolean {
+  return !(
+    input.isRunning
+    || input.isPaused
+    || input.isWaitingApproval
+    || input.isCompacting
+    || input.interactionKind === 'cancel_requested'
+  );
 }

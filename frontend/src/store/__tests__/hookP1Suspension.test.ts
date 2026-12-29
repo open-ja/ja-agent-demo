@@ -44,7 +44,7 @@ const React = await import('react');
 const { api } = await import('../../lib/api.ts');
 const { resolveEligibleParentForDetailUpdate } = await import('../../lib/eligibleParentRun.ts');
 const { useSessionCatalog } = await import('../useSessionCatalog.ts');
-const { useSuspensionActions } = await import('../useSuspensionActions.ts');
+const { shouldPollSuspendedRun, useSuspensionActions } = await import('../useSuspensionActions.ts');
 
 /** Installs a temporary React 19 dispatcher for direct hook invocation and captures effects. */
 function withHookDispatcher<T>(call: () => T, effects: Array<() => unknown> = []): T {
@@ -260,4 +260,46 @@ test('P1-04 ignores polling getRun responses for a different run', async () => {
     if (originalWindow === undefined) delete (globalThis as any).window;
     else (globalThis as any).window = originalWindow;
   }
+});
+
+test('PAUSED runs never trigger suspension polling even if a stale suspendedRunId is passed', () => {
+  assert.equal(shouldPollSuspendedRun({
+    selectedSessionId: 'session-1',
+    suspendedRunId: 'run-paused',
+    interactionKind: 'paused',
+    suspension: null,
+    batchExpired: false,
+  }), false);
+
+  assert.equal(shouldPollSuspendedRun({
+    selectedSessionId: 'session-1',
+    suspendedRunId: 'run-paused',
+    interactionKind: 'paused',
+    suspension: null,
+    batchExpired: true,
+  }), false);
+
+  assert.equal(shouldPollSuspendedRun({
+    selectedSessionId: 'session-1',
+    suspendedRunId: 'run-susp',
+    interactionKind: 'waiting_children',
+    suspension: null,
+    batchExpired: false,
+  }), true);
+
+  assert.equal(shouldPollSuspendedRun({
+    selectedSessionId: 'session-1',
+    suspendedRunId: 'run-susp',
+    interactionKind: 'awaiting_reconciliation',
+    suspension: null,
+    batchExpired: false,
+  }), true);
+
+  assert.equal(shouldPollSuspendedRun({
+    selectedSessionId: 'session-1',
+    suspendedRunId: null,
+    interactionKind: 'waiting_children',
+    suspension: null,
+    batchExpired: false,
+  }), false);
 });

@@ -8,11 +8,10 @@ import {
   isAdmissionOutcomeUnknownError,
   isOutcomeUnknownError,
 } from '../lib/errorCodes.ts';
-import { deriveRunInteractionState } from '../lib/runInteractionState.ts';
+import { deriveRunInteractionState, canMutateSessionState } from '../lib/runInteractionState.ts';
 import type { RunInteractionState } from '../lib/runInteractionState.ts';
 import { mergeMessages } from '../lib/stream';
 import type {
-  ApprovalBatch,
   AttachmentDraftController,
   ChatMessage,
   ChildRun,
@@ -81,6 +80,7 @@ export interface StudioContextValue {
   config: ReturnType<typeof useConfigController>['config'];
   configLoading: boolean;
   configGeneration: ReturnType<typeof useConfigController>['configGeneration'];
+  saving: boolean;
   health: ReturnType<typeof useConfigController>['health'];
   settingsDraft: ReturnType<typeof useConfigController>['settingsDraft'];
   updateSettingsDraft: ReturnType<typeof useConfigController>['updateSettingsDraft'];
@@ -124,8 +124,8 @@ export interface StudioContextValue {
   isRunning: boolean;
   isPaused: boolean;
   isWaitingApproval: boolean;
+  canMutateSession: boolean;
   interactionState: RunInteractionState;
-  pendingApproval: ApprovalBatch | null;
   connection: ConnectionState;
   streamError: string | null;
   correctionStatus: string | null;
@@ -342,15 +342,21 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const detailSuspendedId = detail ? detail.suspendedRunId ?? null : selectedSession?.suspendedRunId ?? null;
   const suspendedRunId = liveStream?.suspended
     ? liveStream.runId
-    : liveStream && liveStream.runId === detailSuspendedId
+    : liveStream?.paused
       ? null
-      : detailSuspendedId;
+      : liveStream && liveStream.runId === detailSuspendedId
+        ? null
+        : detailSuspendedId;
   const activeRunId = liveStream
-    ? (liveStream.suspended ? null : liveStream.runId)
+    ? (liveStream.suspended || liveStream.paused ? null : liveStream.runId)
     : (detail ? detail.activeRunId ?? null : selectedSession?.activeRunId ?? null);
-  const pendingApproval = liveStream?.pendingApproval ?? detail?.pendingApproval ?? null;
+  const pausedRunId = liveStream?.paused
+    ? liveStream.runId
+    : (detail?.runState ?? selectedSession?.runState ?? '').trim().toUpperCase() === 'PAUSED'
+      ? (detail?.latestRunId ?? selectedSession?.latestRunId ?? null)
+      : null;
   const runSnapshot = selectedSessionId ? lifecycle.runSnapshots[selectedSessionId] ?? null : null;
-  const displayedRunId = activeRunId ?? suspendedRunId ?? detail?.latestRunId ?? runSnapshot?.runId ?? null;
+  const displayedRunId = activeRunId ?? suspendedRunId ?? pausedRunId ?? detail?.latestRunId ?? runSnapshot?.runId ?? null;
   const snapshotMatchesDisplayed = Boolean(runSnapshot && displayedRunId && runSnapshot.runId === displayedRunId);
   const suspension = snapshotMatchesDisplayed
     ? (runSnapshot!.suspension ?? null)
@@ -386,10 +392,22 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     runState: effectiveRunState,
     isRunning: Boolean(activeRunId),
     suspension,
-    pendingApproval,
     unknownOutcomes,
-    pendingApprovalCount: selectedSession?.pendingSuspensionCount ?? selectedSession?.pendingApprovalCount ?? 0,
+    pendingSuspensionCount: selectedSession?.pendingSuspensionCount ?? 0,
     hasSession: Boolean(selectedSessionId),
+  });
+  const isRunning = Boolean(activeRunId) && interactionState.kind !== 'paused';
+  const isPaused = interactionState.kind === 'paused';
+  const isWaitingApproval = interactionState.isBlocked;
+  const isCompacting = selectedSessionId
+    ? Boolean(catalog.compactingBySessionId[selectedSessionId]) || Boolean(liveStream?.isCompacting)
+    : false;
+  const canMutateSession = canMutateSessionState({
+    isRunning,
+    isPaused,
+    isWaitingApproval,
+    isCompacting,
+    interactionKind: interactionState.kind,
   });
   canCancelRef.current = (sessionId) => (
     sessionId === selectedSessionIdRef.current ? interactionState.canCancel : true
@@ -510,9 +528,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     contextUsageLoading: selectedSessionId ? catalog.contextUsageLoading[selectedSessionId] ?? false : false,
     compactingBySessionId: catalog.compactingBySessionId,
     compacting: selectedSessionId ? Boolean(catalog.compactingBySessionId[selectedSessionId]) : false,
-    isCompacting: selectedSessionId
-      ? Boolean(catalog.compactingBySessionId[selectedSessionId]) || Boolean(liveStream?.isCompacting)
-      : false,
+    isCompacting,
     ...configController,
     profiles,
     selectedProfileId: admission.selectedProfileId,
@@ -539,11 +555,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     openedChildSession: catalog.openedChildSession,
     openChildSession: catalog.openChildSession,
     returnToParentSession: catalog.returnToParentSession,
-    isRunning: Boolean(activeRunId) && interactionState.kind !== 'paused',
-    isPaused: interactionState.kind === 'paused',
-    isWaitingApproval: interactionState.isBlocked,
+    isRunning,
+    isPaused,
+    isWaitingApproval,
+    canMutateSession,
     interactionState,
-    pendingApproval,
     connection: stream?.connection ?? (activeRunId ? 'connecting' : 'idle'),
     streamError: stream?.error ?? null,
     correctionStatus: liveStream?.correctionStatus ?? null,

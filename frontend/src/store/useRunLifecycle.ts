@@ -10,7 +10,6 @@ import { emptyStream, reduceStreamEvent } from '../lib/stream';
 import { countOpenSuspensionItems, validateRunSnapshotResponse } from '../lib/wireNormalizers.ts';
 import type {
   AgentStreamEvent,
-  ApprovalBatch,
   ChatMessage,
   ChildRun,
   ConnectionState,
@@ -72,6 +71,7 @@ export interface AdoptRunTarget {
 export interface RunSessionIds {
   active: string | null;
   suspended: string | null;
+  paused?: string | null;
 }
 
 export interface ApplySnapshotOptions {
@@ -106,11 +106,6 @@ interface UseRunLifecycleParams {
   syncChildrenFromSnapshotRef: MutableRefObject<(sessionId: string, parentRunId: string, children: ChildRun[] | undefined) => void>;
   refreshSessionApprovalsRef: MutableRefObject<(sessionId: string, notify?: boolean) => Promise<void>>;
   pushToast: (toast: { variant: 'success' | 'info' | 'error'; title: string; description?: string }) => void;
-}
-
-function countPendingApprovals(batch: ApprovalBatch | null | undefined): number {
-  if (!batch || !Array.isArray(batch.approvals)) return 0;
-  return batch.approvals.filter((item) => item.status === 'PENDING').length;
 }
 
 function hasOpenBlockingSuspension(suspension: SuspensionBatch | null | undefined): boolean {
@@ -368,9 +363,18 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     const summary = paramsRef.current.sessionsRef.current.find((session) => session.sessionId === sessionId);
     const detailActive = detail ? detail.activeRunId ?? null : summary?.activeRunId ?? null;
     const detailSuspended = detail ? detail.suspendedRunId ?? null : summary?.suspendedRunId ?? null;
+    const detailRunState = ((detail ? detail.runState : summary?.runState) ?? '').trim().toUpperCase();
     if (stream && !stream.terminal) {
+      if (stream.paused) return { active: null, suspended: null, paused: stream.runId };
       if (stream.suspended) return { active: null, suspended: stream.runId };
       return { active: stream.runId, suspended: detailSuspended };
+    }
+    if (detailRunState === 'PAUSED') {
+      return {
+        active: null,
+        suspended: null,
+        paused: detail?.latestRunId ?? summary?.latestRunId ?? null,
+      };
     }
     return { active: detailActive, suspended: detailSuspended };
   }
@@ -394,7 +398,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
 
   function blockingRunForSession(sessionId: string): string | null {
     const runs = currentRunIdsForSession(sessionId);
-    return runs.active ?? runs.suspended;
+    return runs.active ?? runs.suspended ?? runs.paused ?? null;
   }
 
   /** Clears ephemeral streamed messages once durable history has been refreshed for a parked/recovered run. */
@@ -405,7 +409,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       const stream = current[sessionId];
       if (!stream || stream.runId !== runId || (!stream.messages?.length && !stream.currentMessageId)) return current;
       const snapState = (runSnapshotsRef.current[sessionId]?.state ?? '').trim().toUpperCase();
-      const parked = stream.suspended || snapState === 'SUSPENDED' || snapState === 'PAUSED' || snapState === 'OUTCOME_UNKNOWN';
+      const parked = stream.suspended || stream.paused || snapState === 'SUSPENDED' || snapState === 'PAUSED' || snapState === 'OUTCOME_UNKNOWN';
       if (!force && !parked) return current;
       return {
         ...current,
@@ -492,7 +496,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     const allowResume = resolveAdoptRunAllowResume(options?.allowResume, exhausted);
     // Never clear transport exhaustion or reopen an exhausted SSE loop unless explicitly requested.
     if (exhausted && !allowResume) return;
-    if (existing && !existing.terminal && existing.runId === runId && !existing.suspended) {
+    if (existing && !existing.terminal && existing.runId === runId && !existing.suspended && !existing.paused) {
       const targetEpoch = options?.streamEpoch ?? existing.streamEpoch ?? null;
       const epochChanged = Boolean(existing.streamEpoch && targetEpoch && existing.streamEpoch !== targetEpoch);
       const safeAfterCursor = pickNewerCursor(
@@ -523,7 +527,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       });
       return;
     }
-    if (existing && !existing.terminal && existing.runId !== runId && !existing.suspended) return;
+    if (existing && !existing.terminal && existing.runId !== runId && !existing.suspended && !existing.paused) return;
     const base = existing?.runId === runId ? existing : emptyStream(sessionId, runId);
     const targetEpoch = options?.streamEpoch ?? base.streamEpoch ?? null;
     const epochChanged = Boolean(base.streamEpoch && targetEpoch && base.streamEpoch !== targetEpoch);
@@ -538,6 +542,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       terminal: false,
       transportExhausted: false,
       suspended: false,
+      paused: false,
       error: null,
       ...(targetEpoch ? { streamEpoch: targetEpoch } : {}),
       ...(epochChanged ? { lastCursor: null, lastSequence: undefined } : {}),
@@ -579,8 +584,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         terminal: false,
         transportExhausted: false,
         suspended: false,
+        paused: false,
         streamGap: false,
-        pendingApproval: null,
         error: null,
       },
     }));
@@ -593,7 +598,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
             ...detail,
             activeRunId: runId,
             suspendedRunId: null,
-            pendingApproval: null,
             suspension: null,
             runState: state,
             eligibleParentRunId: resolveEligibleParentForDetailUpdate(detail, runId, state),
@@ -607,7 +611,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         activeRunId: runId,
         suspendedRunId: null,
         pendingSuspensionCount: 0,
-        pendingApprovalCount: 0,
         runState: state,
         updatedAt: new Date().toISOString(),
       }
@@ -714,7 +717,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           ...(options?.syncStreamState ? {
             terminal: isTerminalState,
             transportExhausted: isTerminalState || isParkedState ? false : stream.transportExhausted,
-            suspended: isParkedState,
+            suspended: isSuspended || isOutcomeUnknown,
+            paused: isPausedState,
             connection: nextConnection,
             ...(isRunningState ? { error: null } : {}),
           } : {}),
@@ -742,7 +746,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
             latestRunId: normalizedSnapshot.runId,
             runState: normalizedSnapshot.state,
             suspension: isTerminalState ? null : normalizedSnapshot.suspension,
-            ...(isTerminalState || isRunningState ? { pendingApproval: null } : {}),
           },
         };
       });
@@ -753,7 +756,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           suspendedRunId: nextSuspendedRunId,
           runState: normalizedSnapshot.state,
           pendingSuspensionCount: isTerminalState || isRunningState ? 0 : openPendingCount,
-          pendingApprovalCount: isTerminalState || isRunningState ? 0 : openPendingCount,
         }
         : session));
 
@@ -836,7 +838,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           revision: reconciled.revision ?? stream.revision ?? 0,
           terminal: isTerminal,
           transportExhausted: isTerminal || isParked ? false : stream.transportExhausted,
-          suspended: isParked,
+          suspended: isSuspendedOrUnknown,
+          paused: stateUpper === 'PAUSED',
           connection: nextConnection,
           ...(isActive ? { error: null } : {}),
         },
@@ -867,7 +870,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           latestRunId: reconciled.runId,
           runState: reconciled.state,
           suspension: isTerminal ? null : reconciled.suspension,
-          ...(isTerminal || isActive ? { pendingApproval: null } : {}),
         },
       };
     });
@@ -878,7 +880,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         suspendedRunId: nextSuspendedRunId,
         runState: reconciled.state,
         pendingSuspensionCount: isTerminal || isActive ? 0 : openPendingCount,
-        pendingApprovalCount: isTerminal || isActive ? 0 : openPendingCount,
       }
       : session));
     if (isTerminal) {
@@ -903,6 +904,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     const runId = runIdParam
       ?? runs.active
       ?? runs.suspended
+      ?? runs.paused
       ?? detail?.latestRunId
       ?? runSnapshotsRef.current[sessionId]?.runId
       ?? null;
@@ -929,11 +931,11 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     }
   }
 
-  /** Detach or resume a stale suspended stream once authoritative detail says the wait ended. */
+  /** Detach or resume a stale suspended/paused stream once authoritative detail says the wait ended. */
   function reconcileStreamWithDetail(sessionId: string, detail: SessionDetail | undefined): void {
     if (!detail) return;
     const stream = streamsRef.current[sessionId];
-    if (!stream || stream.terminal || !stream.suspended) return;
+    if (!stream || stream.terminal || (!stream.suspended && !stream.paused)) return;
     const detailEpoch = detail.streamEpoch ?? null;
     if (detailEpoch && stream.streamEpoch && detailEpoch !== stream.streamEpoch) {
       ensureStream(sessionId, stream.runId, { streamEpoch: detailEpoch, allowResume: true });
@@ -941,12 +943,13 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     }
     const activeMatch = detail.activeRunId === stream.runId;
     const suspendedMatch = detail.suspendedRunId === stream.runId;
+    const pausedMatch = (detail.runState ?? '').trim().toUpperCase() === 'PAUSED' && detail.latestRunId === stream.runId;
     if (activeMatch && !detail.suspendedRunId && isSubscribableRunState(detail.runState)) {
       ensureStream(sessionId, stream.runId, {
         streamEpoch: detailEpoch ?? stream.streamEpoch,
         allowResume: true,
       });
-    } else if (!activeMatch && !suspendedMatch && !detail.suspension && !detail.pendingApproval) {
+    } else if (!activeMatch && !suspendedMatch && !pausedMatch && !detail.suspension) {
       clearSessionStream(sessionId);
     }
   }
@@ -1138,7 +1141,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           activeRunId: session.activeRunId === target.runId ? null : session.activeRunId,
           suspendedRunId: session.suspendedRunId === target.runId ? null : session.suspendedRunId,
           pendingSuspensionCount: 0,
-          pendingApprovalCount: 0,
           runState: effectiveState,
           updatedAt: new Date().toISOString(),
         }
@@ -1155,7 +1157,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
             latestRunId: target.runId,
             runState: effectiveState,
             suspension: null,
-            pendingApproval: null,
           },
         };
       });
@@ -1188,6 +1189,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
               connection: 'closed',
               transportExhausted: false,
               suspended: false,
+              paused: false,
             },
           };
         });
@@ -1228,6 +1230,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           ...emptyStream(sessionId, target.runId, 'closed'),
           messages: target.initialMessages ?? [],
           suspended: true,
+          paused: false,
           terminal: false,
           transportExhausted: false,
           streamEpoch: effectiveEpoch,
@@ -1269,7 +1272,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           activeRunId: null,
           suspendedRunId: target.runId,
           pendingSuspensionCount: openCount,
-          pendingApprovalCount: openCount,
           runState: 'SUSPENDED',
           updatedAt: new Date().toISOString(),
         }
@@ -1300,6 +1302,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           ...emptyStream(sessionId, target.runId, 'closed'),
           messages: target.initialMessages ?? [],
           suspended: true,
+          paused: false,
           terminal: false,
           transportExhausted: false,
           streamEpoch: effectiveEpoch,
@@ -1326,7 +1329,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           activeRunId: null,
           suspendedRunId: null,
           pendingSuspensionCount: 0,
-          pendingApprovalCount: 0,
           runState: 'PAUSED',
           updatedAt: new Date().toISOString(),
         }
@@ -1343,7 +1345,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
             latestRunId: target.runId,
             runState: 'PAUSED',
             suspension: null,
-            pendingApproval: null,
             eligibleParentRunId: resolveEligibleParentForDetailUpdate(
               detail,
               target.runId,
@@ -1357,7 +1358,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         [sessionId]: {
           ...emptyStream(sessionId, target.runId, 'closed'),
           messages: target.initialMessages ?? [],
-          suspended: true,
+          suspended: false,
+          paused: true,
           terminal: false,
           transportExhausted: false,
           streamEpoch: effectiveEpoch,
@@ -1382,7 +1384,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         activeRunId: target.runId,
         suspendedRunId: null,
         pendingSuspensionCount: 0,
-        pendingApprovalCount: 0,
         runState: effectiveState,
         updatedAt: new Date().toISOString(),
       }
@@ -1399,7 +1400,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           latestRunId: target.runId,
           runState: effectiveState,
           suspension: null,
-          pendingApproval: null,
           eligibleParentRunId: resolveEligibleParentForDetailUpdate(
             detail,
             target.runId,
@@ -1630,12 +1630,10 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     if (nextStream) {
       const reduced: StreamState = nextStream;
       if (normalizedEvent === 'suspension.opened' && event.deliveryMode !== 'REPLAY') {
-        const count = reduced.suspension
-          ? countOpenSuspensionItems(reduced.suspension)
-          : countPendingApprovals(reduced.pendingApproval);
+        const count = countOpenSuspensionItems(reduced.suspension);
         p.setSessions((current) => current.map((session) =>
           session.sessionId === sessionId
-            ? { ...session, pendingSuspensionCount: count, pendingApprovalCount: count }
+            ? { ...session, pendingSuspensionCount: count }
             : session));
       } else if (
         (normalizedEvent === 'suspension.item_submitted'
@@ -1647,7 +1645,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           const count = countOpenSuspensionItems(reduced.suspension);
           p.setSessions((current) => current.map((session) =>
             session.sessionId === sessionId
-              ? { ...session, pendingSuspensionCount: count, pendingApprovalCount: count }
+              ? { ...session, pendingSuspensionCount: count }
               : session));
         } else {
           void p.refreshSessionApprovalsRef.current(sessionId);
@@ -1719,7 +1717,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
               activeRunId: runId,
               suspendedRunId: null,
               suspension: null,
-              pendingApproval: null,
               runState: nextState,
             },
           };
@@ -1730,7 +1727,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
             activeRunId: runId,
             suspendedRunId: null,
             pendingSuspensionCount: 0,
-            pendingApprovalCount: 0,
             runState: nextState,
           }
           : session));
@@ -1754,7 +1750,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
               activeRunId: detail.activeRunId === runId ? null : detail.activeRunId,
               suspendedRunId: detail.suspendedRunId === runId ? null : detail.suspendedRunId,
               suspension: null,
-              pendingApproval: null,
               runState: nextState,
             },
           };
@@ -1765,7 +1760,6 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
             activeRunId: session.activeRunId === runId ? null : session.activeRunId,
             suspendedRunId: session.suspendedRunId === runId ? null : session.suspendedRunId,
             pendingSuspensionCount: 0,
-            pendingApprovalCount: 0,
             runState: nextState,
           }
           : session));
@@ -1899,7 +1893,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         [sessionId]: {
           ...stream,
           connection: 'closed',
-          suspended: true,
+          suspended: false,
+          paused: true,
           transportExhausted: false,
           error: null,
         },
@@ -2108,6 +2103,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     const runsBefore = currentRunIdsForSession(sessionId);
     const runId = runsBefore.active
       ?? runsBefore.suspended
+      ?? runsBefore.paused
       ?? detailBefore?.activeRunId
       ?? detailBefore?.suspendedRunId
       ?? detailBefore?.latestRunId
@@ -2197,7 +2193,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
             ...current,
             [sessionId]: {
               ...stream,
-              suspended: true,
+              suspended: appliedAction === 'park_suspended' || appliedAction === 'park_outcome_unknown',
+              paused: appliedAction === 'park_paused',
               connection: 'closed',
               transportExhausted: false,
               streamGap: false,

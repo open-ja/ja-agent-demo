@@ -51,10 +51,8 @@ export interface SessionSummary {
   /** Most recent run ID in the session (including terminal runs) for authoritative snapshot loading. */
   latestRunId?: string | null;
   runState?: string | null;
-  /** Canonical v1 field: total pending suspension items across APPROVAL/INPUT/CHILD_WAIT. */
+  /** Canonical v1 field: total pending suspension items across APPROVAL/INPUT/CHILD_WAIT/EXTERNAL_CALL. */
   pendingSuspensionCount?: number;
-  /** Normalized compatibility alias mirrored from `pendingSuspensionCount` at the API boundary. */
-  pendingApprovalCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -79,63 +77,6 @@ export type ToolCallStatus =
 
 export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'DENIED' | 'EXPIRED' | 'CANCELLED';
 export type ApprovalDecision = 'APPROVE' | 'DENY';
-
-/** Lifecycle state of an approval batch as projected by the backend. */
-export type ApprovalBatchState = 'WAITING' | 'READY' | 'EXECUTING' | 'OUTCOME_UNKNOWN';
-
-export interface ApprovalResolution {
-  approvalId: string;
-  decision: ApprovalDecision;
-  decidedBy: string;
-  reason?: string | null;
-  decidedAt: string;
-}
-
-export interface ApprovalItem {
-  approvalId: string;
-  batchId: string;
-  toolCallId: string;
-  toolName: string;
-  reason?: string | null;
-  argumentSummary: Record<string, unknown>;
-  status: ApprovalStatus;
-  createdAt: string;
-  expiresAt: string;
-  resolution: ApprovalResolution | null;
-}
-
-export interface ApprovalBatch {
-  batchId: string;
-  runId: string;
-  batchVersion: number;
-  expectedSessionVersion: number;
-  serverTime: string;
-  approvals: ApprovalItem[];
-  /** Authoritative lifecycle state; absent on older backends (treat as WAITING when items are pending). */
-  state?: ApprovalBatchState;
-}
-
-export interface ApprovalStatusResponse {
-  hasPending: boolean;
-  batch: ApprovalBatch | null;
-}
-
-export interface ApprovalDecisionRequest {
-  expectedSessionVersion: number;
-  decision: ApprovalDecision;
-  reason?: string;
-}
-
-export interface ApprovalDecisionResponse {
-  runId: string;
-  batchId: string;
-  state: string;
-  batchVersion: number;
-  remaining: number;
-  resumed: boolean;
-  streamEpoch: string;
-  batch: ApprovalBatch | null;
-}
 
 export interface OutputContract {
   id: string;
@@ -665,7 +606,6 @@ export interface SessionDetail {
   runState?: string | null;
   /** Canonical v1 unified suspension batch returned on GET /api/v1/sessions/{sid}. */
   suspension?: SuspensionBatch | null;
-  pendingApproval?: ApprovalBatch | null;
   messages: ChatMessage[];
   children?: ChildRun[];
   /** Authoritative SSE stream epoch for recovery; a mismatch against the stored cursor resets replay. */
@@ -990,7 +930,7 @@ export interface StreamState {
   /** True when the server signaled a replay gap and a full snapshot resync is pending. */
   streamGap?: boolean;
   suspended?: boolean;
-  pendingApproval?: ApprovalBatch | null;
+  paused?: boolean;
   suspension?: SuspensionBatch | null;
   budget?: RunBudgetView | null;
   unknownOutcomes?: UnknownOutcome[];
@@ -1046,12 +986,10 @@ export interface AgentStreamEvent {
   errorCode?: string;
   errorMessage?: string;
   state?: string;
-  batch?: ApprovalBatch;
   suspension?: SuspensionBatch;
   budget?: RunBudgetView;
   notice?: LoopGuardNotice;
   unknownOutcome?: UnknownOutcome;
-  approval?: ApprovalItem;
   batchVersion?: number;
   batchId?: string;
   turnIndex?: number;

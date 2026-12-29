@@ -1,16 +1,10 @@
-import type { ApprovalBatch, OpenedChildSession, SessionDetail, SessionSummary } from '../types.ts';
+import type { OpenedChildSession, SessionDetail, SessionSummary } from '../types.ts';
 import { countOpenSuspensionItems } from '../lib/wireNormalizers.ts';
 
 /**
  * P2-02 + P1-06: Pure catalog guard helpers extracted from useSessionCatalog.ts and
  * StudioProvider.tsx so they can be unit-tested directly (zero shadow tests).
  */
-
-/** Counts unresolved items so a batch with already-resolved cards stops blocking the composer. */
-export function pendingApprovalCount(batch: ApprovalBatch | null | undefined): number {
-  if (!batch || !Array.isArray(batch.approvals)) return 0;
-  return batch.approvals.filter((item) => item.status === 'PENDING').length;
-}
 
 /**
  * Keeps the sidebar summary in lockstep with authoritative session detail.
@@ -30,13 +24,7 @@ export function mergeDetailIntoSummary(summary: SessionSummary, detail: SessionD
     runState: detail.runState ?? summary.runState ?? null,
   };
   if (detail.suspension !== undefined) {
-    const count = countOpenSuspensionItems(detail.suspension);
-    next.pendingSuspensionCount = count;
-    next.pendingApprovalCount = count;
-  } else if (detail.pendingApproval !== undefined) {
-    const count = pendingApprovalCount(detail.pendingApproval);
-    next.pendingSuspensionCount = count;
-    next.pendingApprovalCount = count;
+    next.pendingSuspensionCount = countOpenSuspensionItems(detail.suspension);
   }
   return next;
 }

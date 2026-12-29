@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ToolOutputSlice } from '../../types';
-import { formatToolOutputBytes } from '../../lib/toolOutputRef.ts';
+import { formatToolOutputBytes, resolveToolOutputFooterState } from '../../lib/toolOutputRef.ts';
 import { cn, copyText } from '../../lib/utils';
 import { Button, IconButton } from '../ui/Button';
 import { useFocusTrap } from '../ui/useFocusTrap';
@@ -114,10 +114,13 @@ export function ToolOutputDrawer({ open, outputId, initialMeta, onClose, onLoad 
   const totalLines = slice?.totalLines ?? initialMeta?.totalLines;
   const totalBytes = slice?.totalBytes ?? initialMeta?.totalBytes;
   const formattedBytes = formatToolOutputBytes(totalBytes);
-  const rangeStart = slice?.startLine ?? startLine;
-  const rangeEnd = slice?.endLine ?? rangeStart;
-  const canPrev = startLine > 1 && !loading;
-  const canNext = Boolean(slice && (slice.truncated || (totalLines !== undefined && slice.endLine < totalLines))) && !loading;
+  const footerState = resolveToolOutputFooterState({
+    activeQuery,
+    startLine,
+    loading,
+    slice,
+    fallbackTotalLines: initialMeta?.totalLines,
+  });
 
   function handleSearchSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
@@ -263,41 +266,37 @@ export function ToolOutputDrawer({ open, outputId, initialMeta, onClose, onLoad 
 
         <footer className="safe-bottom flex flex-wrap items-center justify-between gap-2 border-t border-line bg-subtle/40 px-4 py-3 text-[11px] text-muted sm:px-5">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono tabular-nums">
-            {slice ? (
-              <>
-                <span>第 {rangeStart}–{rangeEnd} 行{totalLines !== undefined ? ` / 共 ${totalLines.toLocaleString()} 行` : ''}</span>
-                {activeQuery && (
-                  <span className="rounded bg-accent/10 px-1.5 py-0.5 font-sans text-[10px] font-medium text-accent">
-                    命中 {slice.totalMatches} 处
-                  </span>
-                )}
-              </>
-            ) : (
-              <span>—</span>
+            <span>{footerState.summaryText}</span>
+            {footerState.truncationHint && (
+              <span className="rounded bg-warning/10 px-1.5 py-0.5 font-sans text-[10px] font-medium text-warning">
+                {footerState.truncationHint}
+              </span>
             )}
           </div>
-          <div className="flex items-center gap-1.5">
-            <Button
-              type="button"
-              size="xs"
-              variant="secondary"
-              disabled={!canPrev}
-              onClick={() => setStartLine((prev) => Math.max(1, prev - PAGE_SIZE))}
-            >
-              <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              上一页
-            </Button>
-            <Button
-              type="button"
-              size="xs"
-              variant="secondary"
-              disabled={!canNext}
-              onClick={() => setStartLine((prev) => (slice ? slice.endLine + 1 : prev + PAGE_SIZE))}
-            >
-              下一页
-              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </Button>
-          </div>
+          {footerState.showPagination && (
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={!footerState.canPrev}
+                onClick={() => setStartLine((prev) => Math.max(1, prev - PAGE_SIZE))}
+              >
+                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                上一页
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={!footerState.canNext}
+                onClick={() => setStartLine((prev) => (slice ? slice.endLine + 1 : prev + PAGE_SIZE))}
+              >
+                下一页
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            </div>
+          )}
         </footer>
       </aside>
     </div>,

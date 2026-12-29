@@ -4,10 +4,9 @@ import {
   GenerationGuard,
   SessionGenerationGuard,
   mergeDetailIntoSummary,
-  pendingApprovalCount,
 } from '../catalogGuards.ts';
 import { matchOperationKey } from '../../lib/operationRecovery.ts';
-import type { ApprovalBatch, SessionDetail, SessionSummary } from '../../types.ts';
+import type { SessionDetail, SessionSummary, SuspensionBatch } from '../../types.ts';
 
 /**
  * P2-02 + P1-06 + P1-08: Catalog guard tests.
@@ -44,14 +43,15 @@ function makeDetail(overrides: Partial<SessionDetail> = {}): SessionDetail {
   };
 }
 
-function makeBatch(overrides: Partial<ApprovalBatch> = {}): ApprovalBatch {
+function makeSuspensionBatch(overrides: Partial<SuspensionBatch> = {}): SuspensionBatch {
   return {
     batchId: 'batch-1',
     runId: 'run-1',
-    batchVersion: 1,
-    expectedSessionVersion: 1,
+    revision: 1,
+    state: 'OPEN',
+    createdAt: '2026-01-01T00:00:00Z',
     serverTime: '2026-01-01T00:00:00Z',
-    approvals: [],
+    items: [],
     ...overrides,
   };
 }
@@ -89,23 +89,17 @@ test('P2-02: detail title/version/tipEntryId override summary when present', () 
   assert.equal(merged.tipEntryId, 'entry-9');
 });
 
-test('P2-02: pendingApprovalCount is derived from detail.pendingApproval', () => {
-  const batch = makeBatch({
-    approvals: [
-      { approvalId: 'a1', batchId: 'b1', toolCallId: 't1', toolName: 'x', argumentSummary: {}, status: 'PENDING', createdAt: '', expiresAt: '', resolution: null },
-      { approvalId: 'a2', batchId: 'b1', toolCallId: 't2', toolName: 'x', argumentSummary: {}, status: 'APPROVED', createdAt: '', expiresAt: '', resolution: null },
+test('P2-02: pendingSuspensionCount is derived from detail.suspension', () => {
+  const batch = makeSuspensionBatch({
+    items: [
+      { itemId: 'a1', callIndex: 0, kind: 'APPROVAL', state: 'PENDING' },
+      { itemId: 'a2', callIndex: 1, kind: 'APPROVAL', state: 'APPROVED' },
     ],
   });
-  const summary = makeSummary({ pendingApprovalCount: 0 });
-  const detail = makeDetail({ pendingApproval: batch });
+  const summary = makeSummary({ pendingSuspensionCount: 0 });
+  const detail = makeDetail({ suspension: batch });
   const merged = mergeDetailIntoSummary(summary, detail);
-  assert.equal(merged.pendingApprovalCount, 1);
-});
-
-test('P2-02: pendingApprovalCount helper counts only PENDING items', () => {
-  assert.equal(pendingApprovalCount(null), 0);
-  assert.equal(pendingApprovalCount(undefined), 0);
-  assert.equal(pendingApprovalCount(makeBatch({ approvals: [] })), 0);
+  assert.equal(merged.pendingSuspensionCount, 1);
 });
 
 // --- GenerationGuard (P1-06) ---
