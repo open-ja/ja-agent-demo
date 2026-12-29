@@ -16,6 +16,7 @@ import type {
   ChatMessage,
   ComposerMode,
   ConfigMode,
+  GuardrailNotice,
   OutputMode,
   PendingAdmissionRecovery,
   RunSnapshot,
@@ -158,6 +159,10 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
   const [drillBySession, setDrillBySession] = useState<Record<string, boolean>>({});
   const drillBySessionRef = useRef<Record<string, boolean>>(drillBySession);
   drillBySessionRef.current = drillBySession;
+  /** Session-scoped input guardrail rejections surfaced calmly inline instead of error toasts. */
+  const [inputGuardrailNotices, setInputGuardrailNotices] = useState<Record<string, GuardrailNotice[]>>({});
+  const inputGuardrailNoticesRef = useRef<Record<string, GuardrailNotice[]>>(inputGuardrailNotices);
+  inputGuardrailNoticesRef.current = inputGuardrailNotices;
 
   const paramsRef = useRef(params);
   paramsRef.current = params;
@@ -170,6 +175,59 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
       setDrillBySession({});
     }
   }, [params.configMode]);
+
+  function clearInputGuardrailNotices(sessionId: string): void {
+    if (!(sessionId in inputGuardrailNoticesRef.current)) return;
+    const next = { ...inputGuardrailNoticesRef.current };
+    delete next[sessionId];
+    inputGuardrailNoticesRef.current = next;
+    setInputGuardrailNotices(next);
+  }
+
+  function dismissInputGuardrailNotice(noticeOrAt?: string): void {
+    const sessionId = paramsRef.current.selectedSessionIdRef.current;
+    if (!sessionId) return;
+    const list = inputGuardrailNoticesRef.current[sessionId];
+    if (!list || list.length === 0) return;
+    if (!noticeOrAt) {
+      clearInputGuardrailNotices(sessionId);
+      return;
+    }
+    const filtered = list.filter((item) => item.at !== noticeOrAt);
+    const next = { ...inputGuardrailNoticesRef.current };
+    if (filtered.length > 0) next[sessionId] = filtered;
+    else delete next[sessionId];
+    inputGuardrailNoticesRef.current = next;
+    setInputGuardrailNotices(next);
+  }
+
+  function detectInputGuardrailNotice(error: unknown, submittedText: string): GuardrailNotice | null {
+    if (!(error instanceof ApiError)) return null;
+    const meta = error.problem?.guardrail;
+    const msg = errorMessage(error);
+    const lower = msg.toLowerCase();
+    const looksLikeInputGuard = Boolean(
+      meta && (meta.stage ?? '').toUpperCase() === 'INPUT',
+    ) || (
+      error.status === 403
+      && error.errorCode === 'A0403'
+      && (lower.includes('prompt-injection')
+        || lower.includes('prompt injection')
+        || lower.includes('safety policy')
+        || lower.includes('content length')
+        || lower.includes('input guardrail'))
+    );
+    if (!looksLikeInputGuard) return null;
+    return {
+      stage: meta?.stage ?? 'INPUT',
+      guardrailName: meta?.guardrailName
+        ?? (lower.includes('prompt') ? 'PromptInjectionGuardrail' : 'InputGuardrail'),
+      action: meta?.action ?? 'BLOCK',
+      reason: msg,
+      excerpt: submittedText || null,
+      at: new Date().toISOString(),
+    };
+  }
 
   function setAdmissionRecovery(sessionId: string, recovery: PendingAdmissionRecovery | null): void {
     const next = { ...pendingAdmissionRecoveriesRef.current };
@@ -863,6 +921,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
           undefined,
           consumeStaged,
         );
+        clearInputGuardrailNotices(effectiveTarget);
 
         // Adopt through the SINGLE shared dispatcher (P1 #4): handles ACCEPTED, RUNNING,
         // CANCEL_REQUESTED, SUSPENDED, OUTCOME_UNKNOWN, COMPLETED, FAILED, CANCELLED uniformly!
@@ -894,6 +953,14 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
           setAdmissionRecovery(effectiveTarget, null);
           clearDismissedBanner(effectiveTarget);
           rollbackOptimisticTitle();
+          const inputNotice = detectInputGuardrailNotice(error, normalized);
+          if (inputNotice) {
+            const existing = inputGuardrailNoticesRef.current[effectiveTarget] ?? [];
+            const next = { ...inputGuardrailNoticesRef.current, [effectiveTarget]: [...existing, inputNotice] };
+            inputGuardrailNoticesRef.current = next;
+            setInputGuardrailNotices(next);
+            return false;
+          }
           p.notifyError(error);
           return false;
         }
@@ -933,6 +1000,7 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     else sessionStorageRemove(PENDING_SUBMISSIONS_KEY);
     setAdmissionRecovery(sessionId, null);
     clearDismissedBanner(sessionId);
+    clearInputGuardrailNotices(sessionId);
 
     const nextOutput = removeSessionOutputSelection(sessionOutputSelectionsRef.current, sessionId);
     if (nextOutput !== sessionOutputSelectionsRef.current) {
@@ -988,6 +1056,10 @@ export function useRunAdmission(params: UseRunAdmissionParams) {
     pendingAdmissionRecovery,
     reconcilePendingAdmission,
     dismissPendingAdmission,
+    inputGuardrailNotices: params.selectedSessionId
+      ? (inputGuardrailNotices[params.selectedSessionId] ?? [])
+      : [],
+    dismissInputGuardrailNotice,
     selectedProfileId,
     setSelectedProfileId,
     selectedOutputMode: resolveSessionOutputMode(activeOutputSelection),

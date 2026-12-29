@@ -105,6 +105,7 @@ export interface StudioContextValue {
   unknownOutcomes: UnknownOutcome[];
   loopGuardNotices: LoopGuardNotice[];
   guardrailNotices: GuardrailNotice[];
+  dismissGuardrailNotice: (at?: string) => void;
   forwardedSubRunEvents: SubRunLiveEvent[];
   streamGap: boolean;
   /** True when SSE retry/gap recovery exhausted while the backend run may still be active. */
@@ -363,9 +364,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const loopGuardNotices = snapshotMatchesDisplayed
     ? (runSnapshot!.loopGuardNotices ?? [])
     : (liveStream?.loopGuardNotices ?? []);
-  const guardrailNotices = snapshotMatchesDisplayed
+  const runGuardrailNotices = snapshotMatchesDisplayed
     ? (runSnapshot!.guardrailNotices ?? liveStream?.guardrailNotices ?? [])
     : (liveStream?.guardrailNotices ?? []);
+  const guardrailNotices = useMemo(
+    () => (admission.inputGuardrailNotices.length > 0
+      ? [...runGuardrailNotices, ...admission.inputGuardrailNotices]
+      : runGuardrailNotices),
+    [runGuardrailNotices, admission.inputGuardrailNotices],
+  );
   const forwardedSubRunEvents = snapshotMatchesDisplayed
     ? (runSnapshot!.forwardedSubRunEvents ?? liveStream?.forwardedSubRunEvents ?? [])
     : (liveStream?.forwardedSubRunEvents ?? []);
@@ -520,6 +527,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     unknownOutcomes,
     loopGuardNotices,
     guardrailNotices,
+    dismissGuardrailNotice: admission.dismissInputGuardrailNotice,
     forwardedSubRunEvents,
     streamGap: Boolean(liveStream?.streamGap),
     transportExhausted: Boolean(liveStream?.transportExhausted),

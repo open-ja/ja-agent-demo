@@ -231,7 +231,7 @@ test('PAUSED and EXTERNAL_CALL interaction states expose accurate controls and c
   assert.equal(paused.blocksComposer, true);
   assert.equal(paused.headerLabel, '已暂停');
   assert.equal(paused.tone, 'warning');
-  assert.equal(isSubscribableRunState('PAUSED'), true);
+  assert.equal(isSubscribableRunState('PAUSED'), false);
 
   const externalCall = deriveRunInteractionState({
     suspendedRunId: 'run-1',

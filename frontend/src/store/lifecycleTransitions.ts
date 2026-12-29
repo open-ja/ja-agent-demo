@@ -89,7 +89,7 @@ export function resolveGapRecoveryReplacement(
 
 const PRE_CANCEL_ACTIVE: ReadonlySet<string> = new Set(['ACCEPTED', 'RUNNING', 'RESUME_REQUESTED']);
 const ACTIVE: ReadonlySet<string> = new Set([...PRE_CANCEL_ACTIVE, 'CANCEL_REQUESTED']);
-const PARKED: ReadonlySet<string> = new Set(['SUSPENDED', 'OUTCOME_UNKNOWN']);
+const PARKED: ReadonlySet<string> = new Set(['SUSPENDED', 'PAUSED', 'OUTCOME_UNKNOWN']);
 
 /** Detects a gap snapshot that conflicts with fresher session history or the current projection. */
 export function isGapRecoverySnapshotStale(
@@ -175,7 +175,7 @@ export function isSnapshotStaleAgainstDetail(
 function isParkedRunState(state: string | null | undefined): boolean {
   if (typeof state !== 'string') return false;
   const upper = state.trim().toUpperCase();
-  return upper === 'SUSPENDED' || upper === 'OUTCOME_UNKNOWN';
+  return upper === 'SUSPENDED' || upper === 'PAUSED' || upper === 'OUTCOME_UNKNOWN';
 }
 
 function isEqualOrLowerRevisionSameEpoch(existing: RunSnapshot, incoming: RunSnapshot): boolean {

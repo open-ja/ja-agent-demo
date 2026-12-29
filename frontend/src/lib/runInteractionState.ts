@@ -77,14 +77,13 @@ export interface DeriveRunInteractionInput {
 const SUBSCRIBABLE_RUN_STATES = new Set([
   'ACCEPTED',
   'RUNNING',
-  'PAUSED',
   'RESUME_REQUESTED',
   'CANCEL_REQUESTED',
 ]);
 
 /**
  * True when a run state represents an actively executing, SSE-subscribable run.
- * `OUTCOME_UNKNOWN`, `SUSPENDED`, and terminal states must never auto-open or reconnect SSE.
+ * `OUTCOME_UNKNOWN`, `SUSPENDED`, `PAUSED`, and terminal states must never auto-open or reconnect SSE.
  */
 export function isSubscribableRunState(state: string | null | undefined): boolean {
   if (typeof state !== 'string') return false;

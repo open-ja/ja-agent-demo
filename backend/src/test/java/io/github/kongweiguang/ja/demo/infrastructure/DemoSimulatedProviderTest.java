@@ -773,6 +773,59 @@ class DemoSimulatedProviderTest {
         assertThat(first.toolCalls()).extracting(ToolCall::name).containsExactly("delegate_subtask");
     }
 
+    /** Verifies PAUSE_DEMO report renders actual tool outputs under both order-assistant and general-assistant. */
+    @Test
+    void pauseDemoReportRendersActualExecutedToolsWithoutMissingPlaceholders() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+
+        // order-assistant fallback tools: query_order + check_inventory
+        List<Message> orderMessages = List.of(
+                UserMessage.text("暂停演示"),
+                ToolResultMessage.text("tc-1", "query_order", "{\"orderId\":\"ORD-20261221-1024\",\"status\":\"PAID\"}"),
+                ToolResultMessage.text("tc-2", "check_inventory", "{\"sku\":\"SKU-9\",\"available\":12}"));
+        CompletionRequest orderReq = CompletionRequest.builder()
+                .model(model(FULL_CAPABILITIES))
+                .messages(orderMessages)
+                .tools(List.of(definition("query_order"), definition("check_inventory")))
+                .metadata("runId", "run-pause-order")
+                .metadata("turnIndex", 2)
+                .metadata("profileId", "order-assistant")
+                .build();
+        AssistantMessage orderReport = complete(provider, orderReq);
+        assertThat(orderReport.text())
+                .contains("query_order")
+                .contains("check_inventory")
+                .contains("ORD-20261221-1024")
+                .contains("SKU-9")
+                .contains("1/2")
+                .contains("2/2")
+                .doesNotContain("(no result returned)");
+
+        // general-assistant tools: system_time + server_metrics + calculate
+        List<Message> generalMessages = List.of(
+                UserMessage.text("暂停演示"),
+                ToolResultMessage.text("tc-1", "system_time", "2026-12-29T10:00:00Z"),
+                ToolResultMessage.text("tc-2", "server_metrics", "cpu=23%,mem=41%"),
+                ToolResultMessage.text("tc-3", "calculate", "50"));
+        CompletionRequest generalReq = CompletionRequest.builder()
+                .model(model(FULL_CAPABILITIES))
+                .messages(generalMessages)
+                .tools(List.of(definition("system_time"), definition("server_metrics"), definition("calculate")))
+                .metadata("runId", "run-pause-general")
+                .metadata("turnIndex", 3)
+                .metadata("profileId", "general-assistant")
+                .build();
+        AssistantMessage generalReport = complete(provider, generalReq);
+        assertThat(generalReport.text())
+                .contains("system_time")
+                .contains("server_metrics")
+                .contains("calculate")
+                .contains("cpu=23%")
+                .contains("1/3")
+                .contains("3/3")
+                .doesNotContain("(no result returned)");
+    }
+
     /** Verifies strict VERDICT parsing blocks REJECT, REVIEW_REQUIRED, missing, and conflicting verdicts. */
     @Test
     void validateRiskReviewBlocksNonPassAndEmitsExplicitVerdictFromChild() throws Exception {

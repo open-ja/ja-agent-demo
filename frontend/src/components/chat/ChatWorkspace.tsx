@@ -121,6 +121,7 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
     unknownOutcomes,
     loopGuardNotices,
     guardrailNotices,
+    dismissGuardrailNotice,
     forwardedSubRunEvents,
     streamGap,
     transportExhausted,
@@ -976,13 +977,20 @@ export function ChatWorkspace({ inspectorOpen, inspectorTab, onOpenInspector, on
                 )}
                 {guardrailNotices.length > 0 && (
                   <div className="space-y-2">
-                    {guardrailNotices.map((notice, idx) => (
-                      <GuardrailNoticeBanner
-                        key={`${notice.stage}-${notice.guardrailName}-${notice.at}-${idx}`}
-                        notice={notice}
-                        onEditAndResend={(excerpt) => setDraftText(excerpt)}
-                      />
-                    ))}
+                    {guardrailNotices.map((notice, idx) => {
+                      const isLocalInputBlock = notice.stage === 'INPUT' && notice.action === 'BLOCK';
+                      return (
+                        <GuardrailNoticeBanner
+                          key={`${notice.stage}-${notice.guardrailName}-${notice.at}-${idx}`}
+                          notice={notice}
+                          onEditAndResend={(excerpt) => {
+                            setDraftText(excerpt);
+                            if (isLocalInputBlock) dismissGuardrailNotice(notice.at);
+                          }}
+                          onDismiss={isLocalInputBlock ? () => dismissGuardrailNotice(notice.at) : undefined}
+                        />
+                      );
+                    })}
                   </div>
                 )}
                 {loopGuardNotices.length > 0 && (

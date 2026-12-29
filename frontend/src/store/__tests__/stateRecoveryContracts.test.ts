@@ -237,6 +237,7 @@ test('P1 #4: classifyRunAdoption dispatches duplicate/recovered states truthfull
   assert.equal(classifyRunAdoption('RESUME_REQUESTED'), 'subscribe');
   assert.equal(classifyRunAdoption('CANCEL_REQUESTED'), 'subscribe_cancel_pending');
   assert.equal(classifyRunAdoption('SUSPENDED'), 'park_suspended');
+  assert.equal(classifyRunAdoption('PAUSED'), 'park_paused');
   assert.equal(classifyRunAdoption('OUTCOME_UNKNOWN'), 'park_outcome_unknown');
   assert.equal(classifyRunAdoption('COMPLETED'), 'finish_terminal');
   assert.equal(classifyRunAdoption('FAILED'), 'finish_terminal');

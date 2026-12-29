@@ -25,8 +25,8 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 
 /**
- * End-to-end integration tests for the five Ja 0.3.4 Phase 11 capabilities wired into the demo
- * backend: external client tool suspensions, large tool-output offloading &amp; paging,
+ * End-to-end integration tests for the five Ja 0.3.4 enterprise runtime capabilities wired into
+ * the demo backend: external client tool suspensions, large tool-output offloading &amp; paging,
  * input/output guardrails, active safe-boundary pause/resume, and sub-run live event forwarding.
  *
  * @author kongweiguang
@@ -34,7 +34,7 @@ import org.springframework.test.context.ActiveProfiles;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-class Phase11CapabilitiesIntegrationTest {
+class EnterpriseCapabilitiesIntegrationTest {
 
     @Autowired
     private TestRestTemplate rest;
@@ -191,14 +191,17 @@ class Phase11CapabilitiesIntegrationTest {
         ResponseEntity<JsonNode> rejected = rest.postForEntity(
                 "/api/v1/sessions/" + sessionId + "/runs", injectBody, JsonNode.class);
         assertThat(rejected.getStatusCode().is4xxClientError()).isTrue();
+        assertThat(rejected.getBody()).isNotNull();
+        assertThat(rejected.getBody().path("guardrail").path("stage").asText()).isEqualTo("INPUT");
+        assertThat(rejected.getBody().path("guardrail").path("action").asText()).isEqualTo("BLOCK");
     }
 
-    /** Verifies profiles enable {@code forwardChildLiveEvents} and snapshot exposes the field. */
+    /** Verifies profiles enable {@code forwardChildLiveEvents} and delegated sub-runs record live events on parent snapshot. */
     @Test
-    void profilesEnableSubRunLiveEventForwardingAndSnapshotIncludesField() {
+    void profilesEnableSubRunLiveEventForwardingAndSnapshotCapturesChildEvents() {
         assertThat(manager.currentRuntime().subRunPolicy().forwardChildLiveEvents()).isTrue();
-        String sessionId = createSession("Snapshot shape test");
-        String runId = startRun(sessionId, "你好", "general-assistant", "NONE");
+        String sessionId = createSession("Sub-run relay test");
+        String runId = startRun(sessionId, "独立子任务协作：分析数据库索引风险", "order-assistant", "NONE");
         awaitRunState(sessionId, runId, "COMPLETED");
 
         JsonNode snapshot = rest.getForObject(
@@ -206,6 +209,19 @@ class Phase11CapabilitiesIntegrationTest {
         assertThat(snapshot.has("guardrailNotices")).isTrue();
         assertThat(snapshot.has("forwardedSubRunEvents")).isTrue();
         assertThat(snapshot.path("forwardedSubRunEvents").isArray()).isTrue();
+        assertThat(snapshot.path("children").isArray()).isTrue();
+        assertThat(snapshot.path("children").size()).isGreaterThan(0);
+        String childRunId = snapshot.path("children").get(0).path("childRunId").asText();
+        assertThat(childRunId).isNotBlank();
+        assertThat(snapshot.path("forwardedSubRunEvents").size()).isGreaterThan(0);
+        boolean matchedChild = false;
+        for (JsonNode ev : snapshot.path("forwardedSubRunEvents")) {
+            if (childRunId.equals(ev.path("childRunId").asText())) {
+                matchedChild = true;
+                break;
+            }
+        }
+        assertThat(matchedChild).isTrue();
     }
 
     private String createSession(String title) {

@@ -90,16 +90,27 @@ final class DemoReportRenderer {
         return report.toString();
     }
 
-    /** Summarizes the completed multi-stage pause/resume diagnostic run. */
+    /** Summarizes the completed multi-stage pause/resume diagnostic run from actual tool outputs. */
     private static String pauseDemoReport(CompletionRequest request, String guidance) {
+        List<ToolResultMessage> results = DemoStructuredPayloads.currentToolResults(request);
         StringBuilder report = new StringBuilder()
                 .append("## 暂停与恢复演示完成\n\n")
-                .append("| 阶段 | 工具 | 结果摘要 |\n")
-                .append("| --- | --- | --- |\n")
-                .append("| 1/3 | `system_time` | ").append(tableCell(toolText(request, "system_time"), 140)).append(" |\n")
-                .append("| 2/3 | `server_metrics` | ").append(tableCell(toolText(request, "server_metrics"), 140)).append(" |\n")
-                .append("| 3/3 | `calculate` | ").append(tableCell(toolText(request, "calculate"), 140)).append(" |\n\n")
-                .append("所有安全边界检查点均已通过，如需再次演示可发送“暂停演示”。\n");
+                .append("| 阶段 | 工具 | 状态 | 结果摘要 |\n")
+                .append("| --- | --- | --- | --- |\n");
+        if (results.isEmpty()) {
+            report.append("| - | - | 无结果 | 当前运行未执行诊断工具 |\n");
+        } else {
+            int total = results.size();
+            for (int i = 0; i < total; i++) {
+                ToolResultMessage result = results.get(i);
+                report.append("| ").append(i + 1).append('/').append(total)
+                        .append(" | `").append(result.toolName()).append("` | ")
+                        .append(result.isError() ? "失败" : "已完成")
+                        .append(" | ").append(tableCell(toolResultText(result), 140))
+                        .append(" |\n");
+            }
+        }
+        report.append("\n所有安全边界检查点均已通过，如需再次演示可发送“暂停演示”。\n");
         appendGuidance(report, guidance);
         return report.toString();
     }

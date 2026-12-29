@@ -405,7 +405,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       const stream = current[sessionId];
       if (!stream || stream.runId !== runId || (!stream.messages?.length && !stream.currentMessageId)) return current;
       const snapState = (runSnapshotsRef.current[sessionId]?.state ?? '').trim().toUpperCase();
-      const parked = stream.suspended || snapState === 'SUSPENDED' || snapState === 'OUTCOME_UNKNOWN';
+      const parked = stream.suspended || snapState === 'SUSPENDED' || snapState === 'PAUSED' || snapState === 'OUTCOME_UNKNOWN';
       if (!force && !parked) return current;
       return {
         ...current,
@@ -442,6 +442,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         },
         onUnrecoverable: (info, error) => { void handleUnrecoverable(info, error); },
         onSuspended: (sessionId, runId) => { void handleRunSuspended(sessionId, runId); },
+        onPaused: (sessionId, runId) => { void handleRunPaused(sessionId, runId); },
         onOutcomeUnknown: (sessionId, runId) => { void handleRunOutcomeUnknown(sessionId, runId); },
         onEpochChange: (info) => {
           void refreshSessionSnapshot(info.sessionId);
@@ -645,12 +646,12 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     const isTerminalState = isTerminalRunState(stateUpper);
     const isOutcomeUnknown = stateUpper === 'OUTCOME_UNKNOWN';
     const isSuspended = stateUpper === 'SUSPENDED';
-    const isCancelRequested = stateUpper === 'CANCEL_REQUESTED';
     const isPausedState = stateUpper === 'PAUSED';
+    const isParkedState = isOutcomeUnknown || isSuspended || isPausedState;
+    const isCancelRequested = stateUpper === 'CANCEL_REQUESTED';
     const isRunningState = stateUpper === 'RUNNING'
       || stateUpper === 'ACCEPTED'
       || stateUpper === 'RESUME_REQUESTED'
-      || isPausedState
       || isCancelRequested;
 
     commitRunSnapshots((current) => ({ ...current, [sessionId]: normalizedSnapshot }));
@@ -676,7 +677,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     commitStreams((current) => {
       const stream = current[sessionId];
       if (!stream || stream.runId !== normalizedSnapshot.runId) return current;
-      const nextConnection: ConnectionState = isTerminalState || isOutcomeUnknown || isSuspended
+      const nextConnection: ConnectionState = isTerminalState || isParkedState
         ? 'closed'
         : isRunningState && options?.syncStreamState
           ? 'connecting'
@@ -712,8 +713,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           revision: normalizedSnapshot.revision ?? stream.revision ?? 0,
           ...(options?.syncStreamState ? {
             terminal: isTerminalState,
-            transportExhausted: isTerminalState || isOutcomeUnknown || isSuspended ? false : stream.transportExhausted,
-            suspended: isOutcomeUnknown || isSuspended,
+            transportExhausted: isTerminalState || isParkedState ? false : stream.transportExhausted,
+            suspended: isParkedState,
             connection: nextConnection,
             ...(isRunningState ? { error: null } : {}),
           } : {}),
@@ -758,7 +759,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
 
       if (isTerminalState) {
         getRunManager().closeRun(normalizedSnapshot.runId);
-      } else if (isOutcomeUnknown || isSuspended) {
+      } else if (isParkedState) {
         getRunManager().parkRun(sessionId, normalizedSnapshot.runId);
       } else if (isRunningState && !hasOpenBlockingSuspension(normalizedSnapshot.suspension)) {
         markRunResumed(sessionId, normalizedSnapshot.runId, normalizedSnapshot.state, normalizedSnapshot.streamEpoch ?? null);
@@ -789,7 +790,8 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     }
     const stateUpper = (reconciled.state ?? '').trim().toUpperCase();
     const isTerminal = isTerminalRunState(stateUpper);
-    const isParked = stateUpper === 'SUSPENDED' || stateUpper === 'OUTCOME_UNKNOWN';
+    const isParked = stateUpper === 'SUSPENDED' || stateUpper === 'PAUSED' || stateUpper === 'OUTCOME_UNKNOWN';
+    const isSuspendedOrUnknown = stateUpper === 'SUSPENDED' || stateUpper === 'OUTCOME_UNKNOWN';
     const isActive = stateUpper === 'ACCEPTED'
       || stateUpper === 'RUNNING'
       || stateUpper === 'RESUME_REQUESTED'
@@ -851,7 +853,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       setTerminalFailure(sessionId, null);
     }
     const nextActiveRunId = isActive ? reconciled.runId : null;
-    const nextSuspendedRunId = isParked ? reconciled.runId : null;
+    const nextSuspendedRunId = isSuspendedOrUnknown ? reconciled.runId : null;
     const openPendingCount = countOpenSuspensionItems(reconciled.suspension);
     paramsRef.current.setDetails((current) => {
       const detail = current[sessionId];
@@ -978,6 +980,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       !snapshot && (
         target.hydrateSnapshot
         || initialAction === 'park_suspended'
+        || initialAction === 'park_paused'
         || initialAction === 'park_outcome_unknown'
         || initialAction === 'finish_terminal'
       ),
@@ -1043,7 +1046,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
           });
         }
       }
-      if (detailSubscribable && existingSnapshot.runId === target.runId && existingAction === 'park_suspended') {
+      if (detailSubscribable && existingSnapshot.runId === target.runId && (existingAction === 'park_suspended' || existingAction === 'park_paused')) {
         const detailState = (detailForRun?.runState ?? 'RUNNING').trim().toUpperCase();
         const reconciledSnapshot: RunSnapshot = {
           ...existingSnapshot,
@@ -1314,6 +1317,63 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       return runSnapshotsRef.current[sessionId] ?? authoritativeSnapshot;
     }
 
+    if (action === 'park_paused') {
+      setTerminalFailure(sessionId, null);
+      getRunManager().parkRun(sessionId, target.runId);
+      p.setSessions((current) => current.map((session) => session.sessionId === sessionId
+        ? {
+          ...session,
+          activeRunId: null,
+          suspendedRunId: null,
+          pendingSuspensionCount: 0,
+          pendingApprovalCount: 0,
+          runState: 'PAUSED',
+          updatedAt: new Date().toISOString(),
+        }
+        : session));
+      p.setDetails((current) => {
+        const detail = current[sessionId];
+        if (!detail) return current;
+        return {
+          ...current,
+          [sessionId]: {
+            ...detail,
+            activeRunId: null,
+            suspendedRunId: null,
+            latestRunId: target.runId,
+            runState: 'PAUSED',
+            suspension: null,
+            pendingApproval: null,
+            eligibleParentRunId: resolveEligibleParentForDetailUpdate(
+              detail,
+              target.runId,
+              'PAUSED',
+            ),
+          },
+        };
+      });
+      commitStreams((current) => ({
+        ...current,
+        [sessionId]: {
+          ...emptyStream(sessionId, target.runId, 'closed'),
+          messages: target.initialMessages ?? [],
+          suspended: true,
+          terminal: false,
+          transportExhausted: false,
+          streamEpoch: effectiveEpoch,
+          transportCursor: effectiveCursor,
+        },
+      }));
+      await refreshSessionSnapshot(sessionId);
+      if (
+        !p.mountedRef.current
+        || !p.isLifecycleGenerationCurrent(sessionId, lifecycleGeneration)
+        || isRunSuperseded(sessionId, target.runId)
+      ) return authoritativeSnapshot;
+      clearParkedStreamMessages(sessionId, target.runId);
+      return runSnapshotsRef.current[sessionId] ?? authoritativeSnapshot;
+    }
+
     // Subscribable states: ACCEPTED / RUNNING / RESUME_REQUESTED / CANCEL_REQUESTED.
     setTerminalFailure(sessionId, null);
     p.setSessions((current) => current.map((session) => session.sessionId === sessionId
@@ -1500,7 +1560,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         }
         return { action: 'close' };
       }
-      if (action === 'park_suspended' || action === 'park_outcome_unknown') {
+      if (action === 'park_suspended' || action === 'park_paused' || action === 'park_outcome_unknown') {
         return { action: 'park' };
       }
       const existingStreamForReconnect = streamsRef.current[info.sessionId];
@@ -1620,10 +1680,23 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
         p.setDetails((current) => {
           const detail = current[sessionId];
           if (!detail) return current;
-          return { ...current, [sessionId]: { ...detail, activeRunId: runId, runState: 'PAUSED' } };
+          return {
+            ...current,
+            [sessionId]: {
+              ...detail,
+              activeRunId: detail.activeRunId === runId ? null : detail.activeRunId,
+              suspendedRunId: null,
+              runState: 'PAUSED',
+            },
+          };
         });
         p.setSessions((current) => current.map((session) => session.sessionId === sessionId
-          ? { ...session, activeRunId: runId, runState: 'PAUSED' }
+          ? {
+            ...session,
+            activeRunId: session.activeRunId === runId ? null : session.activeRunId,
+            suspendedRunId: null,
+            runState: 'PAUSED',
+          }
           : session));
       } else if (normalizedEvent === 'run.cancel_requested') {
         p.setDetails((current) => {
@@ -1815,6 +1888,45 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     }
   }
 
+  async function handleRunPaused(sessionId: string, runId: string): Promise<void> {
+    const p = paramsRef.current;
+    if (isRunSuperseded(sessionId, runId)) return;
+    commitStreams((current) => {
+      const stream = current[sessionId];
+      if (!stream || stream.runId !== runId) return current;
+      return {
+        ...current,
+        [sessionId]: {
+          ...stream,
+          connection: 'closed',
+          suspended: true,
+          transportExhausted: false,
+          error: null,
+        },
+      };
+    });
+    p.setDetails((current) => {
+      const detail = current[sessionId];
+      if (!detail) return current;
+      const nextActive = detail.activeRunId === runId ? null : detail.activeRunId;
+      return {
+        ...current,
+        [sessionId]: { ...detail, activeRunId: nextActive, suspendedRunId: null, runState: 'PAUSED' },
+      };
+    });
+    p.setSessions((current) => current.map((session) => {
+      if (session.sessionId !== sessionId) return session;
+      const nextActive = session.activeRunId === runId ? null : session.activeRunId;
+      return { ...session, activeRunId: nextActive, suspendedRunId: null, runState: 'PAUSED' };
+    }));
+    await Promise.all([
+      refreshRunSnapshot(sessionId, runId, { syncStreamState: true }),
+      refreshSessionSnapshot(sessionId),
+    ]);
+    if (!p.mountedRef.current || isRunSuperseded(sessionId, runId)) return;
+    clearParkedStreamMessages(sessionId, runId);
+  }
+
   async function handleRunOutcomeUnknown(sessionId: string, runId: string): Promise<void> {
     const p = paramsRef.current;
     if (isRunSuperseded(sessionId, runId)) return;
@@ -1975,7 +2087,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
     if (!p.mountedRef.current || isRunSuperseded(sessionId, runId)) return;
     if (snapshot && !isSnapshotStaleAgainstDetail(snapshot, p.detailsRef.current[sessionId], runId)) {
       const action = classifyRunAdoption(snapshot.state);
-      if (action === 'finish_terminal' || action === 'park_suspended' || action === 'park_outcome_unknown') {
+      if (action === 'finish_terminal' || action === 'park_suspended' || action === 'park_paused' || action === 'park_outcome_unknown') {
         await adoptRun(sessionId, { runId, snapshot, hydrateSnapshot: false, silent: true });
         return;
       }
@@ -2069,7 +2181,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       ) {
         markRunResumed(sessionId, applied.runId, mergedState, applied.streamEpoch ?? null);
       }
-      if (appliedAction === 'park_suspended' || appliedAction === 'park_outcome_unknown') {
+      if (appliedAction === 'park_suspended' || appliedAction === 'park_paused' || appliedAction === 'park_outcome_unknown') {
         const streamToPark = streamsRef.current[sessionId];
         if (streamToPark && !streamToPark.terminal && streamToPark.runId !== applied.runId) {
           managerRef.current?.stopRun(sessionId, streamToPark.runId);

@@ -18,12 +18,13 @@ export type RunAdoptionAction =
   | 'subscribe'
   | 'subscribe_cancel_pending'
   | 'park_suspended'
+  | 'park_paused'
   | 'park_outcome_unknown'
   | 'finish_terminal';
 
 const PRE_CANCEL_ACTIVE: ReadonlySet<string> = new Set(['ACCEPTED', 'RUNNING', 'RESUME_REQUESTED']);
 const ACTIVE: ReadonlySet<string> = new Set([...PRE_CANCEL_ACTIVE, 'CANCEL_REQUESTED']);
-const PARKED: ReadonlySet<string> = new Set(['SUSPENDED', 'OUTCOME_UNKNOWN']);
+const PARKED: ReadonlySet<string> = new Set(['SUSPENDED', 'PAUSED', 'OUTCOME_UNKNOWN']);
 const TERMINAL_RUN_STATES: ReadonlySet<string> = new Set(['COMPLETED', 'FAILED', 'CANCELLED']);
 
 /** Returns true when `state` is an authoritative business terminal run state. */
@@ -37,6 +38,7 @@ export function isTerminalRunState(state: string | null | undefined): boolean {
  * - `ACCEPTED`, `RUNNING`, `RESUME_REQUESTED` -> subscribe
  * - `CANCEL_REQUESTED` -> subscribe + disable new commands
  * - `SUSPENDED` -> park + load suspension
+ * - `PAUSED` -> park cleanly (no SSE reconnect loop) until operator resumes or cancels
  * - `OUTCOME_UNKNOWN` -> park + load reconciliation records
  * - `COMPLETED`, `FAILED`, `CANCELLED` -> load history + clear active state + finish
  */
@@ -47,6 +49,9 @@ export function classifyRunAdoption(state: string | null | undefined): RunAdopti
   }
   if (upper === 'OUTCOME_UNKNOWN') {
     return 'park_outcome_unknown';
+  }
+  if (upper === 'PAUSED') {
+    return 'park_paused';
   }
   if (upper === 'SUSPENDED') {
     return 'park_suspended';
@@ -201,6 +206,7 @@ export function reconcileRecoverySnapshot(
   const incomingWins = isTerminalRunState(incomingState)
     || incomingState === 'OUTCOME_UNKNOWN'
     || incomingState === 'SUSPENDED'
+    || incomingState === 'PAUSED'
     || (incomingState === 'CANCEL_REQUESTED' && PRE_CANCEL_ACTIVE.has(retainedState))
     || (PARKED.has(retainedState) && ACTIVE.has(incomingState))
     || (retainedState === incomingState && ACTIVE.has(incomingState) && unknownOutcomesChanged);

@@ -103,4 +103,22 @@ class GlobalExceptionHandlerTest {
                 .containsEntry("retryable", false)
                 .containsEntry("requestId", "missing-resource-1");
     }
+
+    /** Verifies input prompt-injection rejection attaches structured guardrail metadata without changing 403/A0403. */
+    @Test
+    void inputGuardrailRejectionIncludesStructuredGuardrailMetadata() {
+        MDC.put(RequestCorrelationFilter.MDC_KEY, "guardrail-1");
+        ResponseEntity<ProblemDetail> response = handler.jaError(
+                JaException.executionRejected("Input was rejected by prompt-injection safety policy."));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(response.getBody().getProperties())
+                .containsEntry("code", "A0403")
+                .containsEntry("errorCode", "A0403")
+                .containsEntry("retryable", false)
+                .containsEntry("guardrail", java.util.Map.of(
+                        "stage", "INPUT",
+                        "action", "BLOCK",
+                        "guardrailName", "PromptInjectionGuardrail"));
+    }
 }

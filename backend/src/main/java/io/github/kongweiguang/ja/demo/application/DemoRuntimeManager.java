@@ -508,13 +508,28 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return new AttachmentReader(currentRuntime().attachmentLimits());
     }
 
-    /** Returns redacted runtime description paired with local validation issues. */
+    /** Returns redacted runtime description paired with local validation issues and real store mode. */
     public RuntimeDiagnostics diagnostics() {
         ensureOpen();
         AgentRuntime runtime = currentRuntime();
         RuntimeDescription description = runtime.describe();
         ValidationReport validation = runtime.validate();
-        return new RuntimeDiagnostics(description, validation);
+        return new RuntimeDiagnostics(description, validation, resolveStoreMode());
+    }
+
+    /** Derives the truthful persistence backend name from the active {@link AgentStore} type. */
+    private String resolveStoreMode() {
+        String typeName = store.getClass().getSimpleName().toLowerCase(Locale.ROOT);
+        if (typeName.contains("jdbc")) {
+            return "jdbc";
+        }
+        if (typeName.contains("jsonl") || typeName.contains("local")) {
+            return "local";
+        }
+        if (typeName.contains("inmemory") || typeName.contains("memory")) {
+            return "memory";
+        }
+        return "custom";
     }
 
     /** Returns MCP server statuses with version markers while isolating integration failures. */
@@ -2688,8 +2703,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
             String reconciliationHint) {
     }
 
-    /** Redacted runtime description paired with local validation findings. */
-    public record RuntimeDiagnostics(RuntimeDescription description, ValidationReport validation) {
+    /** Redacted runtime description paired with local validation findings and active store mode. */
+    public record RuntimeDiagnostics(
+            RuntimeDescription description,
+            ValidationReport validation,
+            String storeMode) {
     }
 
     /** MCP server health snapshot paired with its catalog version. */

@@ -74,6 +74,46 @@ function formatDuration(millis: number): string {
   return `${minutes}m ${remain}s`;
 }
 
+/** Formats a forwarded sub-run event summary payload into scannable text. */
+export function formatSubRunEventSummary(raw: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  if (!trimmed.startsWith('{')) return trimmed;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return trimmed;
+    const parts: string[] = [];
+    if (typeof parsed.toolName === 'string' && parsed.toolName) {
+      parts.push(`工具 ${parsed.toolName}`);
+    }
+    if (typeof parsed.isError === 'boolean') {
+      parts.push(parsed.isError ? '失败' : '成功');
+    }
+    if (typeof parsed.text === 'string' && parsed.text) {
+      const compact = parsed.text.replace(/\s+/g, ' ').trim();
+      parts.push(compact.length > 80 ? `${compact.slice(0, 80)}…` : compact);
+    }
+    if (typeof parsed.terminalState === 'string' && parsed.terminalState) {
+      parts.push(parsed.terminalState);
+    }
+    if (typeof parsed.errorCode === 'string' && parsed.errorCode) {
+      parts.push(`(${parsed.errorCode})`);
+    }
+    if (typeof parsed.reason === 'string' && parsed.reason) {
+      parts.push(parsed.reason);
+    }
+    if (typeof parsed.itemCount === 'number') {
+      parts.push(`${parsed.itemCount} 项挂起`);
+    }
+    if (typeof parsed.state === 'string' && parsed.state && !parsed.terminalState) {
+      parts.push(parsed.state);
+    }
+    return parts.length > 0 ? parts.join(' · ') : trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
 /** Collapsible child-run card with live status, result summary and independent-session actions. */
 export function ChildRunCard({ child, liveEvents = [], onOpenSession, onOpenChildSession, onCancel, defaultExpanded = false, className }: ChildRunCardProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -230,7 +270,7 @@ export function ChildRunCard({ child, liveEvents = [], onOpenSession, onOpenChil
                         <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9px] font-medium text-accent">
                           {ev.eventType}
                         </span>
-                        <span className="min-w-0 flex-1 break-words text-muted">{ev.summary}</span>
+                        <span className="min-w-0 flex-1 break-words text-muted">{formatSubRunEventSummary(ev.summary)}</span>
                       </li>
                     );
                   })}

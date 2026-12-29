@@ -36,11 +36,14 @@ export function useRunActions(params: UseRunActionsParams) {
     const sessionId = p.selectedSessionIdRef.current;
     if (!sessionId) return;
     const runs = p.getCurrentRunIds(sessionId);
-    const runId = runs.active ?? runs.suspended;
-    if (!runId) return;
     const currentSnapshot = p.runSnapshotsRef.current[sessionId];
-    const snapshotMatchesTarget = Boolean(currentSnapshot && currentSnapshot.runId === runId);
     const currentDetail = p.detailsRef.current[sessionId];
+    const detailPausedRunId = (currentDetail?.runState ?? '').trim().toUpperCase() === 'PAUSED'
+      ? currentDetail?.latestRunId ?? null
+      : null;
+    const runId = runs.active ?? runs.suspended ?? detailPausedRunId;
+    if (!runId) return;
+    const snapshotMatchesTarget = Boolean(currentSnapshot && currentSnapshot.runId === runId);
     const targetRunState = (snapshotMatchesTarget
       ? currentSnapshot!.state
       : currentDetail?.runState ?? ''
@@ -92,7 +95,9 @@ export function useRunActions(params: UseRunActionsParams) {
     const sessionId = p.selectedSessionIdRef.current;
     if (!sessionId) return false;
     const runs = p.getCurrentRunIds(sessionId);
-    const runId = runs.active;
+    const currentSnapshot = p.runSnapshotsRef.current[sessionId];
+    const currentDetail = p.detailsRef.current[sessionId];
+    const runId = runs.active ?? currentSnapshot?.runId ?? currentDetail?.activeRunId ?? null;
     if (!runId) return false;
     try {
       await api.pauseRun(sessionId, runId, reason);
@@ -114,7 +119,8 @@ export function useRunActions(params: UseRunActionsParams) {
     if (!sessionId) return false;
     const runs = p.getCurrentRunIds(sessionId);
     const currentSnapshot = p.runSnapshotsRef.current[sessionId];
-    const runId = runs.active ?? runs.suspended ?? currentSnapshot?.runId ?? null;
+    const currentDetail = p.detailsRef.current[sessionId];
+    const runId = runs.active ?? runs.suspended ?? currentSnapshot?.runId ?? currentDetail?.latestRunId ?? null;
     if (!runId) return false;
     try {
       await api.resumeRun(sessionId, runId, reason);

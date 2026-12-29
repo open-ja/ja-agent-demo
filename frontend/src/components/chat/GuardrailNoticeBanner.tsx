@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-import { Pencil, ShieldAlert, ShieldBan, ShieldCheck } from 'lucide-react';
+import { Pencil, ShieldAlert, ShieldBan, ShieldCheck, X } from 'lucide-react';
 import type { GuardrailNotice } from '../../types';
 import { cn } from '../../lib/utils';
-import { Button } from '../ui/Button';
+import { Button, IconButton } from '../ui/Button';
 
 export interface GuardrailNoticeBannerProps {
   notice: GuardrailNotice;
   onEditAndResend?: (text: string) => void;
+  onDismiss?: () => void;
   className?: string;
 }
 
@@ -44,7 +45,7 @@ function actionMeta(action: string): { label: string; badgeClass: string; border
  *
  * @author kongweiguang
  */
-export function GuardrailNoticeBanner({ notice, onEditAndResend, className }: GuardrailNoticeBannerProps) {
+export function GuardrailNoticeBanner({ notice, onEditAndResend, onDismiss, className }: GuardrailNoticeBannerProps) {
   const meta = actionMeta(notice.action);
   const Icon = meta.icon === 'block' ? ShieldBan : meta.icon === 'redact' ? ShieldCheck : ShieldAlert;
   const canEdit = Boolean(onEditAndResend && (meta.icon === 'block' || notice.excerpt));
@@ -88,17 +89,29 @@ export function GuardrailNoticeBanner({ notice, onEditAndResend, className }: Gu
           </pre>
         )}
       </div>
-      {canEdit && (
-        <Button
-          type="button"
-          size="xs"
-          variant="secondary"
-          className="shrink-0"
-          onClick={() => onEditAndResend?.(notice.excerpt ?? '')}
-        >
-          <Pencil className="h-3 w-3" aria-hidden="true" />
-          编辑并重发
-        </Button>
+      {(canEdit || onDismiss) && (
+        <div className="flex shrink-0 items-center gap-1">
+          {canEdit && (
+            <Button
+              type="button"
+              size="xs"
+              variant="secondary"
+              onClick={() => onEditAndResend?.(notice.excerpt ?? '')}
+            >
+              <Pencil className="h-3 w-3" aria-hidden="true" />
+              编辑并重发
+            </Button>
+          )}
+          {onDismiss && (
+            <IconButton
+              label="关闭护栏提示"
+              size="xs"
+              onClick={onDismiss}
+            >
+              <X className="h-3.5 w-3.5" />
+            </IconButton>
+          )}
+        </div>
       )}
     </div>
   );

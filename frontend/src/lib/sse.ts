@@ -12,7 +12,7 @@ import {
 
 export { forgetRunStreamEpoch } from './streamEpochCache.ts';
 
-export type RunStreamOutcome = 'terminal' | 'eof' | 'suspended' | 'outcome-unknown' | 'epoch-reset' | 'gap';
+export type RunStreamOutcome = 'terminal' | 'eof' | 'suspended' | 'paused' | 'outcome-unknown' | 'epoch-reset' | 'gap';
 
 export interface ConsumeOptions {
   /** Session ID for the canonical Ja 1.0.0 `/sessions/{sid}/runs/{rid}/events` stream URL. */
@@ -31,6 +31,8 @@ export interface ConsumeOptions {
   onEvent: (eventName: string, event: AgentStreamEvent) => boolean | void;
   /** Delivered after a `run.suspended` / `suspension.opened` frame. */
   onSuspended?: (event: AgentStreamEvent) => void;
+  /** Delivered after a live `run.paused` frame (or unresolved replayed pause at EOF). */
+  onPaused?: (event: AgentStreamEvent) => void;
   /** Delivered after an authoritative `run.outcome_unknown` frame (or unresolved replayed wait at EOF) so the manager parks without reconnecting. */
   onOutcomeUnknown?: (event: AgentStreamEvent) => void;
   /** Delivered when the server signals a dropped replay window requiring full snapshot resync. */
@@ -75,6 +77,7 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     onOpen,
     onEvent,
     onSuspended,
+    onPaused,
     onOutcomeUnknown,
     onGap,
     onEpochChange,
@@ -89,10 +92,11 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
   signal.addEventListener('abort', abortRequest, { once: true });
   let terminal = false;
   let suspended = false;
+  let paused = false;
   let outcomeUnknown = false;
   let gapDetected = false;
   /** Tracks unresolved wait milestones received during REPLAY so EOF parks only when still waiting. */
-  let lastReplayedWait: { kind: 'suspended' | 'outcome-unknown'; payload: AgentStreamEvent } | null = null;
+  let lastReplayedWait: { kind: 'suspended' | 'paused' | 'outcome-unknown'; payload: AgentStreamEvent } | null = null;
   const replayedUnknownKeys = new Set<string>();
   /** Set when a stale-epoch request must be aborted so the manager reconnects from zero (P1-03). */
   let epochReset = false;
@@ -171,7 +175,7 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
         onOpen();
       },
       onmessage(ev) {
-        if (terminal || suspended || outcomeUnknown || gapDetected) return;
+        if (terminal || suspended || paused || outcomeUnknown || gapDetected) return;
         let rawParsed: unknown;
         try {
           rawParsed = JSON.parse(ev.data) as unknown;
@@ -285,6 +289,18 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
           requestController.abort();
           return;
         }
+        if (normalizedLower === 'run.paused') {
+          if (isReplay) {
+            // Historical REPLAY pause: keep reading until resumed/terminal or authoritative server EOF.
+            lastReplayedWait = { kind: 'paused', payload };
+            return;
+          }
+          // Live cooperative pause; backend closes SSE cleanly on run.paused so park without reconnecting.
+          paused = true;
+          onPaused?.(payload);
+          requestController.abort();
+          return;
+        }
         if (normalizedLower === 'tool.outcome_resolved') {
           const key = unknownWaitKey(payload);
           if (key) replayedUnknownKeys.delete(key);
@@ -330,15 +346,16 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
     // P1-03: stale-epoch request was aborted mid-flight; the manager reconnects from zero.
     if (epochReset) return 'epoch-reset';
     if (gapDetected) return 'gap';
-    if (signal.aborted && !terminal && !suspended && !outcomeUnknown) throw new DOMException('Aborted', 'AbortError');
+    if (signal.aborted && !terminal && !suspended && !paused && !outcomeUnknown) throw new DOMException('Aborted', 'AbortError');
     if (outcomeUnknown) return 'outcome-unknown';
+    if (paused) return 'paused';
     if (suspended) return 'suspended';
     if (terminal) {
       forgetRunStreamEpoch(runId);
       return 'terminal';
     }
     const pendingWait = lastReplayedWait as {
-      kind: 'suspended' | 'outcome-unknown';
+      kind: 'suspended' | 'paused' | 'outcome-unknown';
       payload: AgentStreamEvent;
     } | null;
     if (pendingWait) {
@@ -347,6 +364,10 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
         onOutcomeUnknown?.(pendingWait.payload);
         return 'outcome-unknown';
       }
+      if (pendingWait.kind === 'paused') {
+        onPaused?.(pendingWait.payload);
+        return 'paused';
+      }
       onSuspended?.(pendingWait.payload);
       return 'suspended';
     }
@@ -354,8 +375,9 @@ export async function consumeRunEvents(options: ConsumeOptions): Promise<RunStre
   } catch (error) {
     if (epochReset) return 'epoch-reset';
     if (gapDetected) return 'gap';
-    if (signal.aborted && !terminal && !suspended && !outcomeUnknown) throw new DOMException('Aborted', 'AbortError');
+    if (signal.aborted && !terminal && !suspended && !paused && !outcomeUnknown) throw new DOMException('Aborted', 'AbortError');
     if (outcomeUnknown) return 'outcome-unknown';
+    if (paused) return 'paused';
     if (suspended) return 'suspended';
     if (terminal) {
       forgetRunStreamEpoch(runId);

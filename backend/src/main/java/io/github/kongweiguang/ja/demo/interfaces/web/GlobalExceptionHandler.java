@@ -9,6 +9,7 @@ import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.demo.application.DemoNotFoundException;
 import jakarta.validation.ConstraintViolationException;
 import java.util.Locale;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -135,7 +136,36 @@ public class GlobalExceptionHandler {
             LOGGER.warn("Agent request failed requestId={} code={} category={}",
                     requestId(), error.code(), error.errorCode());
         }
-        return problem(status, title, detail, error.code(), !admissionUnknown && error.retryable());
+        ResponseEntity<ProblemDetail> response = problem(
+                status, title, detail, error.code(), !admissionUnknown && error.retryable());
+        if (error.errorCode() == JaErrorCode.EXECUTION_REJECTED) {
+            Map<String, String> guardrailMeta = detectInputGuardrailMetadata(detail);
+            if (guardrailMeta != null && response.getBody() != null) {
+                response.getBody().setProperty("guardrail", guardrailMeta);
+            }
+        }
+        return response;
+    }
+
+    /** Extracts structured metadata for input content-guardrail rejections so UI can render a calm notice. */
+    private static Map<String, String> detectInputGuardrailMetadata(String detail) {
+        if (detail == null || detail.isBlank()) {
+            return null;
+        }
+        String lower = detail.toLowerCase(Locale.ROOT);
+        if (lower.contains("prompt-injection") || lower.contains("prompt injection")) {
+            return Map.of(
+                    "stage", "INPUT",
+                    "action", "BLOCK",
+                    "guardrailName", "PromptInjectionGuardrail");
+        }
+        if (lower.contains("input") && (lower.contains("length") || lower.contains("too long") || lower.contains("maxchars") || lower.contains("max chars"))) {
+            return Map.of(
+                    "stage", "INPUT",
+                    "action", "BLOCK",
+                    "guardrailName", "ContentLengthGuardrail");
+        }
+        return null;
     }
 
     /** Maps Servlet multipart size rejections to HTTP 413. */

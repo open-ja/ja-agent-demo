@@ -33,6 +33,8 @@ export interface RunStreamCallbacks {
   onUnrecoverable: (info: TerminalRunInfo, error: unknown) => void;
   /** Invoked once when a run pauses awaiting approval; no reconnect loop is scheduled. */
   onSuspended?: (sessionId: string, runId: string) => void;
+  /** Invoked once when a run pauses cooperatively via `run.paused`; no reconnect loop is scheduled. */
+  onPaused?: (sessionId: string, runId: string) => void;
   /** Invoked once when a run parks in OUTCOME_UNKNOWN; no reconnect loop is scheduled. */
   onOutcomeUnknown?: (sessionId: string, runId: string, event?: AgentStreamEvent) => void;
   /** Invoked when the SSE stream epoch changes so the store refreshes authoritative snapshots. */
@@ -475,6 +477,20 @@ export class RunStreamManager {
     this.callbacks.onSuspended?.(sessionId, runId);
   }
 
+  /** Releases the stream cleanly after live run.paused; no reconnect or backoff is scheduled. */
+  private handlePaused(connection: Connection): void {
+    if (connection.terminal || connection.suspendedNotified) return;
+    connection.suspendedNotified = true;
+    connection.suspended = true;
+    const { sessionId, runId } = connection;
+    this.suspendedRuns.set(runId, sessionId);
+    this.terminalRuns.delete(runId);
+    if (this.connections.get(runId) === connection) this.connections.delete(runId);
+    connection.controller.abort();
+    this.callbacks.onConnection(sessionId, runId, 'closed');
+    this.callbacks.onPaused?.(sessionId, runId);
+  }
+
   /** Releases the stream cleanly after OUTCOME_UNKNOWN; no reconnect or backoff is scheduled. */
   private handleOutcomeUnknown(connection: Connection, event?: AgentStreamEvent): void {
     if (connection.terminal || connection.suspendedNotified) return;
@@ -494,6 +510,7 @@ export class RunStreamManager {
     const { controller, sessionId, runId } = connection;
     let outcomeUnknownEvent: AgentStreamEvent | undefined;
     let outcomeUnknownParked = false;
+    let pausedParked = false;
     let lastGapEvent: AgentStreamEvent | undefined;
     try {
       const { consumeRunEvents } = await this.getDependencies();
@@ -568,9 +585,19 @@ export class RunStreamManager {
                 connection.suspended = true;
                 return true;
               }
+              if (eventName === 'run.paused') {
+                if (event.deliveryMode === 'REPLAY') return true;
+                pausedParked = true;
+                connection.suspended = true;
+                return true;
+              }
               return true;
             },
             onSuspended: () => {
+              connection.suspended = true;
+            },
+            onPaused: () => {
+              pausedParked = true;
               connection.suspended = true;
             },
             onOutcomeUnknown: (event) => {
@@ -684,6 +711,10 @@ export class RunStreamManager {
             this.handleOutcomeUnknown(connection, outcomeUnknownEvent);
             break;
           }
+          if (pausedParked || result === 'paused') {
+            this.handlePaused(connection);
+            break;
+          }
           if (connection.suspended || result === 'suspended') {
             this.handleSuspended(connection);
             break;
@@ -693,6 +724,10 @@ export class RunStreamManager {
         } catch (error) {
           if (outcomeUnknownParked) {
             this.handleOutcomeUnknown(connection, outcomeUnknownEvent);
+            break;
+          }
+          if (pausedParked) {
+            this.handlePaused(connection);
             break;
           }
           if (connection.suspended) {

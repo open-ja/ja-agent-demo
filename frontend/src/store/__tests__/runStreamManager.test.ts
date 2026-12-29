@@ -24,6 +24,7 @@ interface Harness {
   events: Array<{ sessionId: string; runId: string; eventName: string }>;
   terminals: Array<{ sessionId: string; runId: string; eventName: string }>;
   suspended: Array<{ sessionId: string; runId: string }>;
+  paused: Array<{ sessionId: string; runId: string }>;
   outcomeUnknowns: Array<{ sessionId: string; runId: string }>;
   epochChanges: Array<{ sessionId: string; runId: string; epoch: string }>;
   unrecoverable: unknown[];
@@ -36,6 +37,7 @@ function createHarness(): Harness {
   const events: Harness['events'] = [];
   const terminals: Harness['terminals'] = [];
   const suspended: Harness['suspended'] = [];
+  const paused: Harness['paused'] = [];
   const outcomeUnknowns: Harness['outcomeUnknowns'] = [];
   const epochChanges: Harness['epochChanges'] = [];
   const unrecoverable: unknown[] = [];
@@ -46,6 +48,7 @@ function createHarness(): Harness {
     events,
     terminals,
     suspended,
+    paused,
     outcomeUnknowns,
     epochChanges,
     unrecoverable,
@@ -60,6 +63,7 @@ function createHarness(): Harness {
     onReconnected: () => undefined,
     onUnrecoverable: (_info, error) => unrecoverable.push(error),
     onSuspended: (sessionId, runId) => suspended.push({ sessionId, runId }),
+    onPaused: (sessionId, runId) => paused.push({ sessionId, runId }),
     onOutcomeUnknown: (sessionId, runId) => outcomeUnknowns.push({ sessionId, runId }),
     onEpochChange: (info, epoch) => epochChanges.push({ sessionId: info.sessionId, runId: info.runId, epoch }),
   };
@@ -388,4 +392,78 @@ test('LIVE run.suspended still parks the stream cleanly without reconnecting', a
   assert.equal(harness.terminals.length, 0);
   assert.equal(harness.waitCalls, 0);
   assert.equal(harness.connections.at(-1)?.state, 'closed');
+});
+
+test('LIVE run.paused parks SSE without reconnecting and resumes from persisted cursor', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-pause-1', { streamEpoch: '1' });
+  await flush();
+  const stream = harness.streams[0];
+
+  emit(stream, 'message.start', { sequence: 1, streamEpoch: '1', deliveryMode: 'LIVE' });
+  assert.equal(emit(stream, 'run.paused', {
+    deliveryMode: 'LIVE',
+    cursor: '2:1:2',
+    journalCursor: 2,
+    liveSequence: 2,
+    sequence: 2,
+    streamEpoch: '1',
+    reason: 'operator paused',
+  }), true);
+  stream.resolve('paused');
+  await flush(8);
+
+  assert.deepEqual(harness.paused, [{ sessionId: 'sess-1', runId: 'run-pause-1' }]);
+  assert.equal(harness.suspended.length, 0);
+  assert.equal(harness.terminals.length, 0);
+  assert.equal(harness.waitCalls, 0);
+  assert.equal(harness.connections.at(-1)?.state, 'closed');
+  assert.equal(harness.connections.some((item) => item.state === 'reconnecting'), false);
+
+  // ensure() while paused must not reopen SSE.
+  harness.manager.ensure('sess-1', 'run-pause-1');
+  await flush();
+  assert.equal(harness.streams.length, 1);
+
+  // resume() restarts SSE cleanly from persisted cursor.
+  harness.manager.resume('sess-1', 'run-pause-1', '1');
+  await flush();
+  assert.equal(harness.streams.length, 2);
+  assert.equal(harness.streams[1].options.afterSequence, 2);
+  assert.equal(harness.streams[1].options.streamEpoch, '1');
+});
+
+test('REPLAY run.paused followed by run.resumed keeps reading through completion', async () => {
+  const harness = createHarness();
+  harness.manager.ensure('sess-1', 'run-replay-pause', { streamEpoch: '1' });
+  await flush();
+  const stream = harness.streams[0];
+
+  assert.equal(emit(stream, 'run.paused', {
+    deliveryMode: 'REPLAY',
+    cursor: '1:1:0',
+    journalCursor: 1,
+    liveSequence: 0,
+    streamEpoch: '1',
+  }), true);
+  assert.equal(emit(stream, 'run.resumed', {
+    deliveryMode: 'REPLAY',
+    cursor: '2:1:0',
+    journalCursor: 2,
+    liveSequence: 0,
+    streamEpoch: '1',
+  }), true);
+  assert.equal(emit(stream, 'run.completed', {
+    deliveryMode: 'REPLAY',
+    cursor: '3:1:0',
+    journalCursor: 3,
+    liveSequence: 0,
+    streamEpoch: '1',
+    state: 'COMPLETED',
+  }), false);
+  await flush(8);
+
+  assert.equal(harness.paused.length, 0);
+  assert.deepEqual(harness.terminals, [{ sessionId: 'sess-1', runId: 'run-replay-pause', eventName: 'run.completed' }]);
+  assert.equal(harness.streams.length, 1);
 });

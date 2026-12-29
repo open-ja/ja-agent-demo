@@ -709,7 +709,7 @@ final class DemoViewMapper {
         return new RuntimeDiagnosticsView(
                 desc.version(),
                 desc.instanceId(),
-                "jdbc",
+                diagnostics.storeMode(),
                 desc.storeCapabilities().stream().sorted().toList(),
                 desc.activeSessions(),
                 desc.activeRuns(),

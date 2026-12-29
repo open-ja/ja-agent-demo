@@ -1106,5 +1106,10 @@ export interface ProblemDetail {
   code?: string;
   errorCode?: string;
   requestId?: string;
+  guardrail?: {
+    stage?: string;
+    action?: string;
+    guardrailName?: string;
+  };
   [key: string]: unknown;
 }
