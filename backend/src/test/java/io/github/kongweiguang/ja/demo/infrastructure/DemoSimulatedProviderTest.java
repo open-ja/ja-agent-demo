@@ -77,6 +77,8 @@ class DemoSimulatedProviderTest {
         assertThat(DemoScenario.detect("排查线上故障")).isEqualTo(DemoScenario.INCIDENT);
         assertThat(DemoScenario.detect("计算 (10 + 5) * 2")).isEqualTo(DemoScenario.CALC);
         assertThat(DemoScenario.detect("长任务演示")).isEqualTo(DemoScenario.LONG);
+        assertThat(DemoScenario.detect("帮我查一下发票")).isEqualTo(DemoScenario.TOOL_SEARCH_DEMO);
+        assertThat(DemoScenario.detect("Please check invoice INV-2026-9901")).isEqualTo(DemoScenario.TOOL_SEARCH_DEMO);
         assertThat(DemoScenario.detect("你好")).isEqualTo(DemoScenario.GENERAL);
     }
 
@@ -911,6 +913,72 @@ class DemoSimulatedProviderTest {
         assertThat(replyWithOrder.text()).startsWith("VERDICT: REVIEW_REQUIRED");
         assertThat(replyWithOrder.text()).doesNotContain("VERDICT: PASS");
         assertThat(replyWithOrder.text()).contains("query_order", "check_inventory");
+    }
+
+    /**
+     * Verifies {@code TOOL_SEARCH_DEMO} extracts caller-supplied invoice/ticket/tier tokens and
+     * renders ONLY actually executed deferred tools without bogus {@code (no result returned)}
+     * sections.
+     */
+    @Test
+    void toolSearchDemoExtractsPromptTokensAndRendersOnlyCalledDeferredTools() throws Exception {
+        DemoSimulatedProvider provider = new DemoSimulatedProvider();
+
+        // Turn 1: discovers lookup_invoice via tool_search for natural invoice query.
+        String invoicePrompt = "帮我查一下发票 INV-2026-9942";
+        List<Message> messages = new ArrayList<>(List.of(UserMessage.text(invoicePrompt)));
+        AssistantMessage turn1 = complete(provider, request(
+                "run-ts-invoice", 0, messages, List.of(definition("tool_search")), null));
+        assertThat(turn1.stopReason()).isEqualTo(StopReason.TOOL_USE);
+        assertThat(turn1.toolCalls()).extracting(ToolCall::name).containsExactly("tool_search");
+        messages.add(ToolResultMessage.text(
+                turn1.toolCalls().getFirst().id(),
+                "tool_search",
+                "Loaded 1 tool(s):\n- lookup_invoice: Look up invoice details"));
+
+        // Turn 2: calls unlocked lookup_invoice with the extracted INV-2026-9942 token.
+        AssistantMessage turn2 = complete(provider, request(
+                "run-ts-invoice", 1, messages,
+                List.of(definition("tool_search"), definition("lookup_invoice")), null));
+        assertThat(turn2.stopReason()).isEqualTo(StopReason.TOOL_USE);
+        assertThat(turn2.toolCalls()).extracting(ToolCall::name).containsExactly("lookup_invoice");
+        assertThat(turn2.toolCalls().getFirst().arguments().getString("invoiceId"))
+                .isEqualTo("INV-2026-9942");
+        messages.add(ToolResultMessage.text(
+                turn2.toolCalls().getFirst().id(),
+                "lookup_invoice",
+                "{\"invoiceId\":\"INV-2026-9942\",\"status\":\"PAID\",\"total\":\"256.00\"}"));
+
+        // Turn 3: report must contain ONLY tool_search + lookup_invoice and never "(no result returned)".
+        AssistantMessage turn3 = complete(provider, request(
+                "run-ts-invoice", 2, messages,
+                List.of(definition("tool_search"), definition("lookup_invoice")), null));
+        assertThat(turn3.stopReason()).isEqualTo(StopReason.STOP);
+        assertThat(turn3.text())
+                .contains("tool_search")
+                .contains("lookup_invoice")
+                .contains("INV-2026-9942")
+                .doesNotContain("inspect_service_health")
+                .doesNotContain("query_support_ticket")
+                .doesNotContain("get_sla_policy")
+                .doesNotContain("(no result returned)");
+
+        // Ticket & SLA tier token extraction.
+        AssistantMessage ticketCall = complete(provider, request(
+                "run-ts-ticket", 1,
+                List.of(UserMessage.text("查询客户工单 tkt-2026-7711")),
+                List.of(definition("query_support_ticket")), null));
+        assertThat(ticketCall.toolCalls()).extracting(ToolCall::name).containsExactly("query_support_ticket");
+        assertThat(ticketCall.toolCalls().getFirst().arguments().getString("ticketId"))
+                .isEqualTo("TKT-2026-7711");
+
+        AssistantMessage slaCall = complete(provider, request(
+                "run-ts-sla", 1,
+                List.of(UserMessage.text("查一下 gold 级别 SLA 政策")),
+                List.of(definition("get_sla_policy")), null));
+        assertThat(slaCall.toolCalls()).extracting(ToolCall::name).containsExactly("get_sla_policy");
+        assertThat(slaCall.toolCalls().getFirst().arguments().getString("tier"))
+                .isEqualTo("GOLD");
     }
 
     /** Drains one provider stream to its terminal assistant message. */

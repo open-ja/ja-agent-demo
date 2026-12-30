@@ -8,6 +8,7 @@ import {
   FileText,
   HelpCircle,
   LoaderCircle,
+  Search,
   ShieldAlert,
   Sparkles,
   Wrench,
@@ -16,6 +17,7 @@ import {
 import type { ToolCall } from '../../types';
 import { formatToolOutputBytes, parseToolOutputRef } from '../../lib/toolOutputRef.ts';
 import type { ToolOutputRef } from '../../lib/toolOutputRef.ts';
+import { isToolSearchCall, parseToolSearchCall } from '../../lib/toolSearchParser.ts';
 import { cn, prettyValue, truncate } from '../../lib/utils';
 
 type CanonicalToolStatus =
@@ -171,48 +173,34 @@ function fallbackResultText(status: CanonicalToolStatus): string {
   return '工具未返回详细结果';
 }
 
-function ToolCallCardBody({
-  call,
-  onInspectOutcome,
-  onOpenToolOutput,
-}: {
-  call: ToolCall;
-  onInspectOutcome?: (call: ToolCall) => void;
-  onOpenToolOutput?: (ref: ToolOutputRef) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
+function statusIconFor(status: CanonicalToolStatus) {
+  switch (status) {
+    case 'success':
+      return CheckCircle2;
+    case 'error':
+      return XCircle;
+    case 'outcome_unknown':
+      return AlertTriangle;
+    case 'denied':
+      return Ban;
+    case 'awaiting_approval':
+      return ShieldAlert;
+    case 'awaiting_input':
+      return HelpCircle;
+    case 'running':
+    case 'waiting_child':
+      return LoaderCircle;
+    case 'preparing':
+      return Sparkles;
+    default:
+      return Clock3;
+  }
+}
+
+/** Tracks live elapsed duration for running tool calls and returns recorded duration once finished. */
+function useToolElapsed(call: ToolCall, status: CanonicalToolStatus): number | undefined {
   const [now, setNow] = useState(() => Date.now());
-  const contentId = useId();
-  const status = normalizeToolStatus(call);
   const running = status === 'running';
-  const duration = call.durationMillis
-    ?? (call.startedAt && (running || status === 'success' || status === 'error')
-      ? Math.max(0, now - call.startedAt)
-      : undefined);
-  const StatusIcon = status === 'success'
-    ? CheckCircle2
-    : status === 'error'
-      ? XCircle
-      : status === 'outcome_unknown'
-        ? AlertTriangle
-        : status === 'denied'
-          ? Ban
-          : status === 'awaiting_approval'
-            ? ShieldAlert
-            : status === 'awaiting_input'
-              ? HelpCircle
-              : status === 'running' || status === 'waiting_child'
-                ? LoaderCircle
-                : status === 'preparing'
-                  ? Sparkles
-                  : Clock3;
-  const argumentsText = prettyValue(call.arguments);
-  const resultText = prettyValue(call.result);
-  const outputRef = parseToolOutputRef(call.result);
-  const outputSizeLabel = formatToolOutputBytes(outputRef?.totalBytes);
-  const showResultSection = Boolean(
-    resultText || call.progress || status === 'error' || status === 'denied' || status === 'expired',
-  );
 
   useEffect(() => {
     if (!running || !call.startedAt) return;
@@ -221,68 +209,54 @@ function ToolCallCardBody({
     return () => window.clearInterval(timer);
   }, [running, call.startedAt]);
 
+  return call.durationMillis
+    ?? (call.startedAt && (running || status === 'success' || status === 'error')
+      ? Math.max(0, now - call.startedAt)
+      : undefined);
+}
+
+/** Shared status pill with icon animations used by standard tool and tool_search cards. */
+function ToolStatusBadge({ status, label }: { status: CanonicalToolStatus; label?: string }) {
+  const StatusIcon = statusIconFor(status);
+  const running = status === 'running';
   return (
-    <div
+    <span
       className={cn(
-        'mb-3 overflow-hidden rounded-xl border bg-subtle/45 transition-colors',
-        CARD_BORDERS[status],
+        'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium',
+        STATUS_STYLES[status],
       )}
-      data-tool-status={status}
+      role="status"
     >
-      <button
-        type="button"
-        onClick={() => setExpanded((current) => !current)}
-        aria-expanded={expanded}
-        aria-controls={contentId}
-        className="flex w-full items-center gap-3 px-3 py-3 text-left transition-colors hover:bg-subtle/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
-      >
-        <span
-          className={cn(
-            'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line/70 bg-surface',
-            iconToneClass(status),
-          )}
-        >
-          <Wrench className="h-4 w-4" aria-hidden="true" />
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="font-mono text-xs font-semibold text-ink">{call.name}</span>
-            <span
-              className={cn(
-                'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium',
-                STATUS_STYLES[status],
-              )}
-              role="status"
-            >
-              <StatusIcon
-                className={cn(
-                  'h-3 w-3',
-                  running && 'animate-spin',
-                  status === 'preparing' && 'animate-soft-pulse',
-                )}
-                aria-hidden="true"
-              />
-              {STATUS_LABELS[status]}
-            </span>
-            {duration !== undefined && (
-              <span className="font-mono text-[10px] tabular-nums text-faint">{duration} ms</span>
-            )}
-          </span>
-          <span
-            className="mt-1 block truncate text-[11px] leading-4 text-faint"
-            title={call.progress || undefined}
-          >
-            {call.progress ? truncate(call.progress, 120) : defaultHint(status)}
-          </span>
-        </span>
-        <ChevronDown
-          className={cn(
-            'h-4 w-4 shrink-0 text-faint transition-transform duration-200',
-            expanded && 'rotate-180',
-          )}
-          aria-hidden="true"
-        />
-      </button>
+      <StatusIcon
+        className={cn(
+          'h-3 w-3',
+          running && 'animate-spin',
+          status === 'preparing' && 'animate-soft-pulse',
+        )}
+        aria-hidden="true"
+      />
+      {label ?? STATUS_LABELS[status]}
+    </span>
+  );
+}
+
+/** Shared offloaded-output and OUTCOME_UNKNOWN reconciliation banners for tool cards. */
+function ToolCardBanners({
+  call,
+  status,
+  outputRef,
+  onInspectOutcome,
+  onOpenToolOutput,
+}: {
+  call: ToolCall;
+  status: CanonicalToolStatus;
+  outputRef: ToolOutputRef | null;
+  onInspectOutcome?: (call: ToolCall) => void;
+  onOpenToolOutput?: (ref: ToolOutputRef) => void;
+}) {
+  const outputSizeLabel = formatToolOutputBytes(outputRef?.totalBytes);
+  return (
+    <>
       {outputRef && onOpenToolOutput && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 bg-accent/[0.04] px-3 py-2">
           <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
@@ -314,50 +288,303 @@ function ToolCallCardBody({
           </button>
         </div>
       )}
-      {expanded && (
-        <div
-          id={contentId}
+    </>
+  );
+}
+
+/** Shared collapsible raw JSON arguments and execution result inspector. */
+function ToolExpandedJson({
+  contentId,
+  status,
+  argumentsText,
+  resultText,
+  progress,
+}: {
+  contentId: string;
+  status: CanonicalToolStatus;
+  argumentsText: string;
+  resultText: string;
+  progress?: string;
+}) {
+  const showResultSection = Boolean(
+    resultText || progress || status === 'error' || status === 'denied' || status === 'expired',
+  );
+  return (
+    <div
+      id={contentId}
+      className={cn(
+        'grid animate-fade-slide gap-3 border-t border-line/70 p-3',
+        argumentsText && (resultText || progress) && 'md:grid-cols-2',
+      )}
+    >
+      <section className="min-w-0">
+        <h4 className="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-faint">
+          输入参数 · JSON
+        </h4>
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line/70 bg-surface p-3 font-mono text-[11px] leading-5 text-muted">
+          {argumentsText || (status === 'preparing' ? '正在接收参数…' : '无参数')}
+        </pre>
+      </section>
+      {showResultSection && (
+        <section className="min-w-0">
+          <h4 className="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-faint">
+            执行结果
+          </h4>
+          <pre
+            className={cn(
+              'max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-surface p-3 font-mono text-[11px] leading-5',
+              status === 'error' || status === 'denied'
+                ? 'border-danger/20 text-danger'
+                : 'border-line/70 text-muted',
+            )}
+          >
+            {resultText || progress || fallbackResultText(status)}
+          </pre>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function ToolCallCardBody({
+  call,
+  onInspectOutcome,
+  onOpenToolOutput,
+}: {
+  call: ToolCall;
+  onInspectOutcome?: (call: ToolCall) => void;
+  onOpenToolOutput?: (ref: ToolOutputRef) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const contentId = useId();
+  const status = normalizeToolStatus(call);
+  const duration = useToolElapsed(call, status);
+  const argumentsText = prettyValue(call.arguments);
+  const resultText = prettyValue(call.result);
+  const outputRef = parseToolOutputRef(call.result);
+
+  return (
+    <div
+      className={cn(
+        'mb-3 overflow-hidden rounded-xl border bg-subtle/45 transition-colors',
+        CARD_BORDERS[status],
+      )}
+      data-tool-status={status}
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((current) => !current)}
+        aria-expanded={expanded}
+        aria-controls={expanded ? contentId : undefined}
+        className="flex w-full items-center gap-3 px-3 py-3 text-left transition-colors hover:bg-subtle/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+      >
+        <span
           className={cn(
-            'grid animate-fade-slide gap-3 border-t border-line/70 p-3',
-            argumentsText && (resultText || call.progress) && 'md:grid-cols-2',
+            'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line/70 bg-surface',
+            iconToneClass(status),
           )}
         >
-          <section className="min-w-0">
-            <h4 className="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-faint">
-              输入参数 · JSON
-            </h4>
-            <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line/70 bg-surface p-3 font-mono text-[11px] leading-5 text-muted">
-              {argumentsText || (status === 'preparing' ? '正在接收参数…' : '无参数')}
-            </pre>
-          </section>
-          {showResultSection && (
-            <section className="min-w-0">
-              <h4 className="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-faint">
-                执行结果
-              </h4>
-              <pre
-                className={cn(
-                  'max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-surface p-3 font-mono text-[11px] leading-5',
-                  status === 'error' || status === 'denied'
-                    ? 'border-danger/20 text-danger'
-                    : 'border-line/70 text-muted',
-                )}
-              >
-                {resultText || call.progress || fallbackResultText(status)}
-              </pre>
-            </section>
+          <Wrench className="h-4 w-4" aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="font-mono text-xs font-semibold text-ink">{call.name}</span>
+            <ToolStatusBadge status={status} />
+            {duration !== undefined && (
+              <span className="font-mono text-[10px] tabular-nums text-faint">{duration} ms</span>
+            )}
+          </span>
+          <span
+            className="mt-1 block truncate text-[11px] leading-4 text-faint"
+            title={call.progress || undefined}
+          >
+            {call.progress ? truncate(call.progress, 120) : defaultHint(status)}
+          </span>
+        </span>
+        <ChevronDown
+          className={cn(
+            'h-4 w-4 shrink-0 text-faint transition-transform duration-200',
+            expanded && 'rotate-180',
           )}
+          aria-hidden="true"
+        />
+      </button>
+
+      <ToolCardBanners
+        call={call}
+        status={status}
+        outputRef={outputRef}
+        onInspectOutcome={onInspectOutcome}
+        onOpenToolOutput={onOpenToolOutput}
+      />
+
+      {expanded && (
+        <ToolExpandedJson
+          contentId={contentId}
+          status={status}
+          argumentsText={argumentsText}
+          resultText={resultText}
+          progress={call.progress}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Dedicated card body for {@code tool_search}: surfaces the search query and renders each
+ * discovered deferred tool once on a compact row pairing its mono name pill with its summary.
+ */
+function ToolSearchCallCardBody({
+  call,
+  onInspectOutcome,
+  onOpenToolOutput,
+}: {
+  call: ToolCall;
+  onInspectOutcome?: (call: ToolCall) => void;
+  onOpenToolOutput?: (ref: ToolOutputRef) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const contentId = useId();
+  const status = normalizeToolStatus(call);
+  const running = status === 'running';
+  const duration = useToolElapsed(call, status);
+  const summary = parseToolSearchCall(call.arguments, call.result);
+  const argumentsText = prettyValue(call.arguments);
+  const resultText = prettyValue(call.result);
+  const outputRef = parseToolOutputRef(call.result);
+
+  return (
+    <div
+      className={cn(
+        'mb-3 overflow-hidden rounded-xl border bg-subtle/45 transition-colors',
+        CARD_BORDERS[status],
+      )}
+      data-tool-status={status}
+      data-tool-kind="tool_search"
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((current) => !current)}
+        aria-expanded={expanded}
+        aria-controls={expanded ? contentId : undefined}
+        className="flex w-full items-center gap-3 px-3 py-3 text-left transition-colors hover:bg-subtle/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+      >
+        <span
+          className={cn(
+            'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line/70 bg-surface',
+            status === 'error' || status === 'outcome_unknown'
+              ? 'text-danger'
+              : status === 'awaiting_approval' || status === 'preparing'
+                ? 'text-warning'
+                : status === 'success'
+                  ? 'text-cyan'
+                  : 'text-accent',
+          )}
+        >
+          {running
+            ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+            : <Search className="h-4 w-4" aria-hidden="true" />}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="text-xs font-semibold text-ink">工具检索</span>
+            <span className="rounded bg-subtle px-1.5 py-0.5 font-mono text-[10px] text-faint">
+              {call.name}
+            </span>
+            <ToolStatusBadge status={status} label={running ? '检索中' : undefined} />
+            {duration !== undefined && (
+              <span className="font-mono text-[10px] tabular-nums text-faint">{duration} ms</span>
+            )}
+          </span>
+          <span className="mt-1 block truncate text-[11px] leading-4 text-muted">
+            {summary.query ? (
+              <>
+                检索{' '}
+                <span className="font-medium text-ink">“{truncate(summary.query, 90)}”</span>
+                {summary.limit !== undefined && (
+                  <span className="ml-1.5 font-mono text-[10px] text-faint">
+                    limit {summary.limit}
+                  </span>
+                )}
+              </>
+            ) : status === 'error' ? (
+              '点击查看错误详情'
+            ) : running || status === 'preparing' ? (
+              '正在检索匹配的延迟工具…'
+            ) : (
+              '按需检索延迟工具目录'
+            )}
+          </span>
+        </span>
+        <span className="hidden shrink-0 font-mono text-[10px] text-faint sm:inline">
+          {expanded ? '收起' : 'JSON'}
+        </span>
+        <ChevronDown
+          className={cn(
+            'h-4 w-4 shrink-0 text-faint transition-transform duration-200',
+            expanded && 'rotate-180',
+          )}
+          aria-hidden="true"
+        />
+      </button>
+
+      {summary.discoveredTools.length > 0 && status !== 'error' && (
+        <div className="border-t border-line/60 bg-surface/60 px-3 py-2.5">
+          <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-cyan">
+            <Sparkles className="h-3 w-3" aria-hidden="true" />
+            已解锁 {summary.discoveredTools.length} 个工具
+          </span>
+          <ul className="mt-1.5 space-y-1">
+            {summary.discoveredTools.map((toolName) => {
+              const desc = summary.toolDescriptions[toolName];
+              return (
+                <li key={toolName} className="flex items-center gap-2 text-[11px] leading-4">
+                  <span className="inline-flex shrink-0 items-center rounded-md border border-accent/20 bg-accent/[0.07] px-2 py-0.5 font-mono text-[11px] font-medium text-accent">
+                    {toolName}
+                  </span>
+                  {desc && (
+                    <span className="min-w-0 truncate text-muted" title={desc}>
+                      {desc}
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
         </div>
+      )}
+
+      {summary.discoveredTools.length === 0 && summary.noMatches && status !== 'error' && (
+        <div className="border-t border-line/60 bg-surface/40 px-3 py-2 text-[11px] text-faint">
+          未检索到匹配的延迟工具
+        </div>
+      )}
+
+      <ToolCardBanners
+        call={call}
+        status={status}
+        outputRef={outputRef}
+        onInspectOutcome={onInspectOutcome}
+        onOpenToolOutput={onOpenToolOutput}
+      />
+
+      {expanded && (
+        <ToolExpandedJson
+          contentId={contentId}
+          status={status}
+          argumentsText={argumentsText}
+          resultText={resultText}
+          progress={call.progress}
+        />
       )}
     </div>
   );
 }
 
 export interface ToolCallCardProps {
-  /** Preferred Wave 4 prop name matching the frozen frontend contract. */
-  toolCall?: ToolCall;
-  /** Legacy prop name still used when rendering persisted tool messages. */
-  call?: ToolCall;
+  /** Tool call payload rendered by this card. */
+  toolCall: ToolCall;
   /** Opens the OutcomeRecoveryDrawer for OUTCOME_UNKNOWN tool cards. */
   onInspectOutcome?: (call: ToolCall) => void;
   /** Opens the ToolOutputDrawer when a tool result contains an offloaded output reference. */
@@ -365,8 +592,15 @@ export interface ToolCallCardProps {
 }
 
 /** Tool arguments, live progress, approval states and outcome share one stable collapsible card. */
-export function ToolCallCard({ toolCall, call, onInspectOutcome, onOpenToolOutput }: ToolCallCardProps) {
-  const resolved = toolCall ?? call;
-  if (!resolved) return null;
-  return <ToolCallCardBody call={resolved} onInspectOutcome={onInspectOutcome} onOpenToolOutput={onOpenToolOutput} />;
+export function ToolCallCard({ toolCall, onInspectOutcome, onOpenToolOutput }: ToolCallCardProps) {
+  if (isToolSearchCall(toolCall.name)) {
+    return (
+      <ToolSearchCallCardBody
+        call={toolCall}
+        onInspectOutcome={onInspectOutcome}
+        onOpenToolOutput={onOpenToolOutput}
+      />
+    );
+  }
+  return <ToolCallCardBody call={toolCall} onInspectOutcome={onInspectOutcome} onOpenToolOutput={onOpenToolOutput} />;
 }

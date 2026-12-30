@@ -92,6 +92,15 @@ ja:
         - browser_capture_context
         - generate_large_report
         - read_tool_output
+        - tool_search
+        - lookup_invoice
+        - inspect_service_health
+        - query_support_ticket
+        - get_sla_policy
+    tool-search:
+      enabled: true
+      default-limit: 8
+      max-limit: 20
     guardrail:
       enabled: true
       prompt-injection-enabled: true

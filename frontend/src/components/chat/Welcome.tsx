@@ -9,6 +9,7 @@ import {
   Laptop,
   Layers3,
   Pause,
+  Search,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
@@ -276,6 +277,12 @@ export function Welcome({ disabled, onPrompt }: WelcomeProps) {
         </div>
         <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
           {[
+            {
+              id: 'tool-search-demo',
+              label: '延迟工具检索',
+              icon: Search,
+              prompt: '帮我查一下企业发票 INV-2026-8801 和服务健康状态',
+            },
             {
               id: 'external',
               label: '客户端工具回传',

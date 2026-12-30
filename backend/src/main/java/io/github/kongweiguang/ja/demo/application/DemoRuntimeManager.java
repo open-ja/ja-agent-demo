@@ -94,6 +94,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolOutputSlice;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputStore;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.Tools;
+import io.github.kongweiguang.ja.agent.tool.search.ToolSearchOptions;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
@@ -176,6 +177,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
     public static final String GENERAL_ASSISTANT_PROFILE_ID = "general-assistant";
     /** Dedicated low-latency spoken-text profile identifier for LiveKit digital-human voice mode. */
     public static final String VOICE_ASSISTANT_PROFILE_ID = "voice-assistant";
+    /** Dedicated non-blocking profile identifier for stateless protocol-compatibility endpoints. */
+    public static final String COMPAT_ASSISTANT_PROFILE_ID = "compat-assistant";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoRuntimeManager.class);
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
@@ -210,7 +213,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
             "read_skill",
             "browser_capture_context",
             "generate_large_report",
-            ReadToolOutputTool.TOOL_NAME);
+            ReadToolOutputTool.TOOL_NAME,
+            "lookup_invoice",
+            "inspect_service_health",
+            "query_support_ticket",
+            "get_sla_policy");
     private static final Set<String> RISK_REVIEWER_TOOLS = Set.of(
             "query_order",
             "check_inventory",
@@ -232,7 +239,11 @@ public final class DemoRuntimeManager implements AutoCloseable {
             "read_skill",
             "browser_capture_context",
             "generate_large_report",
-            ReadToolOutputTool.TOOL_NAME);
+            ReadToolOutputTool.TOOL_NAME,
+            "lookup_invoice",
+            "inspect_service_health",
+            "query_support_ticket",
+            "get_sla_policy");
     private static final Set<String> VOICE_ASSISTANT_TOOLS = Set.of(
             "system_time",
             "calculate",
@@ -241,6 +252,28 @@ public final class DemoRuntimeManager implements AutoCloseable {
             "query_order",
             "check_inventory",
             "read_skill");
+    /**
+     * Non-suspending tool allowlist for protocol-compat runs: includes read-only/diagnostic tools
+     * and the 4 deferred tools so {@code tool_search} works end-to-end, while excluding
+     * suspension-producing tools ({@code refund_order}, {@code ask_user},
+     * {@code browser_capture_context}, and {@code wait_subtasks}) so stateless compat callers can
+     * never orphan a {@code SUSPENDED} run and block {@code PUT /api/v1/config}.
+     */
+    private static final Set<String> COMPAT_ASSISTANT_TOOLS = Set.of(
+            "system_time",
+            "calculate",
+            "server_metrics",
+            "knowledge_search",
+            "batch_diagnostic_job",
+            "query_order",
+            "check_inventory",
+            "read_skill",
+            "generate_large_report",
+            ReadToolOutputTool.TOOL_NAME,
+            "lookup_invoice",
+            "inspect_service_health",
+            "query_support_ticket",
+            "get_sla_policy");
 
     private final Object lifecycleLock = new Object();
     private final AgentStore store;
@@ -267,6 +300,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
     private final ObjectProvider<OperationalMetrics> operationalMetricsProvider;
     private final ObjectProvider<ExecutionTraceBridge> traceBridgeProvider;
     private final ToolOutputStore toolOutputStore;
+    private final ToolSearchOptions toolSearchOptions;
     private final AtomicReference<Generation> currentGeneration = new AtomicReference<>();
     private final Set<SessionKey> inFlightDrillArms = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<SessionKey, Object> sessionCommandLocks = new ConcurrentHashMap<>();
@@ -303,7 +337,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
             AuditMiddleware auditMiddleware,
             ObjectProvider<OperationalMetrics> operationalMetricsProvider,
             ObjectProvider<ExecutionTraceBridge> traceBridgeProvider,
-            ToolOutputStore toolOutputStore) {
+            ToolOutputStore toolOutputStore,
+            ToolSearchOptions toolSearchOptions) {
         this.store = Objects.requireNonNull(store, "store");
         this.liveEventChannel = Objects.requireNonNull(liveEventChannel, "liveEventChannel");
         this.eventDelivery = Objects.requireNonNull(eventDelivery, "eventDelivery");
@@ -330,6 +365,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
         this.toolOutputStore = toolOutputStore != null
                 ? toolOutputStore
                 : new InMemoryToolOutputStore();
+        this.toolSearchOptions = toolSearchOptions == null
+                ? ToolSearchOptions.disabled()
+                : toolSearchOptions;
 
         RuntimeConfig initial = RuntimeConfig.from(
                 properties, demoProperties, safeEnvironment(applicationContext));
@@ -382,8 +420,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
     /**
      * Returns the registered text-chat {@link RunProfile} list in stable presentation order.
      *
-     * <p>The dedicated {@link #VOICE_ASSISTANT_PROFILE_ID} profile is intentionally excluded here
-     * so voice-mode orchestration stays isolated from the existing text-chat profile selector.
+     * <p>Internal channel profiles ({@link #VOICE_ASSISTANT_PROFILE_ID} and
+     * {@link #COMPAT_ASSISTANT_PROFILE_ID}) are intentionally excluded so voice and protocol-compat
+     * orchestration stay isolated from the Studio text-chat profile selector.
      */
     public List<RunProfile> profiles() {
         Map<String, RunProfile> map = currentRuntime().profiles();
@@ -396,7 +435,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             }
         }
         map.forEach((id, profile) -> {
-            if (!VOICE_ASSISTANT_PROFILE_ID.equals(id) && !ordered.contains(profile)) {
+            if (!VOICE_ASSISTANT_PROFILE_ID.equals(id)
+                    && !COMPAT_ASSISTANT_PROFILE_ID.equals(id)
+                    && !ordered.contains(profile)) {
                 ordered.add(profile);
             }
         });
@@ -408,9 +449,19 @@ public final class DemoRuntimeManager implements AutoCloseable {
         return currentRuntime().findProfile(VOICE_ASSISTANT_PROFILE_ID);
     }
 
+    /** Returns the dedicated protocol-compat {@link RunProfile} from the active runtime generation. */
+    public Optional<RunProfile> compatProfile() {
+        return currentRuntime().findProfile(COMPAT_ASSISTANT_PROFILE_ID);
+    }
+
     /** Returns the frozen tool catalog snapshot. */
     public List<AgentTool> tools() {
         return currentRuntime().tools().tools();
+    }
+
+    /** Returns whether deferred tool discovery ({@code tool_search}) is enabled on the active runtime. */
+    public boolean toolSearchEnabled() {
+        return currentRuntime().toolSearchOptions().enabled();
     }
 
     /** Returns the reloadable skill catalog. */
@@ -742,6 +793,59 @@ public final class DemoRuntimeManager implements AutoCloseable {
                     Map.of("channel", "voice"));
         } catch (SessionConflictException concurrentCreate) {
             return store.find(voiceSessionKey).orElseThrow(() -> concurrentCreate);
+        }
+    }
+
+    /**
+     * Starts an isolated protocol-compat run under a dedicated compat session partition so gateway
+     * smoke tests and external SDK clients never clutter Studio user sessions or inherit
+     * structured-output contracts.
+     */
+    public AgentRun<String> startCompatRun(
+            SessionKey compatSessionKey,
+            RunRequest<String> request,
+            String protocolId) {
+        Objects.requireNonNull(compatSessionKey, "compatSessionKey");
+        Objects.requireNonNull(request, "request");
+        String normalizedProtocol = protocolId == null || protocolId.isBlank()
+                ? "compat"
+                : protocolId.trim();
+        String opKey = normalizeOperationKey(request.operationKey());
+        if (opKey == null) {
+            opKey = "compat-" + normalizedProtocol + "-" + UUID.randomUUID();
+        }
+        try (GenerationReservation reservation = reserveGeneration()) {
+            AgentRuntime runtime = reservation.generation().runtime();
+            ensureCompatSessionSnapshot(
+                    compatSessionKey, "Protocol Compat (" + normalizedProtocol + ")", normalizedProtocol);
+            AgentSession session = runtime.openSession(compatSessionKey);
+            RunRequest<String> effective = new RunRequest<>(
+                    request.message(),
+                    opKey,
+                    COMPAT_ASSISTANT_PROFILE_ID,
+                    request.options(),
+                    null);
+            return session.start(effective);
+        }
+    }
+
+    /**
+     * Idempotently creates an isolated compat session snapshot without holding {@code lifecycleLock};
+     * concurrent first-time creations on the same thread/session key resolve cleanly via store lookup.
+     */
+    private SessionSnapshot ensureCompatSessionSnapshot(
+            SessionKey compatSessionKey, String title, String protocolId) {
+        Optional<SessionSnapshot> existing = store.find(compatSessionKey);
+        if (existing.isPresent()) {
+            return existing.get();
+        }
+        try {
+            return store.create(
+                    compatSessionKey,
+                    SessionTitle.createOrDefault(title).value(),
+                    Map.of("channel", "protocol-compat", "protocol", protocolId));
+        } catch (SessionConflictException concurrentCreate) {
+            return store.find(compatSessionKey).orElseThrow(() -> concurrentCreate);
         }
     }
 
@@ -2383,6 +2487,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                 .pendingQueuePolicy(properties.getPendingQueue().toPendingQueuePolicy())
                 .costEstimator(DEMO_COST_ESTIMATOR)
                 .costPolicy(CostPolicy.REQUIRE_PRICING)
+                .toolSearch(toolSearchOptions)
                 .autoRecovery(true)
                 .profile(orderAssistantProfile(
                         primaryModel, config.thinkingLevel(), toolExecutionPolicy, config.systemPrompt()))
@@ -2391,6 +2496,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         primaryModel, config.thinkingLevel(), toolExecutionPolicy, config.systemPrompt()))
                 .profile(voiceAssistantProfile(
                         primaryModel, toolExecutionPolicy, config.systemPrompt()))
+                .profile(compatAssistantProfile(
+                        primaryModel, config.thinkingLevel(), toolExecutionPolicy, config.systemPrompt()))
                 .defaultProfile(ORDER_ASSISTANT_PROFILE_ID);
 
         wireGuardrails(builder, properties.getGuardrail());
@@ -2664,6 +2771,38 @@ public final class DemoRuntimeManager implements AutoCloseable {
                         .build())
                 .toolExecutionPolicy(toolExecutionPolicy)
                 .thinkingLevel(ThinkingLevel.OFF)
+                .subRunPolicy(SubRunPolicy.disabled())
+                .build();
+    }
+
+    /**
+     * Builds the dedicated {@code compat-assistant} profile for stateless {@code /api/v1/compat/*}
+     * gateway runs: authorizes read-only/non-suspending tools including deferred tools discoverable
+     * via {@code tool_search}, while disabling HITL/external-call/sub-run suspensions so compat
+     * callers can never leave an orphaned {@code SUSPENDED} run blocking config updates.
+     */
+    private static RunProfile compatAssistantProfile(
+            ModelRef defaultModel,
+            ThinkingLevel thinkingLevel,
+            ToolExecutionPolicy toolExecutionPolicy,
+            String savedSystemPrompt) {
+        return RunProfile.builder(COMPAT_ASSISTANT_PROFILE_ID, defaultModel)
+                .displayName("协议兼容助手")
+                .description("无状态多协议兼容网关助手：仅启用非挂起工具与按需延迟工具检索")
+                .systemPrompt(composeProfileSystemPrompt(
+                        "你是 Ja 协议兼容网关助手。请直接响应外部客户端请求；仅使用非挂起只读与诊断工具（含按需 tool_search 延迟工具），不要发起需要人工审批或交互挂起的操作。",
+                        savedSystemPrompt))
+                .toolScope(AccessScope.only(COMPAT_ASSISTANT_TOOLS))
+                .mcpServerScope(AccessScope.none())
+                .defaultBudget(RunBudget.builder()
+                        .maxModelCalls(16)
+                        .maxToolCalls(24)
+                        .maxTotalTokens(128_000L)
+                        .maxActiveDuration(Duration.ofMinutes(3))
+                        .maxCost(new MoneyAmount(new BigDecimal("3.00"), "USD"))
+                        .build())
+                .toolExecutionPolicy(toolExecutionPolicy)
+                .thinkingLevel(thinkingLevel)
                 .subRunPolicy(SubRunPolicy.disabled())
                 .build();
     }

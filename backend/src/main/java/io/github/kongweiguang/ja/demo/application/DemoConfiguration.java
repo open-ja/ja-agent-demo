@@ -2,6 +2,7 @@
 package io.github.kongweiguang.ja.demo.application;
 
 import io.github.kongweiguang.ja.agent.AgentRuntime;
+import io.github.kongweiguang.ja.agent.delivery.DefaultWireEventTranslator;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.EventDeliveryOptions;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
@@ -16,6 +17,7 @@ import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.InMemoryToolOutputStore;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputStore;
+import io.github.kongweiguang.ja.agent.tool.search.ToolSearchOptions;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
 import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
@@ -178,7 +180,7 @@ public class DemoConfiguration {
                 agentStore,
                 agentStore,
                 liveEventChannel,
-                wireCodec,
+                new DefaultWireEventTranslator(wireCodec),
                 options,
                 Math.max(1L, System.currentTimeMillis()));
     }
@@ -201,13 +203,12 @@ public class DemoConfiguration {
         List<McpServerConfig> configs = new ArrayList<>();
         for (DemoProperties.McpServerProperties server : properties.getMcpServers()) {
             try {
-                configs.add(new McpServerConfig(
-                        server.getId(),
-                        server.getEndpoint(),
-                        server.getHeaders(),
-                        server.getTimeout(),
-                        server.isRequiresApproval(),
-                        server.getToolPrefix()));
+                configs.add(McpServerConfig.builder(server.getId(), server.getEndpoint())
+                        .headers(server.getHeaders())
+                        .timeout(server.getTimeout())
+                        .requiresApproval(server.isRequiresApproval())
+                        .toolPrefix(server.getToolPrefix())
+                        .build());
             } catch (RuntimeException error) {
                 LOGGER.warn("Ignoring invalid optional MCP server definition: {}",
                         error.getClass().getSimpleName());
@@ -255,7 +256,8 @@ public class DemoConfiguration {
             AuditMiddleware auditMiddleware,
             ObjectProvider<OperationalMetrics> operationalMetrics,
             ObjectProvider<ExecutionTraceBridge> traceBridge,
-            ObjectProvider<ToolOutputStore> toolOutputStore) {
+            ObjectProvider<ToolOutputStore> toolOutputStore,
+            ObjectProvider<ToolSearchOptions> toolSearchOptions) {
         return new DemoRuntimeManager(
                 agentStore,
                 liveEventChannel,
@@ -280,7 +282,8 @@ public class DemoConfiguration {
                 auditMiddleware,
                 operationalMetrics,
                 traceBridge,
-                toolOutputStore.getIfAvailable());
+                toolOutputStore.getIfAvailable(),
+                toolSearchOptions.getIfAvailable(ToolSearchOptions::disabled));
     }
 
     /** Exposes the startup generation without letting the Starter build a competing runtime. */

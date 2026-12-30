@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent, ReactNode } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   BookOpen,
   Braces,
   CheckCircle2,
+  Clock3,
   Eye,
   Layers,
   LoaderCircle,
@@ -16,6 +17,7 @@ import {
   ShieldCheck,
   Sparkles,
   UserCog,
+  Waypoints,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -34,10 +36,14 @@ import { useToast } from '../ui/ToastProvider';
 import { Button, IconButton } from '../ui/Button';
 import { Modal } from '../ui/Modal';
 import { MarkdownView } from '../chat/MarkdownView';
+import { ProtocolPlayground } from './ProtocolPlayground';
+
+type CapabilitiesSubTab = 'catalog' | 'protocols';
 
 /** Capability data is fetched from the backend whenever this inspector is opened. */
 export function CapabilitiesPanel() {
   const { pushToast } = useToast();
+  const [subTab, setSubTab] = useState<CapabilitiesSubTab>('catalog');
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerCapability[]>([]);
@@ -49,6 +55,23 @@ export function CapabilitiesPanel() {
   const [selectedTool, setSelectedTool] = useState<ToolCapability | null>(null);
   const [selectedSkill, setSelectedSkill] = useState<SkillDetail | null>(null);
   const [skillLoading, setSkillLoading] = useState<string | null>(null);
+  const subTabIdPrefix = useId();
+  const subTabRefs = useRef<Partial<Record<CapabilitiesSubTab, HTMLButtonElement | null>>>({});
+
+  function handleSubTabKeyDown(event: KeyboardEvent<HTMLButtonElement>): void {
+    const order: CapabilitiesSubTab[] = ['catalog', 'protocols'];
+    const currentIndex = order.indexOf(subTab);
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % order.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + order.length) % order.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = order.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTab = order[nextIndex];
+    setSubTab(nextTab);
+    subTabRefs.current[nextTab]?.focus();
+  }
 
   async function load(): Promise<void> {
     setLoading(true);
@@ -117,13 +140,43 @@ export function CapabilitiesPanel() {
     }
   }
 
+  const protocols = useMemo(
+    () => (Array.isArray(capabilities?.protocols) ? capabilities.protocols : []),
+    [capabilities],
+  );
+
+  const toolCounts = useMemo(() => {
+    const tools = capabilities?.tools ?? [];
+    let deferred = 0;
+    for (const tool of tools) {
+      if (tool.deferred) deferred += 1;
+    }
+    return {
+      total: tools.length,
+      eager: tools.length - deferred,
+      deferred,
+    };
+  }, [capabilities]);
+
   const filtered = useMemo(() => {
     if (!capabilities) return null;
     const contracts = capabilities.outputContracts ?? [];
     const normalized = query.trim().toLowerCase();
+    const matchedTools = !normalized
+      ? capabilities.tools
+      : capabilities.tools.filter((tool) => {
+        const tagText = Array.isArray(tool.tags) ? tool.tags.join(' ') : '';
+        const deferredText = tool.deferred ? 'deferred 延迟 按需' : 'eager 常驻';
+        return `${tool.name} ${tool.description} ${tagText} ${deferredText}`.toLowerCase().includes(normalized);
+      });
+    const eagerTools = matchedTools.filter((tool) => !tool.deferred);
+    const deferredTools = matchedTools.filter((tool) => Boolean(tool.deferred));
+
     if (!normalized) {
       return {
-        tools: capabilities.tools,
+        tools: matchedTools,
+        eagerTools,
+        deferredTools,
         skills: capabilities.skills,
         mcpServers,
         profiles,
@@ -131,7 +184,9 @@ export function CapabilitiesPanel() {
       };
     }
     return {
-      tools: capabilities.tools.filter((tool) => `${tool.name} ${tool.description}`.toLowerCase().includes(normalized)),
+      tools: matchedTools,
+      eagerTools,
+      deferredTools,
       skills: capabilities.skills.filter((skill) => `${skill.name} ${skill.description} ${skill.tags.join(' ')}`.toLowerCase().includes(normalized)),
       mcpServers: mcpServers.filter((server) => `${server.serverId} ${server.endpoint}`.toLowerCase().includes(normalized)),
       profiles: profiles.filter((p) => `${p.id} ${p.displayName} ${p.description}`.toLowerCase().includes(normalized)),
@@ -139,22 +194,88 @@ export function CapabilitiesPanel() {
     };
   }, [capabilities, mcpServers, profiles, query]);
 
+  const showDeferredSplit = Boolean(
+    capabilities?.toolSearchEnabled || toolCounts.deferred > 0,
+  );
+
   return (
     <div className="h-full overflow-y-auto">
-      <div className="sticky top-0 z-10 border-b border-line/70 bg-sidebar/95 p-4 backdrop-blur">
+      <div className="sticky top-0 z-10 border-b border-line/70 bg-sidebar/95 px-4 py-3 backdrop-blur">
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
-            <h3 className="text-xs font-semibold text-ink">已注册能力</h3>
-            <p className="mt-1 text-[11px] text-faint">查看工具约束、技能正文、输出合同与 MCP 连接状态</p>
+            <h3 className="text-xs font-semibold text-ink">
+              {subTab === 'catalog' ? '已注册能力' : '多协议兼容网关'}
+            </h3>
+            <p className="mt-0.5 text-[11px] text-faint">
+              {subTab === 'catalog'
+                ? '查看常驻/延迟工具约束、技能正文、输出合同与 MCP 状态'
+                : '一键复制接入示例并直连测试 OpenAI / Anthropic / Gemini / AG-UI / AI SDK'}
+            </p>
           </div>
           <IconButton label="刷新能力目录" onClick={() => void load()} disabled={loading}>
             <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} />
           </IconButton>
         </div>
-        <div className="relative mt-3">
-          <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="过滤 Tools / Skills / 合同 / MCP…" aria-label="过滤能力" className="h-9 w-full rounded-xl border border-line bg-surface pl-9 pr-3 text-xs text-ink outline-none placeholder:text-faint focus:border-accent/40 focus:ring-2 focus:ring-accent/10" />
+
+        <div
+          className="mt-2.5 grid grid-cols-2 gap-1 rounded-xl border border-line/70 bg-subtle/80 p-1"
+          role="tablist"
+          aria-label="能力子视图"
+        >
+          <button
+            ref={(el) => { subTabRefs.current.catalog = el; }}
+            id={`${subTabIdPrefix}-tab-catalog`}
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'catalog'}
+            aria-controls={subTab === 'catalog' ? `${subTabIdPrefix}-panel-catalog` : undefined}
+            tabIndex={subTab === 'catalog' ? 0 : -1}
+            onClick={() => setSubTab('catalog')}
+            onKeyDown={handleSubTabKeyDown}
+            className={cn(
+              'flex h-7 items-center justify-center gap-1.5 rounded-lg text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+              subTab === 'catalog' ? 'bg-surface text-accent shadow-sm' : 'text-muted hover:text-ink',
+            )}
+          >
+            <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>工具与能力</span>
+            {capabilities && (
+              <span className="rounded bg-subtle px-1 font-mono text-[9px] tabular-nums text-faint">
+                {toolCounts.total}
+              </span>
+            )}
+          </button>
+          <button
+            ref={(el) => { subTabRefs.current.protocols = el; }}
+            id={`${subTabIdPrefix}-tab-protocols`}
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'protocols'}
+            aria-controls={subTab === 'protocols' ? `${subTabIdPrefix}-panel-protocols` : undefined}
+            tabIndex={subTab === 'protocols' ? 0 : -1}
+            onClick={() => setSubTab('protocols')}
+            onKeyDown={handleSubTabKeyDown}
+            className={cn(
+              'flex h-7 items-center justify-center gap-1.5 rounded-lg text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+              subTab === 'protocols' ? 'bg-surface text-accent shadow-sm' : 'text-muted hover:text-ink',
+            )}
+          >
+            <Waypoints className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>协议网关</span>
+            {protocols.length > 0 && (
+              <span className="rounded bg-subtle px-1 font-mono text-[9px] tabular-nums text-faint">
+                {protocols.length}
+              </span>
+            )}
+          </button>
         </div>
+
+        {subTab === 'catalog' && (
+          <div className="relative mt-2.5">
+            <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="过滤 Tools / 标签 / Skills / 合同 / MCP…" aria-label="过滤能力" className="h-9 w-full rounded-xl border border-line bg-surface pl-9 pr-3 text-xs text-ink outline-none placeholder:text-faint focus:border-accent/40 focus:ring-2 focus:ring-accent/10" />
+          </div>
+        )}
       </div>
 
       {loading && !capabilities ? (
@@ -164,24 +285,63 @@ export function CapabilitiesPanel() {
           <p className="font-medium text-danger">能力目录加载失败</p><p className="mt-1 break-words">{error}</p>
           <Button variant="secondary" size="sm" className="mt-3" onClick={() => void load()}>重试</Button>
         </div>
+      ) : subTab === 'protocols' ? (
+        <div
+          id={`${subTabIdPrefix}-panel-protocols`}
+          role="tabpanel"
+          aria-labelledby={`${subTabIdPrefix}-tab-protocols`}
+        >
+          <ProtocolPlayground protocols={protocols} />
+        </div>
       ) : filtered && (
-        <div className="space-y-6 p-4">
+        <div
+          id={`${subTabIdPrefix}-panel-catalog`}
+          role="tabpanel"
+          aria-labelledby={`${subTabIdPrefix}-tab-catalog`}
+          className="space-y-6 p-4"
+        >
           <CapabilitySection title="Tools" count={filtered.tools.length} icon={Wrench}>
-            {filtered.tools.map((tool) => (
-              <button key={tool.name} type="button" onClick={() => setSelectedTool(tool)} className="group w-full rounded-xl border border-line/80 bg-surface/70 p-3 text-left transition-all hover:border-accent/25 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs font-semibold text-ink group-hover:text-accent">{tool.name}</span>
-                  <Blocks className="h-3.5 w-3.5 text-faint" />
+            {showDeferredSplit && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/15 bg-accent/[0.04] px-3 py-2"
+                title="延迟工具在首轮不注入模型上下文，仅当模型调用 tool_search 命中后才按需解锁"
+              >
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-accent">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {capabilities?.toolSearchEnabled ? 'Tool Search 已启用' : '包含延迟工具'}
+                </span>
+                <span className="font-mono text-[10px] tabular-nums text-muted">
+                  {toolCounts.eager} 常驻 · {toolCounts.deferred} 延迟
+                </span>
+              </div>
+            )}
+
+            {showDeferredSplit && filtered.deferredTools.length > 0 ? (
+              <div className="space-y-3">
+                {filtered.eagerTools.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="px-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-faint">
+                      常驻工具 · Eager ({filtered.eagerTools.length})
+                    </p>
+                    {filtered.eagerTools.map((tool) => (
+                      <ToolCapabilityCard key={tool.name} tool={tool} onSelect={setSelectedTool} />
+                    ))}
+                  </div>
+                )}
+                <div className="space-y-2">
+                  <p className="px-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-cyan">
+                    按需延迟工具 · Deferred ({filtered.deferredTools.length})
+                  </p>
+                  {filtered.deferredTools.map((tool) => (
+                    <ToolCapabilityCard key={tool.name} tool={tool} onSelect={setSelectedTool} />
+                  ))}
                 </div>
-                <p className="mt-1.5 line-clamp-2 text-[11px] leading-5 text-muted">{tool.description || '暂无描述'}</p>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {tool.readOnly && <CapabilityBadge icon={Eye} label="只读" />}
-                  {tool.concurrencySafe && <CapabilityBadge icon={Layers} label="并行" />}
-                  {tool.requiresApproval && <CapabilityBadge icon={ShieldCheck} label="审批" warning />}
-                  {!tool.readOnly && !tool.concurrencySafe && !tool.requiresApproval && <span className="text-[10px] text-faint">标准执行</span>}
-                </div>
-              </button>
-            ))}
+              </div>
+            ) : (
+              filtered.tools.map((tool) => (
+                <ToolCapabilityCard key={tool.name} tool={tool} onSelect={setSelectedTool} />
+              ))
+            )}
             {!filtered.tools.length && <EmptyCapability text="没有匹配的 Tools" />}
           </CapabilitySection>
 
@@ -362,9 +522,15 @@ export function CapabilitiesPanel() {
         {selectedTool && (
           <div>
             <div className="mb-4 flex flex-wrap gap-2">
+              {selectedTool.deferred && <CapabilityBadge icon={Clock3} label="延迟按需加载 (Deferred)" tone="cyan" />}
               {selectedTool.readOnly && <CapabilityBadge icon={Eye} label="只读工具" />}
               {selectedTool.concurrencySafe && <CapabilityBadge icon={Layers} label="并发安全" />}
               {selectedTool.requiresApproval && <CapabilityBadge icon={ShieldCheck} label="需要审批" warning />}
+              {Array.isArray(selectedTool.tags) && selectedTool.tags.map((tag) => (
+                <span key={tag} className="rounded-md bg-subtle px-2 py-0.5 font-mono text-[10px] text-faint">
+                  #{tag}
+                </span>
+              ))}
             </div>
             <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-faint">Input JSON Schema</h3>
             <pre className="max-h-[55dvh] overflow-auto rounded-xl border border-line bg-subtle p-4 font-mono text-[11px] leading-5 text-muted">{prettyValue(selectedTool.inputSchema) || '未提供 Schema'}</pre>
@@ -384,6 +550,56 @@ export function CapabilitiesPanel() {
   );
 }
 
+/** Compact tool capability card highlighting deferred status and searchable tags alongside safety flags. */
+function ToolCapabilityCard({ tool, onSelect }: { tool: ToolCapability; onSelect: (tool: ToolCapability) => void }) {
+  const tags = Array.isArray(tool.tags) ? tool.tags.filter((tag) => typeof tag === 'string' && tag.trim()) : [];
+  const hasSafetyFlags = tool.readOnly || tool.concurrencySafe || tool.requiresApproval;
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(tool)}
+      className={cn(
+        'group w-full rounded-xl border p-3 text-left transition-all hover:border-accent/25 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+        tool.deferred ? 'border-line/70 bg-surface/55' : 'border-line/80 bg-surface/70',
+      )}
+    >
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 flex-1 truncate font-mono text-xs font-semibold text-ink group-hover:text-accent">
+          {tool.name}
+        </span>
+        {tool.deferred ? (
+          <span
+            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-cyan/10 px-1.5 py-0.5 text-[9px] font-medium text-cyan ring-1 ring-inset ring-cyan/20"
+            title="首轮不占用上下文，需经 tool_search 命中后按需加载"
+          >
+            <Clock3 className="h-2.5 w-2.5" aria-hidden="true" />
+            Deferred
+          </span>
+        ) : (
+          <Blocks className="h-3.5 w-3.5 text-faint" aria-hidden="true" />
+        )}
+      </div>
+      <p className="mt-1.5 line-clamp-2 text-[11px] leading-5 text-muted">{tool.description || '暂无描述'}</p>
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        {tool.readOnly && <CapabilityBadge icon={Eye} label="只读" />}
+        {tool.concurrencySafe && <CapabilityBadge icon={Layers} label="并行" />}
+        {tool.requiresApproval && <CapabilityBadge icon={ShieldCheck} label="审批" warning />}
+        {!hasSafetyFlags && <span className="text-[10px] text-faint">标准执行</span>}
+      </div>
+      {tags.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1">
+          {tags.map((tag) => (
+            <span key={tag} className="rounded-md bg-subtle px-1.5 py-0.5 font-mono text-[9px] text-faint">
+              #{tag}
+            </span>
+          ))}
+        </div>
+      )}
+    </button>
+  );
+}
+
 function CapabilitySection({ title, count, icon: Icon, children }: { title: string; count: number; icon: typeof Wrench; children: ReactNode }) {
   return (
     <section>
@@ -397,8 +613,32 @@ function CapabilitySection({ title, count, icon: Icon, children }: { title: stri
   );
 }
 
-function CapabilityBadge({ icon: Icon, label, warning }: { icon: typeof Eye; label: string; warning?: boolean }) {
-  return <span className={cn('inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] font-medium', warning ? 'bg-warning/10 text-warning ring-1 ring-inset ring-warning/25' : 'bg-subtle text-muted')}><Icon className="h-3 w-3" />{label}</span>;
+function CapabilityBadge({
+  icon: Icon,
+  label,
+  warning,
+  tone,
+}: {
+  icon: typeof Eye;
+  label: string;
+  warning?: boolean;
+  tone?: 'cyan';
+}) {
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] font-medium',
+        warning
+          ? 'bg-warning/10 text-warning ring-1 ring-inset ring-warning/25'
+          : tone === 'cyan'
+            ? 'bg-cyan/10 text-cyan ring-1 ring-inset ring-cyan/20'
+            : 'bg-subtle text-muted',
+      )}
+    >
+      <Icon className="h-3 w-3" />
+      {label}
+    </span>
+  );
 }
 
 function EmptyCapability({ text }: { text: string }) {

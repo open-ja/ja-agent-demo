@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 
 import io.github.kongweiguang.ja.agent.context.CompactionOutcome;
 import io.github.kongweiguang.ja.agent.context.CompactionRequest;
+import io.github.kongweiguang.ja.agent.delivery.DefaultWireEventTranslator;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.execution.intent.OutcomeDisposition;
@@ -32,6 +33,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.agent.tool.search.ToolSearchOptions;
 import io.github.kongweiguang.ja.agent.store.memory.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.tool.internal.ReflectiveToolRegistrar;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
@@ -121,6 +123,10 @@ class DemoRuntimeManagerTest {
                     .isEqualTo(DemoOutputContracts.ORDER_ANALYSIS_ID);
             assertThat(profiles.get(1).allowedTools())
                     .containsExactlyInAnyOrder("query_order", "check_inventory", "calculate");
+            assertThat(harness.manager().compatProfile()).isPresent();
+            assertThat(harness.manager().compatProfile().orElseThrow().allowedTools())
+                    .contains("lookup_invoice", "inspect_service_health", "query_support_ticket", "get_sla_policy")
+                    .doesNotContain("refund_order", "ask_user", "browser_capture_context", "wait_subtasks");
         }
     }
 
@@ -1709,7 +1715,7 @@ class DemoRuntimeManagerTest {
                     new DemoCredentialResolver(demoProperties, new MockEnvironment());
             InMemoryLiveEventChannel liveChannel = new InMemoryLiveEventChannel();
             EventDelivery delivery = new EventDelivery(
-                    store, liveChannel, new AgentEventWireCodec(new JacksonJsonCodec()));
+                    store, liveChannel, new DefaultWireEventTranslator(new AgentEventWireCodec(new JacksonJsonCodec())));
             AuditMiddleware auditMiddleware = new AuditMiddleware(new SimpleMeterRegistry());
             transport = new OkHttpTransport();
             mcpExtension = new McpExtension(List.of());
@@ -1741,7 +1747,8 @@ class DemoRuntimeManagerTest {
                     auditMiddleware,
                     emptyProvider(),
                     emptyProvider(),
-                    null);
+                    null,
+                    ToolSearchOptions.disabled());
         }
 
         static Harness create(AgentStore store, ModelProvider provider, List<AgentTool> tools) {

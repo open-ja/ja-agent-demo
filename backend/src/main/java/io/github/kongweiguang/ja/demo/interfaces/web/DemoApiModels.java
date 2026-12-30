@@ -149,23 +149,39 @@ public final class DemoApiModels {
             int unknownOutcomeRuns) {
     }
 
-    /** Tool, skill, MCP, output-contract, and active model capability directory. */
+    /** Tool, skill, MCP, output-contract, model, and protocol capability directory. */
     public record CapabilitiesResponse(
             List<ToolCapability> tools,
             List<SkillCapability> skills,
             List<McpCapabilityView> mcpServers,
             List<OutputContractView> outputContracts,
-            ModelCapabilitiesView modelCapabilities) {
+            ModelCapabilitiesView modelCapabilities,
+            boolean toolSearchEnabled,
+            List<ProtocolCapabilityView> protocols) {
     }
 
-    /** Safe tool metadata and generated JSON Schema. */
+    /** Safe tool metadata, deferred discovery flags, tags, and generated JSON Schema. */
     public record ToolCapability(
             String name,
             String description,
             boolean readOnly,
             boolean concurrencySafe,
             boolean requiresApproval,
+            boolean deferred,
+            List<String> tags,
             Object inputSchema) {
+    }
+
+    /** External wire-protocol adapter capability descriptor for the Protocol Gateway drawer. */
+    public record ProtocolCapabilityView(
+            String id,
+            String name,
+            boolean streaming,
+            boolean nonStreaming,
+            String endpoint,
+            String contentType,
+            Map<String, String> headers,
+            String description) {
     }
 
     /** Skill directory entry without lazily loaded body. */

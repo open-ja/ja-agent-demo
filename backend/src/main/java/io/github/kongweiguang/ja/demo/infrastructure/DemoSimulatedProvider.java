@@ -68,6 +68,12 @@ public final class DemoSimulatedProvider implements ModelProvider {
     private static final int TEXT_CHUNK_CODE_POINTS = 32;
     private static final String RISK_REVIEWER_PROFILE_ID = "risk-reviewer";
     private static final Pattern ORDER_ID_PATTERN = Pattern.compile("ORD-[A-Za-z0-9-]+");
+    private static final Pattern INVOICE_ID_PATTERN =
+            Pattern.compile("INV-[A-Za-z0-9-]+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TICKET_ID_PATTERN =
+            Pattern.compile("TKT-[A-Za-z0-9-]+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SLA_TIER_PATTERN =
+            Pattern.compile("\\b(ENTERPRISE|GOLD|STANDARD)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern VERDICT_DIRECTIVE =
             Pattern.compile("(?im)^\\s*VERDICT\\s*:\\s*(PASS|REVIEW_REQUIRED|REJECT)\\b");
     private static final ModelCapabilities FULL_CAPABILITIES = new ModelCapabilities(
@@ -208,7 +214,124 @@ public final class DemoSimulatedProvider implements ModelProvider {
             case LARGE_OUTPUT -> emitLargeOutput(accumulator, stream, request, script, cancellation);
             case PAUSE_DEMO -> emitPauseDemo(accumulator, stream, request, script, cancellation);
             case GUARDRAIL_DEMO -> emitGuardrailDemo(accumulator, stream, request, script, cancellation);
+            case TOOL_SEARCH_DEMO -> emitToolSearchDemo(accumulator, stream, request, script, cancellation);
         }
+    }
+
+    /**
+     * Exercises deferred tool discovery in demo mode: first calls {@code tool_search} to unlock one
+     * or more matching deferred tools ({@code lookup_invoice}, {@code inspect_service_health},
+     * {@code query_support_ticket}, or {@code get_sla_policy}) using user-supplied invoice/ticket/
+     * tier tokens when present, then invokes the newly unlocked tools on the next turn and
+     * summarizes only the executed tool outputs.
+     */
+    private void emitToolSearchDemo(
+            AssistantMessageAccumulator accumulator,
+            DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
+            CompletionRequest request,
+            RequestScript script,
+            CancellationToken cancellation) {
+        String rawPrompt = script.latestUserText() == null ? "" : script.latestUserText();
+        String prompt = rawPrompt.toLowerCase(Locale.ROOT);
+        String invoiceId = extractPatternToken(INVOICE_ID_PATTERN, rawPrompt, "INV-2026-8801");
+        String ticketId = extractPatternToken(TICKET_ID_PATTERN, rawPrompt, "TKT-2026-4092");
+        String slaTier = extractPatternToken(SLA_TIER_PATTERN, rawPrompt, "ENTERPRISE");
+
+        List<DeferredToolTarget> targets = new ArrayList<>();
+        List<String> queryTerms = new ArrayList<>();
+        if (prompt.contains("lookup_invoice")
+                || prompt.contains("发票")
+                || prompt.contains("invoice")
+                || INVOICE_ID_PATTERN.matcher(rawPrompt).find()) {
+            targets.add(new DeferredToolTarget(
+                    "lookup_invoice",
+                    JsonObject.builder().put("invoiceId", invoiceId).build()));
+            queryTerms.add("invoice billing finance");
+        }
+        if (prompt.contains("inspect_service_health") || prompt.contains("服务健康")) {
+            String serviceName = prompt.contains("order-api")
+                    ? "order-api"
+                    : prompt.contains("inventory-sync")
+                            ? "inventory-sync"
+                            : "payment-gateway";
+            targets.add(new DeferredToolTarget(
+                    "inspect_service_health",
+                    JsonObject.builder().put("serviceName", serviceName).build()));
+            queryTerms.add("service health monitoring");
+        }
+        if (prompt.contains("query_support_ticket")
+                || prompt.contains("工单")
+                || TICKET_ID_PATTERN.matcher(rawPrompt).find()) {
+            targets.add(new DeferredToolTarget(
+                    "query_support_ticket",
+                    JsonObject.builder().put("ticketId", ticketId).build()));
+            queryTerms.add("support ticket crm");
+        }
+        if (prompt.contains("get_sla_policy") || prompt.contains("sla")) {
+            targets.add(new DeferredToolTarget(
+                    "get_sla_policy",
+                    JsonObject.builder().put("tier", slaTier).build()));
+            queryTerms.add("sla policy compliance");
+        }
+        if (targets.isEmpty()) {
+            targets.add(new DeferredToolTarget(
+                    "lookup_invoice",
+                    JsonObject.builder().put("invoiceId", invoiceId).build()));
+            queryTerms.add("invoice billing finance");
+        }
+
+        boolean needsUnlock = targets.stream().anyMatch(target -> !hasTool(request, target.toolName()));
+        if (hasTool(request, "tool_search")
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "tool_search") == null
+                && needsUnlock) {
+            emitThinking(accumulator,
+                    "目标能力属于延迟工具，首轮未注入上下文。先调用 tool_search 按需检索并动态解锁对应工具。",
+                    cancellation);
+            emitToolCall(accumulator, script, "tool_search",
+                    JsonObject.builder()
+                            .put("query", String.join(" ", queryTerms))
+                            .put("limit", 4)
+                            .build(),
+                    cancellation);
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+
+        List<DeferredToolTarget> pendingCalls = targets.stream()
+                .filter(target -> hasTool(request, target.toolName())
+                        && DemoStructuredPayloads.lastCurrentToolResult(request, target.toolName()) == null)
+                .toList();
+        if (!pendingCalls.isEmpty()) {
+            String names = pendingCalls.stream()
+                    .map(DeferredToolTarget::toolName)
+                    .reduce((left, right) -> left + ", " + right)
+                    .orElse("");
+            emitThinking(accumulator,
+                    "已通过 tool_search 动态解锁延迟工具 " + names + "，现在执行真实只读查询。",
+                    cancellation);
+            for (DeferredToolTarget target : pendingCalls) {
+                emitToolCall(accumulator, script, target.toolName(), target.arguments(), cancellation);
+            }
+            complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
+            return;
+        }
+        emitFinalReport(accumulator, stream, request, script, DemoScenario.TOOL_SEARCH_DEMO, cancellation);
+    }
+
+    /** Extracts a normalized uppercase token matching {@code pattern} from prompt text, or falls back. */
+    private static String extractPatternToken(Pattern pattern, String prompt, String fallback) {
+        if (prompt == null || prompt.isBlank()) {
+            return fallback;
+        }
+        Matcher matcher = pattern.matcher(prompt);
+        if (matcher.find()) {
+            return matcher.group().toUpperCase(Locale.ROOT);
+        }
+        return fallback;
+    }
+
+    /** Target deferred tool name and request-derived arguments for {@link #emitToolSearchDemo}. */
+    private record DeferredToolTarget(String toolName, JsonObject arguments) {
     }
 
     /** Calls the client-executed {@code browser_capture_context} tool, then summarizes its result. */
@@ -504,7 +627,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
         emitFinalReport(accumulator, stream, request, script, DemoScenario.ORDER_REFUND_FLAGSHIP, cancellation);
     }
 
-    /** Emits one approval-gated refund request, then summarizes the real approval result. */
+    /** Emits one approval-gated refund request when authorized, then summarizes the real approval result. */
     private void emitApprovalSingle(
             AssistantMessageAccumulator accumulator,
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
@@ -512,7 +635,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
             RequestScript script,
             DemoScenario scenario,
             CancellationToken cancellation) {
-        if (DemoStructuredPayloads.lastCurrentToolResult(request, "refund_order") == null) {
+        if (hasTool(request, "refund_order")
+                && DemoStructuredPayloads.lastCurrentToolResult(request, "refund_order") == null) {
             emitThinking(accumulator,
                     "用户请求一笔退款审批。我会调用需要人工批准的 refund_order；在真实审批通过前工具不会执行，"
                             + "账本也不会产生记录。",
@@ -525,24 +649,31 @@ public final class DemoSimulatedProvider implements ModelProvider {
         emitFinalReport(accumulator, stream, request, script, scenario, cancellation);
     }
 
-    /** Emits three parallel calls in one batch, then summarizes every real result in order. */
+    /** Emits three parallel calls in one batch when authorized, then summarizes every real result in order. */
     private void emitApprovalBatch(
             AssistantMessageAccumulator accumulator,
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
             CompletionRequest request,
             RequestScript script,
             CancellationToken cancellation) {
-        if (DemoStructuredPayloads.currentToolResults(request).isEmpty()) {
+        boolean canCheckInventory = hasTool(request, "check_inventory");
+        boolean canRefund = hasTool(request, "refund_order");
+        if (DemoStructuredPayloads.currentToolResults(request).isEmpty()
+                && (canCheckInventory || canRefund)) {
             emitThinking(accumulator,
-                    "用户要求批量处理两笔退款。我会在同一批并行发起库存查询与两笔需要审批的退款；"
+                    "用户要求批量处理两笔退款。我会在同一批并行发起当前角色授权的库存查询与退款审批；"
                             + "框架会冻结完整调用批次，并在真实审批决定后按原始顺序返回结果。",
                     cancellation);
-            emitToolCall(accumulator, script, "check_inventory",
-                    JsonObject.builder().put("orderId", "ORD-1024").build(), cancellation);
-            emitToolCall(accumulator, script, "refund_order",
-                    refundArgs("ORD-1024", "128.00", "商品运输破损"), cancellation);
-            emitToolCall(accumulator, script, "refund_order",
-                    refundArgs("ORD-1025", "68.00", "重复下单"), cancellation);
+            if (canCheckInventory) {
+                emitToolCall(accumulator, script, "check_inventory",
+                        JsonObject.builder().put("orderId", "ORD-1024").build(), cancellation);
+            }
+            if (canRefund) {
+                emitToolCall(accumulator, script, "refund_order",
+                        refundArgs("ORD-1024", "128.00", "商品运输破损"), cancellation);
+                emitToolCall(accumulator, script, "refund_order",
+                        refundArgs("ORD-1025", "68.00", "重复下单"), cancellation);
+            }
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
         }
@@ -780,6 +911,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             case LARGE_OUTPUT -> "已收到大日志的卸载预览引用（含 outputId），正在总结关键信息并引导分页查看。" + steering;
             case PAUSE_DEMO -> "暂停与恢复演示的所有安全边界阶段已完成，正在汇总结果。" + steering;
             case GUARDRAIL_DEMO -> "护栏脱敏演示输出已生成，等待框架输出护栏执行真实脱敏检查。" + steering;
+            case TOOL_SEARCH_DEMO -> "延迟工具已按需通过 tool_search 检索解锁并执行完成，正在汇总查询结果。" + steering;
         };
     }
 
@@ -879,7 +1011,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 || stored == DemoScenario.EXTERNAL_TOOL
                 || stored == DemoScenario.LARGE_OUTPUT
                 || stored == DemoScenario.PAUSE_DEMO
-                || stored == DemoScenario.GUARDRAIL_DEMO) {
+                || stored == DemoScenario.GUARDRAIL_DEMO
+                || stored == DemoScenario.TOOL_SEARCH_DEMO) {
             return stored;
         }
         if (structured) {

@@ -3,6 +3,7 @@ package io.github.kongweiguang.ja.demo.infrastructure;
 
 import io.github.kongweiguang.ja.demo.application.DemoProperties;
 import io.github.kongweiguang.ja.demo.interfaces.web.RequestCorrelationFilter;
+import io.github.kongweiguang.ja.protocol.aisdk.AiSdkProtocolAdapter;
 import java.util.List;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
@@ -22,7 +23,7 @@ public class WebConfiguration implements WebMvcConfigurer {
         this.properties = properties;
     }
 
-    /** Allows the two Vite origins and SSE reconciliation headers only for the versioned API. */
+    /** Allows the two Vite origins and SSE/protocol reconciliation headers only for the versioned API. */
     @Override
     public void addCorsMappings(CorsRegistry registry) {
         List<String> origins = properties.getAllowedOrigins().stream()
@@ -40,8 +41,16 @@ public class WebConfiguration implements WebMvcConfigurer {
                         "Accept",
                         "Last-Event-ID",
                         "Cache-Control",
+                        "X-Ja-Session-Id",
+                        "Authorization",
+                        "x-api-key",
+                        "x-goog-api-key",
+                        "anthropic-version",
                         RequestCorrelationFilter.HEADER)
-                .exposedHeaders(RequestCorrelationFilter.HEADER, "X-Ja-Stream-Epoch")
+                .exposedHeaders(
+                        RequestCorrelationFilter.HEADER,
+                        "X-Ja-Stream-Epoch",
+                        AiSdkProtocolAdapter.STREAM_PROTOCOL_HEADER)
                 .allowCredentials(false)
                 .maxAge(3_600);
     }

@@ -5,9 +5,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.github.kongweiguang.ja.agent.delivery.DefaultWireEventTranslator;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
+import io.github.kongweiguang.ja.agent.tool.search.ToolSearchOptions;
 import io.github.kongweiguang.ja.agent.store.memory.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
@@ -291,7 +293,7 @@ class LlmConnectionTesterTest {
             InMemoryAgentStore store = new InMemoryAgentStore();
             InMemoryLiveEventChannel liveChannel = new InMemoryLiveEventChannel();
             EventDelivery delivery = new EventDelivery(
-                    store, liveChannel, new AgentEventWireCodec(new JacksonJsonCodec()));
+                    store, liveChannel, new DefaultWireEventTranslator(new AgentEventWireCodec(new JacksonJsonCodec())));
             DemoRefundLedger ledger = new DemoRefundLedger();
             DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
             AuditMiddleware auditMiddleware = new AuditMiddleware(new SimpleMeterRegistry());
@@ -324,7 +326,8 @@ class LlmConnectionTesterTest {
                     auditMiddleware,
                     emptyProvider(),
                     emptyProvider(),
-                    null);
+                    null,
+                    ToolSearchOptions.disabled());
             tester = new LlmConnectionTester(manager, demoProperties);
         }
 

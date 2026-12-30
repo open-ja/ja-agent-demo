@@ -783,6 +783,19 @@ export interface ToolCapability {
   concurrencySafe: boolean;
   requiresApproval: boolean;
   inputSchema: unknown;
+  deferred?: boolean;
+  tags?: string[];
+}
+
+export interface ProtocolAdapterInfo {
+  id: string;
+  name: string;
+  streaming: boolean;
+  nonStreaming: boolean;
+  endpoint: string;
+  contentType: string;
+  headers?: Record<string, string>;
+  description: string;
 }
 
 export interface SkillCapability {
@@ -809,6 +822,8 @@ export interface Capabilities {
   mcpServers: McpServerCapability[];
   outputContracts?: OutputContract[];
   modelCapabilities?: ModelCapabilities;
+  toolSearchEnabled?: boolean;
+  protocols?: ProtocolAdapterInfo[];
 }
 
 export interface SkillDetail {

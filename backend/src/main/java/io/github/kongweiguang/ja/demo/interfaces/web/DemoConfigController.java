@@ -13,9 +13,12 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigTestRes
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigUpdateRequest;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ConfigValidateResponse;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.SkillDetailResponse;
+import io.github.kongweiguang.ja.protocol.ProtocolAdapterRegistry;
 import io.github.kongweiguang.ja.skills.SkillDocument;
 import jakarta.validation.Valid;
 import java.util.Locale;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -34,11 +37,19 @@ import org.springframework.web.bind.annotation.RestController;
 public class DemoConfigController {
     private final DemoRuntimeManager manager;
     private final LlmConnectionTester connectionTester;
+    private final ProtocolAdapterRegistry protocolRegistry;
 
-    /** Creates the controller around the runtime coordinator and connection probe. */
-    public DemoConfigController(DemoRuntimeManager manager, LlmConnectionTester connectionTester) {
+    /** Creates the controller around the runtime coordinator, connection probe, and protocol registry. */
+    @Autowired
+    public DemoConfigController(
+            DemoRuntimeManager manager,
+            LlmConnectionTester connectionTester,
+            ObjectProvider<ProtocolAdapterRegistry> protocolRegistryProvider) {
         this.manager = manager;
         this.connectionTester = connectionTester;
+        this.protocolRegistry = protocolRegistryProvider == null
+                ? null
+                : protocolRegistryProvider.getIfAvailable();
     }
 
     /** Returns redacted runtime settings and active model capabilities from one atomic snapshot. */
@@ -108,14 +119,16 @@ public class DemoConfigController {
                 result.ok(), result.latencyMs(), result.model(), result.reply(), result.error());
     }
 
-    /** Returns the current tool, skill, MCP, output-contract, and model capability directory. */
+    /** Returns the current tool, skill, MCP, output-contract, model, and protocol capability directory. */
     @GetMapping("/capabilities")
     public CapabilitiesResponse capabilities() {
         return DemoViewMapper.capabilities(
                 manager.tools(),
                 manager.skillCatalog().descriptors(),
                 manager.mcpServerSnapshots(),
-                manager.currentModelCapabilities());
+                manager.currentModelCapabilities(),
+                manager.toolSearchEnabled(),
+                protocolRegistry);
     }
 
     /** Loads one complete skill document on demand. */

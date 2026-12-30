@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#快速启动本机-magpie-零配置)
 
-`ja-agent-demo` 是 **[OpenJa](https://github.com/open-ja)** 社区下 `io.github.kongweiguang:ja-*`（`0.3.5`）的独立参考应用：后端使用 Java 21、Spring Boot 3.5 与真实 [Ja Agent Runtime](https://github.com/open-ja/ja)（[官方文档](https://open-ja.github.io/ja-docs/)），引入短坐标模块 `ja-spring-boot-starter`、`ja-store-jdbc`、`ja-store-local`、`ja-skills`、`ja-mcp`、`ja-observability` 与 `ja-testkit`，前端使用 Vite。兼容协议 API 包括 OpenAI Completions / Responses、Anthropic Messages、DeepSeek（OpenAI-compatible）和 Google Gemini。
+`ja-agent-demo` 是 **[OpenJa](https://github.com/open-ja)** 社区下 `io.github.kongweiguang:ja-*`（`0.3.5`）的独立参考应用：后端使用 Java 21、Spring Boot 3.5 与真实 [Ja Agent Runtime](https://github.com/open-ja/ja)（[官方文档](https://open-ja.github.io/ja-docs/)），引入短坐标模块 `ja-spring-boot-starter`、`ja-store-jdbc`、`ja-store-local`、`ja-skills`、`ja-mcp`、`ja-protocol`、`ja-observability` 与 `ja-testkit`（以及 `livekit-agents-java` 实时语音扩展），前端使用 React 19 + Vite。兼容协议 API 包括 OpenAI Completions / Responses、Anthropic Messages、DeepSeek（OpenAI-compatible）和 Google Gemini，并内置 5 套 `/api/v1/compat/*` 多协议转接端点、延迟工具搜索（`tool_search` + BM25）、`ProtocolPlayground` 在线演练面板与独立 LiveKit 实时语音模式。
 
 - Maven 后端：`backend/`，独立 Maven 工程，根包 `io.github.kongweiguang.ja.demo`
 - 前端：`frontend/`，独立前端工程；后端不修改该目录
@@ -109,9 +109,21 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
   - `GET /sessions/{sid}/runs/{rid}/suspension`、`POST /sessions/{sid}/runs/{rid}/suspension/items/{iid}`
   - `GET/POST /sessions/{sid}/runs/{rid}/children`、`POST /sessions/{sid}/runs/{rid}/children/wait`、`POST /sessions/{sid}/runs/{rid}/children/{cid}/cancel`
   - `GET /sessions/{sid}/runs/{rid}/outcomes`、`POST /sessions/{sid}/runs/{rid}/outcomes/{intentId}`
+- 多协议转接网关（`ja-protocol` + `ProtocolSseBridge`，独立 `:compat` 会话分区，前端内置 **`ProtocolPlayground`** 一键演练与代码片段复制）：
+  - `POST /api/v1/compat/openai/chat/completions`（OpenAI Chat Completions，支持 `stream: true/false`）
+  - `POST /api/v1/compat/anthropic/messages`（Anthropic Messages，支持具名 SSE 流式与同步 JSON）
+  - `POST /api/v1/compat/gemini/generate`（Google Gemini，默认同步 JSON，`?alt=sse` 流式）
+  - `POST /api/v1/compat/agui/run`（AG-UI 1.0 事件流）
+  - `POST /api/v1/compat/aisdk/chat`（Vercel AI SDK UI Message Stream v1，默认流式携带 `x-vercel-ai-ui-message-stream: v1`，支持 `?stream=false`）
+- LiveKit 实时语音模式（完全隔离于文本会话）：
+  - `GET /api/v1/voice/status`（LiveKit / Speech 管线脱敏就绪探测）
+  - `POST /api/v1/voice/sessions`、`GET /api/v1/voice/sessions/{voiceSessionId}`、`DELETE /api/v1/voice/sessions/{voiceSessionId}`
+  - `POST /api/v1/voice/sessions/{voiceSessionId}/interrupt`（即时打断播报并取消在途 Ja Run）
+  - `POST /api/v1/voice/sessions/{voiceSessionId}/say`（支持 `chat` 与 `echo` 文本注入）
 
 ### Ja 0.3.5 关键语义与对齐说明
 
+- **延迟工具搜索（Deferred Tool Search）与多协议网关**：默认开启 `ja.agent.tool-search.enabled=true`（内置 `tool_search` + 纯 JDK 字段加权 BM25），常驻工具与延迟工具分离加载以保护 Prompt Cache 前缀；前端 Capabilities Inspector 展示 Deferred 分组徽章，`ToolCallCard` 专项渲染 `tool_search` 命中芯片，并内置 **`ProtocolPlayground`** 支持 5 套协议（OpenAI / Anthropic / Gemini / AG-UI 1.0 / Vercel AI SDK v1）在线试跑与片段复制。
 - **短坐标与 12 表零 BLOB 存储**：后端依赖已切换为 `io.github.kongweiguang:ja-*` `0.3.5` 短坐标与统一 `ja.storage.*` 配置；`ja-store-jdbc` 安装 12 张表（含 `ja_run_command`，零 DB BLOB，标量 `estimated_cost_currency`/`estimated_cost_amount` + `idx_ja_run_cost`），附件与卸载工具输出由 `ja-store-local`（单层 64 字符 SHA-256 分区目录）管理。
 - **持久控制命令、`PAUSED` 与 `EXTERNAL_CALL`**：`STEER`、`FOLLOW_UP`、`PAUSE` 与 `RESUME` 均经 `ja_run_command` 持久化；支持安全边界暂停/恢复（`RunState.PAUSED`）以及客户端执行的外部工具委派（`SuspensionKind.EXTERNAL_CALL` / `browser_capture_context`）。
 - **内置内容守卫与大输出卸载**：默认启用 `PromptInjectionGuardrail`（`BLOCK`）、`PiiRedactionGuardrail` 与工具输出卸载（`OffloadingToolOutputProjector` + `read_tool_output`）。
@@ -124,8 +136,14 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 
 ## 内置工具与 Skills
 
-- 只读且并发安全：`system_time`、`server_metrics`、`calculate`、`knowledge_search`
-- 非只读、串行：`batch_diagnostic_job`，约 2.5 秒，每 500ms 通过 `ToolUpdateSink` 推送进度并响应取消
+- 常驻只读且并发安全：`system_time`、`server_metrics`、`calculate`、`knowledge_search`
+- 常驻非只读、串行：`batch_diagnostic_job`，约 2.5 秒，每 500ms 通过 `ToolUpdateSink` 推送进度并响应取消
+- 客户端外部工具（`ToolExecutionTarget.EXTERNAL` / `SuspensionKind.EXTERNAL_CALL`）：`browser_capture_context`（挂起并由前端浏览器上下文回填）
+- 延迟工具（`DemoDeferredTools`，标记 `@JaTool(deferred = true)`，开启 `ja.agent.tool-search.enabled=true` 后由 `tool_search` + BM25 按需检索加载）：
+  - `lookup_invoice`（tags: `billing`, `finance`）
+  - `inspect_service_health`（tags: `ops`, `health`, `monitoring`）
+  - `query_support_ticket`（tags: `support`, `crm`）
+  - `get_sla_policy`（tags: `policy`, `compliance`）
 - Skills：`incident-triage`、`java-backend-review`，正文通过 `GET /api/v1/skills/{name}` 按需读取
 
 计算器是限定四则运算、括号和十进制数字的递归下降解析器，不使用脚本引擎。`AuditMiddleware` 通过 Micrometer 记录 Model/Tool 耗时与 Token 计数，指标 tag 不使用 Run ID，避免无界基数。
@@ -174,10 +192,11 @@ java -jar backend/target/ja-agent-demo-backend.jar `
 ## 后端分层
 
 ```text
-domain       Ja 的 Session / Run / Tool / Middleware 领域接口与不可变值对象
-application  RuntimeConfig、RuntimeManager、CredentialResolver、ConnectionTester
-infrastructure DemoSimulatedProvider、@JaTool 工具、AuditMiddleware、JDBC/Skills/MCP 装配
-interfaces   REST DTO、Controller、RequestCorrelationFilter、RFC 7807 ExceptionHandler
+domain         Ja 的 Session / Run / Tool / Middleware 领域接口与不可变值对象
+application    RuntimeConfig、RuntimeManager、CredentialResolver、ConnectionTester
+infrastructure DemoSimulatedProvider、@JaTool 常驻与延迟工具（DemoDeferredTools）、AuditMiddleware、JDBC/Skills/MCP 装配
+interfaces     REST DTO、核心与 /api/v1/compat/* 多协议 Controller、RequestCorrelationFilter、RFC 7807 ExceptionHandler
+voice          独立 LiveKit 实时语音层（DemoVoiceV1Controller、VoiceSessionManager、JaVoiceLlmBridge、VoiceRoomGateway、SpokenTextSanitizer）
 ```
 
 所有人工维护的 Java 文件保留 SPDX Apache-2.0 标识和 `@author kongweiguang`。

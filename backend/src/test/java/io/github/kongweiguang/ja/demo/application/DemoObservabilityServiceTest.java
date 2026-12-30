@@ -7,9 +7,11 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.github.kongweiguang.ja.agent.delivery.DefaultWireEventTranslator;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.store.memory.InMemoryAgentStore;
+import io.github.kongweiguang.ja.agent.tool.search.ToolSearchOptions;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.model.Usage;
 import io.github.kongweiguang.ja.ai.spi.HttpTransport;
@@ -260,7 +262,7 @@ class DemoObservabilityServiceTest {
             InMemoryAgentStore store = new InMemoryAgentStore();
             InMemoryLiveEventChannel liveChannel = new InMemoryLiveEventChannel();
             EventDelivery delivery = new EventDelivery(
-                    store, liveChannel, new AgentEventWireCodec(new JacksonJsonCodec()));
+                    store, liveChannel, new DefaultWireEventTranslator(new AgentEventWireCodec(new JacksonJsonCodec())));
             DemoRefundLedger ledger = new DemoRefundLedger();
             DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
             AuditMiddleware auditMiddleware = new AuditMiddleware(registry, latencyRecorder);
@@ -293,7 +295,8 @@ class DemoObservabilityServiceTest {
                     auditMiddleware,
                     emptyProvider(),
                     emptyProvider(),
-                    null);
+                    null,
+                    ToolSearchOptions.disabled());
         }
 
         private DemoRuntimeManager manager() {

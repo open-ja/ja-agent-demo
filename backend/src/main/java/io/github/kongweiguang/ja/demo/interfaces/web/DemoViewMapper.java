@@ -82,6 +82,14 @@ import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.MessageView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ModelCapabilitiesView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.OutputContractView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ProfileSummaryView;
+import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.ProtocolCapabilityView;
+import io.github.kongweiguang.ja.protocol.ProtocolAdapter;
+import io.github.kongweiguang.ja.protocol.ProtocolAdapterRegistry;
+import io.github.kongweiguang.ja.protocol.agui.AgUiProtocolAdapter;
+import io.github.kongweiguang.ja.protocol.aisdk.AiSdkProtocolAdapter;
+import io.github.kongweiguang.ja.protocol.anthropic.AnthropicMessagesProtocolAdapter;
+import io.github.kongweiguang.ja.protocol.gemini.GeminiProtocolAdapter;
+import io.github.kongweiguang.ja.protocol.openai.OpenAiChatProtocolAdapter;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RunBudgetView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RunSnapshotView;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.RuntimeDiagnosticsView;
@@ -185,18 +193,103 @@ final class DemoViewMapper {
                 config.overflowRecoveryEnabled());
     }
 
-    /** Maps tools, skills, MCP snapshots, output contracts, and active model capabilities. */
+    /** Maps the complete capabilities snapshot including deferred tool search and protocol adapters. */
     static CapabilitiesResponse capabilities(
             List<AgentTool> tools,
             List<SkillDescriptor> skills,
             List<DemoRuntimeManager.McpServerSnapshot> mcpServers,
-            ModelCapabilities modelCapabilities) {
+            ModelCapabilities modelCapabilities,
+            boolean toolSearchEnabled,
+            ProtocolAdapterRegistry protocolRegistry) {
         return new CapabilitiesResponse(
                 tools.stream().map(DemoViewMapper::tool).toList(),
                 skills.stream().map(DemoViewMapper::skill).toList(),
                 mcpServers.stream().map(DemoViewMapper::mcp).toList(),
                 outputContracts(DemoOutputContracts.all()),
-                modelCapabilities(modelCapabilities));
+                modelCapabilities(modelCapabilities),
+                toolSearchEnabled,
+                protocolCapabilities(protocolRegistry));
+    }
+
+    /**
+     * Builds the ordered list of protocol-gateway adapters matching the frozen Studio contract.
+     *
+     * <p>When a {@link ProtocolAdapterRegistry} is supplied, {@code streaming} content types and
+     * {@code nonStreaming} flags are cross-checked against registered adapter instances.
+     */
+    static List<ProtocolCapabilityView> protocolCapabilities(ProtocolAdapterRegistry registry) {
+        Map<String, String> aiSdkHeaders = new LinkedHashMap<>();
+        aiSdkHeaders.put(
+                AiSdkProtocolAdapter.STREAM_PROTOCOL_HEADER,
+                AiSdkProtocolAdapter.STREAM_PROTOCOL_VERSION);
+        aiSdkHeaders.put("Cache-Control", "no-cache");
+        List<ProtocolCapabilityView> entries = new ArrayList<>(5);
+        entries.add(protocolEntry(
+                registry,
+                OpenAiChatProtocolAdapter.PROTOCOL_ID,
+                "OpenAI Chat Completions",
+                true,
+                "/api/v1/compat/openai/chat/completions",
+                Map.of(),
+                "OpenAI /v1/chat/completions compatible SSE & JSON"));
+        entries.add(protocolEntry(
+                registry,
+                AnthropicMessagesProtocolAdapter.PROTOCOL_ID,
+                "Anthropic Messages",
+                true,
+                "/api/v1/compat/anthropic/messages",
+                Map.of(),
+                "Anthropic Messages API named-event SSE & JSON"));
+        entries.add(protocolEntry(
+                registry,
+                GeminiProtocolAdapter.PROTOCOL_ID,
+                "Google Gemini",
+                true,
+                "/api/v1/compat/gemini/generate",
+                Map.of(),
+                "Gemini generateContent / streamGenerateContent?alt=sse"));
+        entries.add(protocolEntry(
+                registry,
+                AgUiProtocolAdapter.PROTOCOL_ID,
+                "AG-UI 1.0",
+                false,
+                "/api/v1/compat/agui/run",
+                Map.of(),
+                "AG-UI 1.0 agent-user interaction event stream"));
+        entries.add(protocolEntry(
+                registry,
+                AiSdkProtocolAdapter.PROTOCOL_ID,
+                "Vercel AI SDK v1",
+                true,
+                "/api/v1/compat/aisdk/chat",
+                java.util.Collections.unmodifiableMap(aiSdkHeaders),
+                "Vercel AI SDK v5+/v6 useChat UI message stream"));
+        return List.copyOf(entries);
+    }
+
+    /** Creates one protocol capability entry backed by the registered adapter metadata when present. */
+    private static ProtocolCapabilityView protocolEntry(
+            ProtocolAdapterRegistry registry,
+            String id,
+            String displayName,
+            boolean defaultNonStreaming,
+            String endpoint,
+            Map<String, String> headers,
+            String description) {
+        ProtocolAdapter adapter = registry == null ? null : registry.find(id).orElse(null);
+        boolean nonStreaming = adapter != null ? adapter.supportsNonStreaming() : defaultNonStreaming;
+        String contentType = adapter != null
+                ? adapter.contentType(true)
+                : "text/event-stream; charset=utf-8";
+        return new ProtocolCapabilityView(
+                id,
+                displayName,
+                true,
+                nonStreaming,
+                endpoint,
+                contentType,
+                headers,
+                description);
     }
 
     /** Maps one MCP server snapshot and catalog version. */
@@ -1067,14 +1160,17 @@ final class DemoViewMapper {
                 false, 0L, null, null, entry.createdAt());
     }
 
-    /** Maps one tool definition and execution flags. */
+    /** Maps one tool definition, execution flags, deferred discovery state, and sorted tags. */
     private static ToolCapability tool(AgentTool tool) {
+        List<String> sortedTags = tool.flags().tags().stream().sorted().toList();
         return new ToolCapability(
                 tool.definition().name(),
                 tool.definition().description(),
                 tool.flags().readOnly(),
                 tool.flags().concurrencySafe(),
                 tool.flags().requiresApproval(),
+                tool.flags().deferred(),
+                sortedTags,
                 JsonViews.toJava(tool.definition().parameters()));
     }
 

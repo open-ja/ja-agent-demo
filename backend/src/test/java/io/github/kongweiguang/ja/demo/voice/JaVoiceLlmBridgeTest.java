@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.github.kongweiguang.ja.agent.delivery.DefaultWireEventTranslator;
 import io.github.kongweiguang.ja.agent.delivery.EventDelivery;
 import io.github.kongweiguang.ja.agent.delivery.InMemoryLiveEventChannel;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
@@ -21,6 +22,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolCallContext;
 import io.github.kongweiguang.ja.agent.tool.ToolFlags;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
+import io.github.kongweiguang.ja.agent.tool.search.ToolSearchOptions;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.ai.json.JsonObject;
@@ -754,7 +756,7 @@ class JaVoiceLlmBridgeTest {
             InMemoryAgentStore store = new InMemoryAgentStore();
             InMemoryLiveEventChannel channel = new InMemoryLiveEventChannel();
             EventDelivery delivery = new EventDelivery(
-                    store, channel, new AgentEventWireCodec(new JacksonJsonCodec()));
+                    store, channel, new DefaultWireEventTranslator(new AgentEventWireCodec(new JacksonJsonCodec())));
             DemoProperties demoProperties = new DemoProperties();
             demoProperties.setMode(RuntimeConfig.DEMO_MODE);
             demoProperties.setReadLocalPiAuth(false);
@@ -792,7 +794,8 @@ class JaVoiceLlmBridgeTest {
                     new AuditMiddleware(new SimpleMeterRegistry()),
                     providerOf(List.of()),
                     providerOf(List.of()),
-                    null);
+                    null,
+                    ToolSearchOptions.disabled());
             return new RuntimeHarness(manager, delivery, mcp);
         }
 

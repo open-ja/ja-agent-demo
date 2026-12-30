@@ -47,7 +47,45 @@ final class DemoReportRenderer {
             case LARGE_OUTPUT -> largeOutputReport(request, guidance);
             case PAUSE_DEMO -> pauseDemoReport(request, guidance);
             case GUARDRAIL_DEMO -> generalReport(request, latestUserText, guidance);
+            case TOOL_SEARCH_DEMO -> toolSearchDemoReport(request, guidance);
         };
+    }
+
+    /**
+     * Summarizes the {@code tool_search} discovery call and only the deferred tools that actually
+     * executed in the current turn, avoiding bogus {@code (no result returned)} sections.
+     */
+    private static String toolSearchDemoReport(CompletionRequest request, String guidance) {
+        StringBuilder report = new StringBuilder()
+                .append("## 延迟工具按需检索与执行结果\n\n");
+        int sectionIndex = 1;
+        ToolResultMessage searchResult =
+                DemoStructuredPayloads.lastCurrentToolResult(request, "tool_search");
+        if (searchResult != null) {
+            report.append("### ").append(sectionIndex++)
+                    .append(". `tool_search` 动态发现结果\n\n```text\n")
+                    .append(fenceSafe(toolResultText(searchResult), 800))
+                    .append("\n```\n\n");
+        }
+        String[] deferredNames = {
+                "lookup_invoice", "inspect_service_health", "query_support_ticket", "get_sla_policy"
+        };
+        boolean anyDeferred = false;
+        for (String name : deferredNames) {
+            ToolResultMessage result = DemoStructuredPayloads.lastCurrentToolResult(request, name);
+            if (result != null) {
+                anyDeferred = true;
+                report.append("### ").append(sectionIndex++)
+                        .append(". 动态解锁工具 `").append(name).append("` 执行结果\n\n```json\n")
+                        .append(fenceSafe(toolResultText(result), 1_200))
+                        .append("\n```\n\n");
+            }
+        }
+        if (searchResult == null && !anyDeferred) {
+            report.append("当前运行未触发延迟工具检索或执行。\n");
+        }
+        appendGuidance(report, guidance);
+        return report.toString();
     }
 
     /** Summarizes the real client-returned browser context from {@code browser_capture_context}. */

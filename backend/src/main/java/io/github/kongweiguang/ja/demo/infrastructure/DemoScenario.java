@@ -24,7 +24,8 @@ enum DemoScenario {
     EXTERNAL_TOOL,
     LARGE_OUTPUT,
     PAUSE_DEMO,
-    GUARDRAIL_DEMO;
+    GUARDRAIL_DEMO,
+    TOOL_SEARCH_DEMO;
 
     /** Selects the first matching high-value demo scenario without external services. */
     static DemoScenario detect(String text) {
@@ -40,6 +41,12 @@ enum DemoScenario {
         }
         if (containsAny(value, "脱敏", "pii", "手机号", "身份证", "guardrail demo")) {
             return GUARDRAIL_DEMO;
+        }
+        if (containsAny(value,
+                "tool_search", "延迟工具", "发票", "invoice", "查发票", "账单发票", "lookup_invoice",
+                "inspect_service_health", "服务健康巡检", "服务健康", "query_support_ticket", "客户工单",
+                "get_sla_policy", "sla 政策", "sla政策")) {
+            return TOOL_SEARCH_DEMO;
         }
         if (containsAny(value, "批量处理", "两笔退款", "批量退款", "batch refund")) {
             return APPROVAL_BATCH;
