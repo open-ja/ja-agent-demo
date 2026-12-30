@@ -39,7 +39,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Plain {@link Llm} bridge connecting a LiveKit {@code AgentSession} directly to a real Ja 0.3.5
+ * Plain {@link Llm} bridge connecting a LiveKit {@code AgentSession} directly to a real Ja 0.3.6
  * {@code AgentSession} / {@code AgentRun}.
  *
  * <p><strong>Key design invariants:</strong>
