@@ -28,7 +28,7 @@ import io.github.kongweiguang.ja.observability.ObservabilityMiddleware;
 import io.github.kongweiguang.ja.observability.micrometer.MicrometerAgentMetrics;
 import io.github.kongweiguang.ja.skills.SkillCatalog;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.spring.properties.JaProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Timer;

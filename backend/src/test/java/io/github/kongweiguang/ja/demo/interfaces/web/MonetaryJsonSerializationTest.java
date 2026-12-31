@@ -19,9 +19,7 @@ import io.github.kongweiguang.ja.agent.session.SessionKey;
 import io.github.kongweiguang.ja.agent.store.StoredRun;
 import io.github.kongweiguang.ja.agent.subrun.SubRunPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
-import io.github.kongweiguang.ja.ai.json.JsonArray;
-import io.github.kongweiguang.ja.ai.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.PromptCachePolicy;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
@@ -85,11 +83,11 @@ class MonetaryJsonSerializationTest {
     /** Verifies {@link DemoViewMapper#structuredOutput(StoredRun)} converts nested decimals to strings. */
     @Test
     void viewMapperStructuredOutputFromStoredRunSerializesBigDecimalAsString() throws Exception {
-        JsonObject terminalJson = JsonObject.builder()
+        Map<String, Object> terminalJson = JsonMaps.builder()
                 .put("orderId", "ORD-1")
-                .put("amount", JsonNumber.of(new BigDecimal(HIGH_PRECISION)))
-                .put("nested", JsonObject.builder()
-                        .put("deep", JsonNumber.of(new BigDecimal("0.10")))
+                .put("amount", new BigDecimal(HIGH_PRECISION))
+                .put("nested", JsonMaps.builder()
+                        .put("deep", new BigDecimal("0.10"))
                         .build())
                 .build();
         StructuredOutputView view = DemoViewMapper.structuredOutput(storedRun(terminalJson));
@@ -108,20 +106,20 @@ class MonetaryJsonSerializationTest {
     /** Verifies persisted tool-call arguments project high-precision decimals as strings. */
     @Test
     void viewMapperPersistedToolCallArgumentsSerializeBigDecimalAsString() throws Exception {
-        JsonObject arguments = JsonObject.builder()
+        Map<String, Object> arguments = JsonMaps.builder()
                 .put("orderId", "ORD-1")
-                .put("amount", JsonNumber.of(new BigDecimal(HIGH_PRECISION)))
+                .put("amount", new BigDecimal(HIGH_PRECISION))
                 .put("reason", "test")
                 .build();
-        JsonObject toolCallBlock = JsonObject.builder()
+        Map<String, Object> toolCallBlock = JsonMaps.builder()
                 .put("type", "tool-call")
                 .put("id", "call-1")
                 .put("name", "refund_order")
                 .put("arguments", arguments)
                 .build();
-        JsonObject payload = JsonObject.builder()
+        Map<String, Object> payload = JsonMaps.builder()
                 .put("type", "assistant")
-                .put("content", JsonArray.of(toolCallBlock))
+                .put("content", List.of(toolCallBlock))
                 .build();
         SessionEntry entry = new SessionEntry(
                 "entry-1",
@@ -157,7 +155,7 @@ class MonetaryJsonSerializationTest {
         assertThat(MAPPER.readTree(largeJson).get("amount").asText()).isEqualTo("10000000000");
     }
 
-    private static StoredRun storedRun(JsonObject terminalJson) {
+    private static StoredRun storedRun(Map<String, Object> terminalJson) {
         Instant now = Instant.parse("2026-12-22T08:00:00Z");
         SessionKey sessionKey = SessionKey.of("session-1");
         RunProfileSnapshot profile = RunProfileSnapshot.fromProfile(

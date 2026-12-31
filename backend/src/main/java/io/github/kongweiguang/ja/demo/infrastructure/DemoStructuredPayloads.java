@@ -1,14 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.kongweiguang.ja.demo.infrastructure;
 
-import io.github.kongweiguang.ja.ai.json.JsonArray;
-import io.github.kongweiguang.ja.ai.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
-import io.github.kongweiguang.ja.ai.json.JsonNull;
-import io.github.kongweiguang.ja.ai.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
-import io.github.kongweiguang.ja.ai.json.JsonString;
-import io.github.kongweiguang.ja.ai.json.JsonValue;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
@@ -113,11 +107,12 @@ final class DemoStructuredPayloads {
                     String fileName = attachment instanceof DocumentContent document
                             ? document.fileName()
                             : null;
+                    long bytes = attachment.isInline() ? decodedBytes(attachment.base64Data()) : 0L;
                     result.add(new ReceivedAttachment(
                             attachment.modality(),
                             attachment.mimeType(),
                             fileName,
-                            decodedBytes(attachment.base64Data())));
+                            bytes));
                 }
             }
         }
@@ -201,59 +196,59 @@ final class DemoStructuredPayloads {
     }
 
     /** Builds an intentionally invalid candidate missing a required schema field. */
-    static JsonObject invalidPayload(CompletionRequest request) {
+    static Map<String, Object> invalidPayload(CompletionRequest request) {
         String contractId = contractId(request);
         if (INCIDENT_REPORT_ID.equals(contractId)) {
-            return JsonObject.builder()
+            return JsonMaps.builder()
                     .put("title", "订单服务间歇性超时事件分析")
                     .put("severity", "high")
-                    .put("findings", strings(
+                    .put("findings", List.of(
                             "支付回调延迟升高",
                             "连接池等待队列增长"))
                     .build();
         }
         if (CODE_REVIEW_ID.equals(contractId)) {
-            return JsonObject.builder()
-                    .put("issues", strings(
+            return JsonMaps.builder()
+                    .put("issues", List.of(
                             "支付回调处理缺少幂等校验",
                             "异常重试未设置上限"))
-                    .put("improvements", strings(
+                    .put("improvements", List.of(
                             "以订单号作为幂等键去重",
                             "增加有限重试与告警"))
                     .build();
         }
         if (ORDER_ANALYSIS_ID.equals(contractId)) {
-            return JsonObject.builder()
+            return JsonMaps.builder()
                     .put("orderId", "ORD-20261221-1024")
                     .put("status", "PENDING_REVIEW")
-                    .put("amount", JsonNumber.of(new BigDecimal("128.00")))
+                    .put("amount", new BigDecimal("128.00"))
                     .build();
         }
-        JsonObject schema = contractSchema(request);
+        Map<String, Object> schema = contractSchema(request);
         return withoutFirstRequired(schemaPlaceholder(schema), schema);
     }
 
     /** Builds a complete schema-valid payload for the requested contract. */
-    static JsonObject validPayload(CompletionRequest request) {
+    static Map<String, Object> validPayload(CompletionRequest request) {
         String contractId = contractId(request);
         if (INCIDENT_REPORT_ID.equals(contractId)) {
-            return JsonObject.builder()
+            return JsonMaps.builder()
                     .put("title", "线上订单服务事件分析报告")
                     .put("severity", "high")
-                    .put("findings", strings(
+                    .put("findings", List.of(
                             "结构化输出首次候选缺少必需字段，框架已触发有限纠正",
                             "真实工具与附件内容已通过框架边界完成校验"))
-                    .put("suggestions", strings(
+                    .put("suggestions", List.of(
                             "保留纠正诊断并补齐合同要求的全部字段",
                             "在发布前复验结构化合同与工具审批闭环"))
                     .build();
         }
         if (CODE_REVIEW_ID.equals(contractId)) {
-            return JsonObject.builder()
-                    .put("issues", strings(
+            return JsonMaps.builder()
+                    .put("issues", List.of(
                             "支付回调处理缺少幂等校验",
                             "异常重试未设置上限"))
-                    .put("improvements", strings(
+                    .put("improvements", List.of(
                             "以订单号作为幂等键去重",
                             "增加有限重试与告警"))
                     .put("conclusion", "存在中风险问题，建议修复后合并")
@@ -269,7 +264,7 @@ final class DemoStructuredPayloads {
      * Builds a schema-valid {@code OrderAnalysis} payload explicitly recording why {@code
      * refund_order} was blocked before approval or execution.
      */
-    static JsonObject blockedOrderAnalysisPayload(
+    static Map<String, Object> blockedOrderAnalysisPayload(
             CompletionRequest request, String status, String blockReason, String refundMethod) {
         ToolResultMessage inventory = lastCurrentToolResult(request, "check_inventory");
         ToolResultMessage order = lastCurrentToolResult(request, "query_order");
@@ -282,11 +277,11 @@ final class DemoStructuredPayloads {
             risks.add("退款方式：" + refundMethod);
         }
         appendInventoryRisks(inventory, risks);
-        return JsonObject.builder()
+        return JsonMaps.builder()
                 .put("orderId", orderId)
                 .put("status", status)
-                .put("amount", JsonNumber.of(amount))
-                .put("risks", strings(risks))
+                .put("amount", amount)
+                .put("risks", List.copyOf(risks))
                 .build();
     }
 
@@ -297,7 +292,7 @@ final class DemoStructuredPayloads {
      * summarizes every refund call individually so batch scenarios preserve exact amounts and mixed
      * approval outcomes.
      */
-    private static JsonObject orderAnalysisPayload(CompletionRequest request) {
+    private static Map<String, Object> orderAnalysisPayload(CompletionRequest request) {
         List<ToolResultMessage> refunds = currentToolResultsByName(request, "refund_order");
         ToolResultMessage inventory = lastCurrentToolResult(request, "check_inventory");
         ToolResultMessage order = lastCurrentToolResult(request, "query_order");
@@ -317,7 +312,7 @@ final class DemoStructuredPayloads {
             risks.add("尚未收到退款审批执行结果，需人工复核订单与凭证");
         } else if (refunds.size() == 1) {
             ToolResultMessage refund = refunds.getFirst();
-            JsonObject callArgs = findToolCallArguments(request, refund.toolCallId());
+            Map<String, Object> callArgs = findToolCallArguments(request, refund.toolCallId());
             orderId = resolveRefundOrderId(refund, callArgs, inventory, prompt, "ORD-20261221-1024");
             BigDecimal parsedAmount = resolveRefundAmount(refund, callArgs);
             amount = parsedAmount != null ? parsedAmount : BigDecimal.ZERO;
@@ -334,7 +329,7 @@ final class DemoStructuredPayloads {
             int approvedCount = 0;
             int failedCount = 0;
             for (ToolResultMessage refund : refunds) {
-                JsonObject callArgs = findToolCallArguments(request, refund.toolCallId());
+                Map<String, Object> callArgs = findToolCallArguments(request, refund.toolCallId());
                 String itemOrderId = resolveRefundOrderId(refund, callArgs, null, null, "UNKNOWN");
                 orderIds.add(itemOrderId);
                 BigDecimal itemAmount = resolveRefundAmount(refund, callArgs);
@@ -372,11 +367,11 @@ final class DemoStructuredPayloads {
         if (risks.isEmpty()) {
             risks.add("未发现额外风险");
         }
-        return JsonObject.builder()
+        return JsonMaps.builder()
                 .put("orderId", orderId)
                 .put("status", status)
-                .put("amount", JsonNumber.of(amount))
-                .put("risks", strings(risks))
+                .put("amount", amount)
+                .put("risks", List.copyOf(risks))
                 .build();
     }
 
@@ -395,7 +390,7 @@ final class DemoStructuredPayloads {
     /** Resolves an order identifier from refund result JSON, original call args, inventory, or prompt. */
     private static String resolveRefundOrderId(
             ToolResultMessage refund,
-            JsonObject callArgs,
+            Map<String, Object> callArgs,
             ToolResultMessage inventory,
             String prompt,
             String fallback) {
@@ -405,7 +400,7 @@ final class DemoStructuredPayloads {
                 return fromResult;
             }
         }
-        String fromArgs = callArgs == null ? null : callArgs.getString("orderId");
+        String fromArgs = callArgs == null ? null : JsonMaps.getString(callArgs, "orderId");
         if (fromArgs != null && !fromArgs.isBlank()) {
             return fromArgs;
         }
@@ -413,7 +408,7 @@ final class DemoStructuredPayloads {
     }
 
     /** Resolves the exact positive refund amount from result JSON first, then original call args. */
-    private static BigDecimal resolveRefundAmount(ToolResultMessage refund, JsonObject callArgs) {
+    private static BigDecimal resolveRefundAmount(ToolResultMessage refund, Map<String, Object> callArgs) {
         BigDecimal fromResult = parseExactAmount(refund);
         if (fromResult != null) {
             return fromResult;
@@ -425,7 +420,7 @@ final class DemoStructuredPayloads {
     }
 
     /** Finds the originating {@link ToolCall} arguments matching {@code toolCallId}, if present. */
-    private static JsonObject findToolCallArguments(CompletionRequest request, String toolCallId) {
+    private static Map<String, Object> findToolCallArguments(CompletionRequest request, String toolCallId) {
         if (toolCallId == null || toolCallId.isBlank()) {
             return null;
         }
@@ -479,7 +474,7 @@ final class DemoStructuredPayloads {
     }
 
     /** Resolves the contract schema from responseFormat or synthetic tool when present. */
-    private static JsonObject contractSchema(CompletionRequest request) {
+    private static Map<String, Object> contractSchema(CompletionRequest request) {
         if (request.responseFormat() != null) {
             return request.responseFormat().schema();
         }
@@ -509,11 +504,11 @@ final class DemoStructuredPayloads {
     }
 
     /** Matches one of the built-in contracts by its unique required property shape. */
-    private static String contractBySchema(JsonObject schema) {
+    private static String contractBySchema(Map<String, Object> schema) {
         if (schema == null) {
             return null;
         }
-        JsonObject properties = schema.getObject("properties");
+        Map<String, Object> properties = JsonMaps.getObject(schema, "properties");
         if (properties == null) {
             return null;
         }
@@ -536,15 +531,15 @@ final class DemoStructuredPayloads {
             String prompt,
             String fallback) {
         if (refund != null) {
-            JsonObject parsed = parseObject(toolText(refund));
-            if (parsed != null && parsed.getString("orderId") != null) {
-                return parsed.getString("orderId");
+            Map<String, Object> parsed = parseObject(toolText(refund));
+            if (parsed != null && JsonMaps.getString(parsed, "orderId") != null) {
+                return JsonMaps.getString(parsed, "orderId");
             }
         }
         if (inventory != null) {
-            JsonObject parsed = parseObject(toolText(inventory));
-            if (parsed != null && parsed.getString("orderId") != null) {
-                return parsed.getString("orderId");
+            Map<String, Object> parsed = parseObject(toolText(inventory));
+            if (parsed != null && JsonMaps.getString(parsed, "orderId") != null) {
+                return JsonMaps.getString(parsed, "orderId");
             }
         }
         String combined = (refund == null ? "" : toolText(refund))
@@ -574,7 +569,7 @@ final class DemoStructuredPayloads {
             return null;
         }
         String text = toolText(refund);
-        JsonObject parsed = parseObject(text);
+        Map<String, Object> parsed = parseObject(text);
         if (parsed != null) {
             BigDecimal fromField = parseAmountValue(parsed.get("amount"));
             if (fromField != null) {
@@ -588,13 +583,14 @@ final class DemoStructuredPayloads {
         return null;
     }
 
-    /** Parses a positive exact {@link BigDecimal} from either {@link JsonNumber} or {@link JsonString}. */
-    private static BigDecimal parseAmountValue(JsonValue value) {
-        if (value instanceof JsonNumber number && number.value().signum() > 0) {
-            return number.value();
+    /** Parses a positive exact {@link BigDecimal} from either a {@link Number} or {@link String}. */
+    private static BigDecimal parseAmountValue(Object value) {
+        if (value instanceof Number number) {
+            BigDecimal decimal = JsonMaps.toBigDecimal(number);
+            return decimal.signum() > 0 ? decimal : null;
         }
-        if (value instanceof JsonString string) {
-            return parsePositiveDecimal(string.value());
+        if (value instanceof String string) {
+            return parsePositiveDecimal(string);
         }
         return null;
     }
@@ -614,19 +610,19 @@ final class DemoStructuredPayloads {
 
     /** Reads one string field from a JSON tool-result text without throwing on errors. */
     private static String jsonString(String text, String field) {
-        JsonObject parsed = parseObject(text);
+        Map<String, Object> parsed = parseObject(text);
         if (parsed == null) {
             return null;
         }
         try {
-            return parsed.getString(field);
+            return JsonMaps.getString(parsed, field);
         } catch (RuntimeException error) {
             return null;
         }
     }
 
     /** Parses a tool result JSON object when the result is structured confirmation text. */
-    private static JsonObject parseObject(String text) {
+    private static Map<String, Object> parseObject(String text) {
         if (text == null || text.isBlank() || !text.stripLeading().startsWith("{")) {
             return null;
         }
@@ -638,17 +634,19 @@ final class DemoStructuredPayloads {
     }
 
     /** Generates a valid placeholder object from an arbitrary closed JSON Schema. */
-    private static JsonObject schemaPlaceholder(JsonObject schema) {
+    private static Map<String, Object> schemaPlaceholder(Map<String, Object> schema) {
         if (schema == null) {
-            return JsonObject.empty();
+            return Map.of();
         }
-        JsonObject properties = schema.getObject("properties");
+        Map<String, Object> properties = JsonMaps.getObject(schema, "properties");
         if (properties == null) {
-            return JsonObject.empty();
+            return Map.of();
         }
-        JsonObject.Builder builder = JsonObject.builder();
-        for (Map.Entry<String, JsonValue> entry : properties.values().entrySet()) {
-            if (entry.getValue() instanceof JsonObject propertySchema) {
+        JsonMaps.Builder builder = JsonMaps.builder();
+        for (Map.Entry<String, Object> entry : properties.entrySet()) {
+            if (entry.getValue() instanceof Map<?, ?> rawSchema) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> propertySchema = (Map<String, Object>) rawSchema;
                 builder.put(entry.getKey(), placeholderFor(propertySchema));
             }
         }
@@ -656,68 +654,53 @@ final class DemoStructuredPayloads {
     }
 
     /** Produces one type-compatible placeholder value for a JSON Schema node. */
-    private static JsonValue placeholderFor(JsonObject schema) {
-        String type = schema.getString("type");
+    private static Object placeholderFor(Map<String, Object> schema) {
+        String type = JsonMaps.getString(schema, "type");
         if (type == null) {
-            return new JsonString("demo");
+            return "demo";
         }
         return switch (type) {
-            case "string" -> new JsonString("demo");
-            case "number" -> JsonNumber.of(BigDecimal.ONE);
-            case "integer" -> new JsonNumber(1L);
-            case "boolean" -> JsonBoolean.of(true);
-            case "null" -> JsonNull.INSTANCE;
+            case "string" -> "demo";
+            case "number" -> BigDecimal.ONE;
+            case "integer" -> 1L;
+            case "boolean" -> Boolean.TRUE;
+            case "null" -> null;
             case "array" -> {
-                JsonObject items = schema.getObject("items");
-                yield JsonArray.of(items == null ? new JsonString("demo") : placeholderFor(items));
+                Map<String, Object> items = JsonMaps.getObject(schema, "items");
+                List<Object> list = new ArrayList<>(1);
+                list.add(items == null ? "demo" : placeholderFor(items));
+                yield list;
             }
             case "object" -> schemaPlaceholder(schema);
-            default -> new JsonString("demo");
+            default -> "demo";
         };
     }
 
     /** Removes the first required field so schema validation reports a real missing-field violation. */
-    private static JsonObject withoutFirstRequired(JsonObject placeholder, JsonObject schema) {
+    private static Map<String, Object> withoutFirstRequired(
+            Map<String, Object> placeholder, Map<String, Object> schema) {
         String remove = null;
         if (schema != null) {
-            JsonArray required = schema.getArray("required");
+            List<Object> required = JsonMaps.getList(schema, "required");
             if (required != null
-                    && required.size() > 0
-                    && required.get(0) instanceof JsonString name) {
-                remove = name.value();
+                    && !required.isEmpty()
+                    && required.getFirst() instanceof String name) {
+                remove = name;
             }
         }
         if (remove == null) {
-            if (placeholder.fields().isEmpty()) {
+            if (placeholder.isEmpty()) {
                 return placeholder;
             }
-            remove = placeholder.fields().keySet().iterator().next();
+            remove = placeholder.keySet().iterator().next();
         }
-        JsonObject.Builder builder = JsonObject.builder();
-        for (Map.Entry<String, JsonValue> entry : placeholder.fields().entrySet()) {
+        JsonMaps.Builder builder = JsonMaps.builder();
+        for (Map.Entry<String, Object> entry : placeholder.entrySet()) {
             if (!entry.getKey().equals(remove)) {
                 builder.put(entry.getKey(), entry.getValue());
             }
         }
         return builder.build();
-    }
-
-    /** Builds a JSON string array from ordered text values. */
-    private static JsonArray strings(String... values) {
-        List<JsonValue> items = new ArrayList<>(values.length);
-        for (String value : values) {
-            items.add(new JsonString(value));
-        }
-        return JsonArray.of(items);
-    }
-
-    /** Builds a JSON string array from ordered text values. */
-    private static JsonArray strings(List<String> values) {
-        List<JsonValue> items = new ArrayList<>(values.size());
-        for (String value : values) {
-            items.add(new JsonString(value));
-        }
-        return JsonArray.of(items);
     }
 
     /** Returns visible text blocks concatenated in order. */

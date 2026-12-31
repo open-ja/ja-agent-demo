@@ -11,10 +11,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.ToolResult;
 import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.ai.error.JaException;
-import io.github.kongweiguang.ja.ai.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
-import io.github.kongweiguang.ja.ai.json.JsonString;
-import io.github.kongweiguang.ja.ai.json.JsonValue;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.TextContent;
 import io.github.kongweiguang.ja.ai.stream.CancellationToken;
 import io.github.kongweiguang.ja.demo.domain.tool.ArithmeticExpression;
@@ -76,9 +73,9 @@ public class DemoBackendTools {
                     "architecture runtime session store agent 1.0"),
             new KnowledgeEntry(
                     "ja-jdbc",
-                    "JDBC 10 表会话持久化",
-                    "JdbcAgentSchema.install 幂等安装全新 10 表 Schema，JdbcAgentStore 通过单事务 RunCommit 原子提交 Session/Run/Checkpoint/ToolIntent/Suspension/Journal。",
-                    "jdbc h2 postgresql persistence transaction branch checkpoint intent"),
+                    "JDBC 5 表 ACID WAL v2 会话持久化",
+                    "JdbcAgentSchema.install 幂等安装 5 表 WAL v2 Schema（ja_schema_meta、ja_session_index、ja_session_wal、ja_session_attachment、ja_tool_output），JdbcAgentStore 通过单事务原子提交状态。",
+                    "jdbc h2 postgresql persistence transaction branch checkpoint intent wal"),
             new KnowledgeEntry(
                     "ja-suspension",
                     "统一 Suspension 机制",
@@ -523,7 +520,7 @@ public class DemoBackendTools {
             updates.onUpdate(progress(jobName, percentage, phase));
         }
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-        JsonObject details = JsonObject.builder()
+        Map<String, Object> details = JsonMaps.builder()
                 .put("task", jobName)
                 .put("progress", 100)
                 .put("step", BATCH_STEPS)
@@ -574,7 +571,7 @@ public class DemoBackendTools {
                     message));
         }
         report.append("# End of diagnostic report\n");
-        JsonObject details = JsonObject.builder()
+        Map<String, Object> details = JsonMaps.builder()
                 .put("lineCount", totalLines)
                 .put("format", "structured-diagnostic-log")
                 .build();
@@ -708,16 +705,15 @@ public class DemoBackendTools {
      * Parses an exact CNY refund amount from a raw tool-argument JSON value without going through
      * floating-point representation.
      */
-    public static BigDecimal parseExactAmount(JsonValue value) {
+    public static BigDecimal parseExactAmount(Object value) {
         if (value == null) {
             return null;
         }
-        if (value instanceof JsonNumber number) {
-            return number.value();
+        if (value instanceof Number number) {
+            return JsonMaps.toBigDecimal(number);
         }
-        if (value instanceof JsonString string) {
-            String text = string.value();
-            if (text == null || text.isBlank()) {
+        if (value instanceof String text) {
+            if (text.isBlank()) {
                 return null;
             }
             try {
@@ -741,7 +737,7 @@ public class DemoBackendTools {
 
     /** Builds one immutable progressive result with machine-readable progress fields. */
     private static ToolResult progress(String task, int percentage, String status) {
-        JsonObject details = JsonObject.builder()
+        Map<String, Object> details = JsonMaps.builder()
                 .put("task", task)
                 .put("progress", percentage)
                 .put("step", percentage / (100 / BATCH_STEPS))

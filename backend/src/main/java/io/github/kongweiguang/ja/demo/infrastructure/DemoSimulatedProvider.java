@@ -3,13 +3,8 @@ package io.github.kongweiguang.ja.demo.infrastructure;
 
 import io.github.kongweiguang.ja.ai.error.JaException;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
-import io.github.kongweiguang.ja.ai.json.JsonArray;
-import io.github.kongweiguang.ja.ai.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
-import io.github.kongweiguang.ja.ai.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
-import io.github.kongweiguang.ja.ai.json.JsonString;
-import io.github.kongweiguang.ja.ai.json.JsonValue;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
@@ -38,6 +33,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -245,7 +241,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 || INVOICE_ID_PATTERN.matcher(rawPrompt).find()) {
             targets.add(new DeferredToolTarget(
                     "lookup_invoice",
-                    JsonObject.builder().put("invoiceId", invoiceId).build()));
+                    JsonMaps.of("invoiceId", invoiceId)));
             queryTerms.add("invoice billing finance");
         }
         if (prompt.contains("inspect_service_health") || prompt.contains("服务健康")) {
@@ -256,7 +252,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                             : "payment-gateway";
             targets.add(new DeferredToolTarget(
                     "inspect_service_health",
-                    JsonObject.builder().put("serviceName", serviceName).build()));
+                    JsonMaps.of("serviceName", serviceName)));
             queryTerms.add("service health monitoring");
         }
         if (prompt.contains("query_support_ticket")
@@ -264,19 +260,19 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 || TICKET_ID_PATTERN.matcher(rawPrompt).find()) {
             targets.add(new DeferredToolTarget(
                     "query_support_ticket",
-                    JsonObject.builder().put("ticketId", ticketId).build()));
+                    JsonMaps.of("ticketId", ticketId)));
             queryTerms.add("support ticket crm");
         }
         if (prompt.contains("get_sla_policy") || prompt.contains("sla")) {
             targets.add(new DeferredToolTarget(
                     "get_sla_policy",
-                    JsonObject.builder().put("tier", slaTier).build()));
+                    JsonMaps.of("tier", slaTier)));
             queryTerms.add("sla policy compliance");
         }
         if (targets.isEmpty()) {
             targets.add(new DeferredToolTarget(
                     "lookup_invoice",
-                    JsonObject.builder().put("invoiceId", invoiceId).build()));
+                    JsonMaps.of("invoiceId", invoiceId)));
             queryTerms.add("invoice billing finance");
         }
 
@@ -288,7 +284,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     "目标能力属于延迟工具，首轮未注入上下文。先调用 tool_search 按需检索并动态解锁对应工具。",
                     cancellation);
             emitToolCall(accumulator, script, "tool_search",
-                    JsonObject.builder()
+                    JsonMaps.builder()
                             .put("query", String.join(" ", queryTerms))
                             .put("limit", 4)
                             .build(),
@@ -331,7 +327,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
     }
 
     /** Target deferred tool name and request-derived arguments for {@link #emitToolSearchDemo}. */
-    private record DeferredToolTarget(String toolName, JsonObject arguments) {
+    private record DeferredToolTarget(String toolName, Map<String, Object> arguments) {
     }
 
     /** Calls the client-executed {@code browser_capture_context} tool, then summarizes its result. */
@@ -347,7 +343,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     "用户请求读取浏览器客户端上下文。我会调用外部工具 browser_capture_context；"
                             + "框架将通过 EXTERNAL_CALL 挂起等待前端回传真实上下文。",
                     cancellation);
-            JsonObject args = JsonObject.builder()
+            Map<String, Object> args = JsonMaps.builder()
                     .put("includeSelection", true)
                     .put("includeViewport", true)
                     .build();
@@ -371,7 +367,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     "用户请求大日志分析。我会调用 generate_large_report 生成约 120 行诊断日志，"
                             + "触发 OffloadingToolOutputProjector 自动卸载并生成可分页检索的 outputId。",
                     cancellation);
-            JsonObject args = JsonObject.builder().put("lines", 120).build();
+            Map<String, Object> args = JsonMaps.of("lines", 120);
             emitToolCall(accumulator, script, "generate_large_report", args, cancellation);
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
@@ -395,9 +391,9 @@ public final class DemoSimulatedProvider implements ModelProvider {
             emitThinking(accumulator, "暂停演示阶段 1/3：执行基线核对（" + step1Tool + "）。", cancellation);
             emitText(accumulator, "阶段 1/3：正在采集基线信息，此时可点击右上角暂停按钮。", cancellation);
             awaitPauseDemoDelay(cancellation, 2_200L);
-            JsonObject args = "query_order".equals(step1Tool)
-                    ? JsonObject.builder().put("orderId", "ORD-20261221-1024").build()
-                    : JsonObject.empty();
+            Map<String, Object> args = "query_order".equals(step1Tool)
+                    ? JsonMaps.of("orderId", "ORD-20261221-1024")
+                    : Map.of();
             emitToolCall(accumulator, script, step1Tool, args, cancellation);
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
@@ -408,9 +404,9 @@ public final class DemoSimulatedProvider implements ModelProvider {
             emitThinking(accumulator, "暂停演示阶段 2/3：执行状态核验（" + step2Tool + "）。", cancellation);
             emitText(accumulator, "阶段 2/3：正在核验状态指标，安全边界支持暂停与恢复。", cancellation);
             awaitPauseDemoDelay(cancellation, 2_200L);
-            JsonObject args = "check_inventory".equals(step2Tool)
-                    ? JsonObject.builder().put("orderId", "ORD-20261221-1024").build()
-                    : JsonObject.empty();
+            Map<String, Object> args = "check_inventory".equals(step2Tool)
+                    ? JsonMaps.of("orderId", "ORD-20261221-1024")
+                    : Map.of();
             emitToolCall(accumulator, script, step2Tool, args, cancellation);
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
@@ -421,7 +417,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             emitText(accumulator, "阶段 3/3：正在计算综合诊断评分。", cancellation);
             awaitPauseDemoDelay(cancellation, 2_000L);
             emitToolCall(accumulator, script, "calculate",
-                    JsonObject.builder().put("expression", "(42 + 58) / 2").build(), cancellation);
+                    JsonMaps.of("expression", "(42 + 58) / 2"), cancellation);
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
         }
@@ -441,7 +437,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
         String thinking = "用户请求安全护栏脱敏演示。我会输出包含示例邮箱与手机号的诊断文本，"
                 + "由框架的 PiiRedactionGuardrail 在输出提交前真实执行脱敏。";
         if (DemoStructuredPayloads.isStructured(request)) {
-            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            Map<String, Object> payload = DemoStructuredPayloads.validPayload(request);
             emitStructuredPayload(accumulator, stream, request, script, payload, thinking, cancellation);
             return;
         }
@@ -473,10 +469,10 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     "开始执行旗舰订单退款分析：先并行查询订单详情与仓库库存。",
                     cancellation);
             emitToolCall(accumulator, script, "query_order",
-                    JsonObject.builder().put("orderId", orderId).build(), cancellation);
+                    JsonMaps.of("orderId", orderId), cancellation);
             if (hasTool(request, "check_inventory")) {
                 emitToolCall(accumulator, script, "check_inventory",
-                        JsonObject.builder().put("orderId", orderId).build(), cancellation);
+                        JsonMaps.of("orderId", orderId), cancellation);
             }
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
@@ -486,27 +482,24 @@ public final class DemoSimulatedProvider implements ModelProvider {
             emitThinking(accumulator,
                     "订单与库存已核对。现在通过 ask_user 挂起并请操作员补充退款原因与退款方式。",
                     cancellation);
-            JsonObject schema = JsonObject.builder()
+            Map<String, Object> schema = JsonMaps.builder()
                     .put("type", "object")
-                    .put("properties", JsonObject.builder()
-                            .put("refundReason", JsonObject.builder()
+                    .put("properties", JsonMaps.builder()
+                            .put("refundReason", JsonMaps.builder()
                                     .put("type", "string")
                                     .put("title", "退款原因")
                                     .put("minLength", 1)
                                     .put("maxLength", 200)
                                     .build())
-                            .put("refundMethod", JsonObject.builder()
+                            .put("refundMethod", JsonMaps.builder()
                                     .put("type", "string")
                                     .put("title", "退款方式")
-                                    .put("enum", JsonArray.of(
-                                            new JsonString("ORIGINAL_PAYMENT"),
-                                            new JsonString("STORE_CREDIT")))
+                                    .put("enum", List.of("ORIGINAL_PAYMENT", "STORE_CREDIT"))
                                     .build())
                             .build())
-                    .put("required", JsonArray.of(
-                            new JsonString("refundReason")))
+                    .put("required", List.of("refundReason"))
                     .build();
-            JsonObject askArgs = JsonObject.builder()
+            Map<String, Object> askArgs = JsonMaps.builder()
                     .put("title", "待补充退款信息")
                     .put("description", "请填写退款原因并选择退款方式，提交后将继续执行风险审核与退款审批。")
                     .put("schema", schema)
@@ -520,7 +513,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             emitThinking(accumulator,
                     "已收集操作员补充信息，现在派生只读风险审核子任务 risk-reviewer。",
                     cancellation);
-            JsonObject args = JsonObject.builder()
+            Map<String, Object> args = JsonMaps.builder()
                     .put("profileId", "risk-reviewer")
                     .put("task", "核验订单 " + orderId + " 的退款风险与库存状态，给出简短审核意见")
                     .put("backgroundSummary", "主流程订单退款分析派生只读审核")
@@ -540,8 +533,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
                 emitThinking(accumulator,
                         "等待只读风险审核子任务完成并汇总结果。",
                         cancellation);
-                JsonObject waitArgs = JsonObject.builder()
-                        .put("childRunIds", JsonArray.of(new JsonString(childRunId)))
+                Map<String, Object> waitArgs = JsonMaps.builder()
+                        .put("childRunIds", List.of(childRunId))
                         .put("requireAll", true)
                         .put("timeoutSeconds", 15)
                         .build();
@@ -618,7 +611,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             return;
         }
         if (DemoStructuredPayloads.isStructured(request)) {
-            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            Map<String, Object> payload = DemoStructuredPayloads.validPayload(request);
             emitStructuredPayload(accumulator, stream, request, script, payload,
                     "全部工具、审核与退款步骤已完成，按 OrderAnalysis 合同输出结构化结论。",
                     cancellation);
@@ -666,7 +659,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     cancellation);
             if (canCheckInventory) {
                 emitToolCall(accumulator, script, "check_inventory",
-                        JsonObject.builder().put("orderId", "ORD-1024").build(), cancellation);
+                        JsonMaps.of("orderId", "ORD-1024"), cancellation);
             }
             if (canRefund) {
                 emitToolCall(accumulator, script, "refund_order",
@@ -688,7 +681,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             RequestScript script,
             CancellationToken cancellation) {
         boolean correction = DemoStructuredPayloads.hasCorrectionDiagnostic(request.messages());
-        JsonObject payload = correction
+        Map<String, Object> payload = correction
                 ? DemoStructuredPayloads.validPayload(request)
                 : DemoStructuredPayloads.invalidPayload(request);
         String thinking = correction
@@ -703,7 +696,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             DefaultEventStream<AssistantMessageEvent, AssistantMessage> stream,
             CompletionRequest request,
             RequestScript script,
-            JsonObject payload,
+            Map<String, Object> payload,
             String thinking,
             CancellationToken cancellation) {
         if (request.responseFormat() != null) {
@@ -750,7 +743,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
         ToolResultMessage fetched = DemoStructuredPayloads.lastCurrentToolResult(
                 request, "get_subtask_result");
         if (fetched == null && hasTool(request, "get_subtask_result")) {
-            JsonObject handle = childHandle(delegate);
+            Map<String, Object> handle = childHandle(delegate);
             if (handle != null) {
                 emitThinking(accumulator,
                         "子任务句柄已返回，我会调用 get_subtask_result 读取该子任务当前的真实状态与摘要。",
@@ -782,7 +775,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     cancellation);
             if (hasTool(request, "check_inventory")) {
                 emitToolCall(accumulator, script, "check_inventory",
-                        JsonObject.builder().put("orderId", "ORD-20261221-1024").build(), cancellation);
+                        JsonMaps.of("orderId", "ORD-20261221-1024"), cancellation);
             }
             if (hasTool(request, "refund_order")) {
                 emitToolCall(accumulator, script, "refund_order",
@@ -792,7 +785,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             return;
         }
         if (structured) {
-            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            Map<String, Object> payload = DemoStructuredPayloads.validPayload(request);
             emitStructuredPayload(accumulator, stream, request, script, payload,
                     "附件、库存与退款审批的真实结果已齐备，我将按订单分析合同输出结构化终答，交由框架严格校验。",
                     cancellation);
@@ -813,10 +806,10 @@ public final class DemoSimulatedProvider implements ModelProvider {
                         "用户需要线上故障排查。我先并行采集 server_metrics、system_time，并按需加载 incident-triage SOP；"
                                 + "下一轮会基于真实工具结果而不是预设结论生成报告。",
                         cancellation);
-                emitToolCall(accumulator, script, "server_metrics", JsonObject.empty(), cancellation);
-                emitToolCall(accumulator, script, "system_time", JsonObject.empty(), cancellation);
+                emitToolCall(accumulator, script, "server_metrics", Map.of(), cancellation);
+                emitToolCall(accumulator, script, "system_time", Map.of(), cancellation);
                 emitToolCall(accumulator, script, "read_skill",
-                        JsonObject.builder().put("name", "incident-triage").build(), cancellation);
+                        JsonMaps.of("name", "incident-triage"), cancellation);
             }
             case CALC -> {
                 emitThinking(accumulator,
@@ -824,12 +817,10 @@ public final class DemoSimulatedProvider implements ModelProvider {
                                 + "再核对结果和口径。",
                         cancellation);
                 emitToolCall(accumulator, script, "calculate",
-                        JsonObject.builder()
-                                .put("expression", DemoReportRenderer.extractExpression(script.latestUserText()))
-                                .build(),
+                        JsonMaps.of("expression", DemoReportRenderer.extractExpression(script.latestUserText())),
                         cancellation);
                 emitToolCall(accumulator, script, "knowledge_search",
-                        JsonObject.builder().put("query", script.latestUserText()).build(), cancellation);
+                        JsonMaps.of("query", script.latestUserText()), cancellation);
             }
             case LONG -> {
                 emitThinking(accumulator,
@@ -838,7 +829,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                         cancellation);
                 emitText(accumulator, "已启动约 2.5 秒的分步批处理，你可以在运行期间发送引导或中止任务。", cancellation);
                 emitToolCall(accumulator, script, "batch_diagnostic_job",
-                        JsonObject.builder().put("task", "demo-batch").build(), cancellation);
+                        JsonMaps.of("task", "demo-batch"), cancellation);
             }
             default -> throw new IllegalStateException(
                     "Scenario " + scenario + " has no tool-first turn");
@@ -855,7 +846,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             CancellationToken cancellation) {
         String thinking = finalThinking(scenario, script.guidance());
         if (DemoStructuredPayloads.isStructured(request)) {
-            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            Map<String, Object> payload = DemoStructuredPayloads.validPayload(request);
             emitStructuredPayload(
                     accumulator,
                     stream,
@@ -879,7 +870,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             AssistantMessageAccumulator accumulator,
             RequestScript script,
             String name,
-            JsonObject arguments,
+            Map<String, Object> arguments,
             CancellationToken cancellation) {
         cancellation.throwIfCancelled();
         String id = "demo-" + callIds.incrementAndGet() + "-" + name;
@@ -1056,16 +1047,16 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     "正在执行只读风险审核：查询订单 " + orderId + " 与库存状态以生成结构化审核结论。",
                     cancellation);
             emitToolCall(accumulator, script, "query_order",
-                    JsonObject.builder().put("orderId", orderId).build(), cancellation);
+                    JsonMaps.of("orderId", orderId), cancellation);
             if (hasTool(request, "check_inventory")) {
                 emitToolCall(accumulator, script, "check_inventory",
-                        JsonObject.builder().put("orderId", orderId).build(), cancellation);
+                        JsonMaps.of("orderId", orderId), cancellation);
             }
             complete(accumulator, stream, request, script, StopReason.TOOL_USE, "");
             return;
         }
         if (DemoStructuredPayloads.isStructured(request)) {
-            JsonObject payload = DemoStructuredPayloads.validPayload(request);
+            Map<String, Object> payload = DemoStructuredPayloads.validPayload(request);
             emitStructuredPayload(accumulator, stream, request, script, payload,
                     "已完成只读风险审核，按请求合同输出结构化结论。",
                     cancellation);
@@ -1195,11 +1186,11 @@ public final class DemoSimulatedProvider implements ModelProvider {
     }
 
     /** Builds refund_order arguments with an exact decimal amount and optional refund method. */
-    private static JsonObject refundArgs(
+    private static Map<String, Object> refundArgs(
             String orderId, String amount, String reason, String refundMethod) {
-        JsonObject.Builder builder = JsonObject.builder()
+        JsonMaps.Builder builder = JsonMaps.builder()
                 .put("orderId", orderId)
-                .put("amount", JsonNumber.of(new BigDecimal(amount)))
+                .put("amount", new BigDecimal(amount))
                 .put("reason", reason);
         if (refundMethod != null && !refundMethod.isBlank()) {
             builder.put("refundMethod", refundMethod);
@@ -1208,13 +1199,13 @@ public final class DemoSimulatedProvider implements ModelProvider {
     }
 
     /** Builds refund_order arguments without an explicit refund method for legacy scenarios. */
-    private static JsonObject refundArgs(String orderId, String amount, String reason) {
+    private static Map<String, Object> refundArgs(String orderId, String amount, String reason) {
         return refundArgs(orderId, amount, reason, null);
     }
 
     /** Builds a deterministic subtask request matching Ja 1.0 {@code DelegateSubtaskTool} schema. */
-    private static JsonObject delegateArgs() {
-        return JsonObject.builder()
+    private static Map<String, Object> delegateArgs() {
+        return JsonMaps.builder()
                 .put("profileId", "risk-reviewer")
                 .put("task", "分析订单数据库查询性能与索引健康状态，列出主要风险与优化建议")
                 .put("backgroundSummary", "来自父会话的独立分析请求")
@@ -1224,8 +1215,8 @@ public final class DemoSimulatedProvider implements ModelProvider {
 
     /** Extracts the child run identifier from a {@code delegate_subtask} JSON result. */
     private String extractChildRunId(ToolResultMessage delegate) {
-        JsonObject handle = childHandle(delegate);
-        return handle == null ? null : handle.getString("childRunId");
+        Map<String, Object> handle = childHandle(delegate);
+        return handle == null ? null : JsonMaps.getString(handle, "childRunId");
     }
 
     /**
@@ -1240,7 +1231,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
         if (raw == null || !raw.stripLeading().startsWith("{")) {
             return new RefundInput(null, null, "ask_user 返回结果不是合法 JSON，无法解析 refundReason。");
         }
-        JsonObject parsed;
+        Map<String, Object> parsed;
         try {
             parsed = codec.parseObject(raw);
         } catch (RuntimeException error) {
@@ -1297,7 +1288,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     RiskReviewVerdict.REVIEW_REQUIRED,
                     "wait_subtasks 返回非 JSON 结果，无法核验风险审核结论，已阻止发起退款。");
         }
-        JsonObject parsed;
+        Map<String, Object> parsed;
         try {
             parsed = codec.parseObject(raw);
         } catch (RuntimeException error) {
@@ -1305,21 +1296,23 @@ public final class DemoSimulatedProvider implements ModelProvider {
                     RiskReviewVerdict.REVIEW_REQUIRED,
                     "wait_subtasks 结果 JSON 解析失败，无法核验风险审核结论，已阻止发起退款。");
         }
-        if (!(parsed.get("timedOut") instanceof JsonBoolean timedOut) || timedOut.value()) {
+        if (!(parsed.get("timedOut") instanceof Boolean timedOut) || timedOut) {
             return RiskReviewResult.blocked(
                     RiskReviewVerdict.REVIEW_REQUIRED,
                     "风险审核子任务（" + expectedChildRunId + "）等待超时，已阻止发起退款。");
         }
-        JsonArray outcomes = parsed.getArray("outcomes");
-        if (outcomes == null || outcomes.size() == 0) {
+        List<Object> outcomes = JsonMaps.getList(parsed, "outcomes");
+        if (outcomes == null || outcomes.isEmpty()) {
             return RiskReviewResult.blocked(
                     RiskReviewVerdict.REVIEW_REQUIRED,
                     "风险审核子任务（" + expectedChildRunId + "）未返回任何审核结果，已阻止发起退款。");
         }
-        for (JsonValue item : outcomes.values()) {
-            if (!(item instanceof JsonObject outcome)) {
+        for (Object item : outcomes) {
+            if (!(item instanceof Map<?, ?> rawOutcome)) {
                 continue;
             }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> outcome = (Map<String, Object>) rawOutcome;
             if (!expectedChildRunId.equals(stringValue(outcome, "childRunId"))) {
                 continue;
             }
@@ -1375,7 +1368,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
         String trimmed = summary.strip();
         if (trimmed.startsWith("{")) {
             try {
-                JsonObject parsed = codec.parseObject(trimmed);
+                Map<String, Object> parsed = codec.parseObject(trimmed);
                 String rawVerdict = stringValue(parsed, "verdict");
                 return parseVerdictToken(rawVerdict);
             } catch (RuntimeException ignored) {
@@ -1421,7 +1414,7 @@ public final class DemoSimulatedProvider implements ModelProvider {
             String refundMethod,
             CancellationToken cancellation) {
         if (DemoStructuredPayloads.isStructured(request)) {
-            JsonObject payload = DemoStructuredPayloads.blockedOrderAnalysisPayload(
+            Map<String, Object> payload = DemoStructuredPayloads.blockedOrderAnalysisPayload(
                     request, status, reason, refundMethod);
             emitStructuredPayload(accumulator, stream, request, script, payload, reason, cancellation);
             return;
@@ -1440,11 +1433,11 @@ public final class DemoSimulatedProvider implements ModelProvider {
     }
 
     /** Safely reads a string field without throwing when the JSON type does not match. */
-    private static String stringValue(JsonObject object, String field) {
+    private static String stringValue(Map<String, Object> object, String field) {
         if (object == null) {
             return null;
         }
-        return object.get(field) instanceof JsonString text ? text.value() : null;
+        return object.get(field) instanceof String text ? text : null;
     }
 
     /** Parsed operator supplement from {@code ask_user}. */
@@ -1474,21 +1467,21 @@ public final class DemoSimulatedProvider implements ModelProvider {
     }
 
     /** Extracts childSessionId and childRunId from a real delegate_subtask result. */
-    private JsonObject childHandle(ToolResultMessage delegate) {
+    private Map<String, Object> childHandle(ToolResultMessage delegate) {
         if (delegate.isError()) {
             return null;
         }
         try {
-            JsonObject parsed = codec.parseObject(textOf(delegate.content()));
-            String childSessionId = parsed.getString("childSessionId");
-            String childRunId = parsed.getString("childRunId");
+            Map<String, Object> parsed = codec.parseObject(textOf(delegate.content()));
+            String childSessionId = JsonMaps.getString(parsed, "childSessionId");
+            String childRunId = JsonMaps.getString(parsed, "childRunId");
             if (childSessionId == null
                     || childSessionId.isBlank()
                     || childRunId == null
                     || childRunId.isBlank()) {
                 return null;
             }
-            return JsonObject.builder()
+            return JsonMaps.builder()
                     .put("childSessionId", childSessionId)
                     .put("childRunId", childRunId)
                     .build();

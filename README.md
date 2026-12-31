@@ -42,7 +42,7 @@ pnpm dev -- --host 127.0.0.1
 
 Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后端默认为 `http://127.0.0.1:8088`。后端已允许这两个开发源及 `Last-Event-ID`、`X-Request-Id` 请求头。
 
-默认使用统一存储配置 `ja.storage.mode: jdbc`（`ja.storage.local.dir: ./data/ja-data`），数据库采用文件 H2：`jdbc:h2:file:./data/ja-demo;AUTO_SERVER=TRUE;MODE=PostgreSQL`（由 `JdbcAgentSchema.install` 安装 `ja_schema_version` + 11 张存储表，共 12 表且零数据库 BLOB，含 `ja_run_command`），二进制附件与卸载工具输出由 `ja-store-local` 落在本地单层 64 字符 SHA-256 分区目录。工作目录不同会改变相对目录；生产建议显式设置绝对 JDBC URL。重启后会话与分支历史保留。
+默认使用统一存储配置 `ja.storage.mode: jdbc`（`ja.storage.local.dir: ./data/ja-data`），数据库采用文件 H2：`jdbc:h2:file:./data/ja-demo;AUTO_SERVER=TRUE;MODE=PostgreSQL`（由 `JdbcAgentSchema.install` 安装 5 表 ACID WAL v2 Schema：`ja_schema_meta`、`ja_session_index`、`ja_session_wal`、`ja_session_attachment`、`ja_tool_output`；附件默认内联 `payload_bytes`，超长工具输出经 `JdbcToolOutputStore` 落表）。工作目录不同会改变相对目录；生产建议显式设置绝对 JDBC URL。重启后会话与分支历史保留。
 
 ## 密钥解析与安全边界
 

@@ -25,7 +25,8 @@ import io.github.kongweiguang.ja.agent.tool.ToolUpdateSink;
 import io.github.kongweiguang.ja.agent.tool.search.ToolSearchOptions;
 import io.github.kongweiguang.ja.ai.http.OkHttpTransport;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
+import java.util.List;
+import java.util.Map;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
@@ -56,7 +57,7 @@ import io.github.kongweiguang.ja.demo.voice.VoiceEventPublisher.VoiceEventPayloa
 import io.github.kongweiguang.ja.mcp.McpExtension;
 import io.github.kongweiguang.ja.skills.SkillCatalog;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.spring.properties.JaProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
 import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
@@ -119,7 +120,7 @@ class JaVoiceLlmBridgeTest {
             boolean hasToolResult = request.messages().stream()
                     .anyMatch(ToolResultMessage.class::isInstance);
             if (!hasToolResult) {
-                mock.enqueueToolCall("call-time-1", "system_time", JsonObject.empty());
+                mock.enqueueToolCall("call-time-1", "system_time", Map.of());
             } else {
                 mock.enqueueText("**现在时间**是 14 点 30 分。");
             }
@@ -699,7 +700,7 @@ class JaVoiceLlmBridgeTest {
         return new AgentTool() {
             @Override
             public ToolDefinition definition() {
-                return new ToolDefinition(name, "test tool", JsonObject.empty());
+                return new ToolDefinition(name, "test tool", Map.of());
             }
 
             @Override
@@ -710,7 +711,7 @@ class JaVoiceLlmBridgeTest {
             @Override
             public CompletionStage<ToolResult> execute(
                     ToolCallContext context,
-                    JsonObject arguments,
+                    Map<String, Object> arguments,
                     io.github.kongweiguang.ja.ai.stream.CancellationToken cancellationToken,
                     ToolUpdateSink updateSink) {
                 return CompletableFuture.completedFuture(ToolResult.text(output));

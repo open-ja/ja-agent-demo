@@ -13,6 +13,7 @@ import io.github.kongweiguang.ja.agent.tool.ToolOutcomeUnknownException;
 import io.github.kongweiguang.ja.agent.tool.internal.ReflectiveToolRegistrar;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
@@ -232,7 +233,7 @@ class DemoBackendToolsTest {
         assertThat(queryOrder.flags().readOnly()).isTrue();
         assertThat(queryOrder.flags().concurrencySafe()).isTrue();
         assertThat(queryOrder.flags().replayPolicy()).isEqualTo(ReplayPolicy.SAFE);
-        assertThat(queryOrder.definition().parameters().getObject("properties").containsKey("context"))
+        assertThat(JsonMaps.getObject(queryOrder.definition().parameters(), "properties").containsKey("context"))
                 .isFalse();
 
         AgentTool inventory = requireTool(scanned, "check_inventory");

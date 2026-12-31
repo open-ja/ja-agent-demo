@@ -3,9 +3,8 @@ package io.github.kongweiguang.ja.demo.infrastructure;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.kongweiguang.ja.ai.json.JsonArray;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.CompatibilityProfile;
@@ -29,10 +28,13 @@ import io.github.kongweiguang.ja.ai.stream.EventStream;
 import io.github.kongweiguang.ja.ai.stream.ModelEventSink;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
 import io.github.kongweiguang.ja.demo.domain.output.DemoOutputContracts;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -115,7 +117,7 @@ class DemoSimulatedProviderTest {
 
         AssistantMessage t3 = complete(provider, request("run-flagship", 2, messages, tools, format));
         assertThat(t3.toolCalls()).extracting(ToolCall::name).containsExactly("delegate_subtask");
-        assertThat(t3.toolCalls().getFirst().arguments().getString("profileId")).isEqualTo("risk-reviewer");
+        assertThat(JsonMaps.getString(t3.toolCalls().getFirst().arguments(), "profileId")).isEqualTo("risk-reviewer");
         assertThat(t3.toolCalls().getFirst().arguments().containsKey("backgroundSummary")).isTrue();
         messages.add(ToolResultMessage.text(
                 t3.toolCalls().getFirst().id(),
@@ -132,9 +134,9 @@ class DemoSimulatedProviderTest {
 
         AssistantMessage t5 = complete(provider, request("run-flagship", 4, messages, tools, format));
         assertThat(t5.toolCalls()).extracting(ToolCall::name).containsExactly("refund_order");
-        assertThat(t5.toolCalls().getFirst().arguments().getString("reason"))
+        assertThat(JsonMaps.getString(t5.toolCalls().getFirst().arguments(), "reason"))
                 .isEqualTo("外包装严重变形，买家拒收");
-        assertThat(t5.toolCalls().getFirst().arguments().getString("refundMethod"))
+        assertThat(JsonMaps.getString(t5.toolCalls().getFirst().arguments(), "refundMethod"))
                 .isEqualTo("STORE_CREDIT");
         messages.add(ToolResultMessage.text(
                 t5.toolCalls().getFirst().id(),
@@ -144,8 +146,8 @@ class DemoSimulatedProviderTest {
 
         AssistantMessage t6 = complete(provider, request("run-flagship", 5, messages, tools, format));
         assertThat(t6.stopReason()).isEqualTo(StopReason.STOP);
-        JsonObject output = CODEC.parseObject(t6.text());
-        assertThat(output.getString("orderId")).isEqualTo("ORD-20261221-1024");
+        Map<String, Object> output = CODEC.parseObject(t6.text());
+        assertThat(JsonMaps.getString(output, "orderId")).isEqualTo("ORD-20261221-1024");
         assertThat(output.get("risks").toString()).contains("STORE_CREDIT");
     }
 
@@ -185,8 +187,8 @@ class DemoSimulatedProviderTest {
                     provider, request("run-blocked-" + index, 4, messages, tools, format));
             assertThat(blocked.stopReason()).isEqualTo(StopReason.STOP);
             assertThat(blocked.toolCalls()).isEmpty();
-            JsonObject output = CODEC.parseObject(blocked.text());
-            assertThat(output.getString("status")).isEqualTo("RISK_REVIEW_BLOCKED");
+            Map<String, Object> output = CODEC.parseObject(blocked.text());
+            assertThat(JsonMaps.getString(output, "status")).isEqualTo("RISK_REVIEW_BLOCKED");
         }
     }
 
@@ -226,8 +228,8 @@ class DemoSimulatedProviderTest {
             assertThat(blocked.stopReason()).isEqualTo(StopReason.STOP);
             assertThat(blocked.toolCalls()).isEmpty();
             assertThat(blocked.text()).doesNotContain("商品运输破损");
-            JsonObject output = CODEC.parseObject(blocked.text());
-            assertThat(output.getString("status")).isEqualTo("PENDING_USER_INPUT");
+            Map<String, Object> output = CODEC.parseObject(blocked.text());
+            assertThat(JsonMaps.getString(output, "status")).isEqualTo("PENDING_USER_INPUT");
         }
     }
 
@@ -286,9 +288,9 @@ class DemoSimulatedProviderTest {
         assertThat(firstMessage.toolCalls()).hasSize(1);
         ToolCall refund = firstMessage.toolCalls().getFirst();
         assertThat(refund.name()).isEqualTo("refund_order");
-        assertThat(refund.arguments().getString("orderId")).isEqualTo("ORD-20261221-1024");
+        assertThat(JsonMaps.getString(refund.arguments(), "orderId")).isEqualTo("ORD-20261221-1024");
         assertThat(refund.arguments().get("amount").toString()).contains("128");
-        assertThat(refund.arguments().getString("reason")).isEqualTo("商品运输破损");
+        assertThat(JsonMaps.getString(refund.arguments(), "reason")).isEqualTo("商品运输破损");
 
         List<Message> secondMessages = List.of(
                 UserMessage.text(prompt),
@@ -329,11 +331,11 @@ class DemoSimulatedProviderTest {
         List<ToolCall> calls = firstMessage.toolCalls();
         assertThat(calls).extracting(ToolCall::name)
                 .containsExactly("check_inventory", "refund_order", "refund_order");
-        assertThat(calls.get(0).arguments().getString("orderId")).isEqualTo("ORD-1024");
-        assertThat(calls.get(1).arguments().getString("orderId")).isEqualTo("ORD-1024");
-        assertThat(calls.get(1).arguments().getString("reason")).isEqualTo("商品运输破损");
-        assertThat(calls.get(2).arguments().getString("orderId")).isEqualTo("ORD-1025");
-        assertThat(calls.get(2).arguments().getString("reason")).isEqualTo("重复下单");
+        assertThat(JsonMaps.getString(calls.get(0).arguments(), "orderId")).isEqualTo("ORD-1024");
+        assertThat(JsonMaps.getString(calls.get(1).arguments(), "orderId")).isEqualTo("ORD-1024");
+        assertThat(JsonMaps.getString(calls.get(1).arguments(), "reason")).isEqualTo("商品运输破损");
+        assertThat(JsonMaps.getString(calls.get(2).arguments(), "orderId")).isEqualTo("ORD-1025");
+        assertThat(JsonMaps.getString(calls.get(2).arguments(), "reason")).isEqualTo("重复下单");
 
         List<Message> secondMessages = List.of(
                 UserMessage.text(prompt),
@@ -373,7 +375,7 @@ class DemoSimulatedProviderTest {
                     runId, 0, List.of(UserMessage.text("生成事件分析报告")), List.of(), format);
             AssistantMessage invalid = complete(provider, first);
             assertThat(invalid.stopReason()).isEqualTo(StopReason.STOP);
-            JsonObject invalidJson = CODEC.parseObject(invalid.text());
+            Map<String, Object> invalidJson = CODEC.parseObject(invalid.text());
             assertThat(invalidJson.containsKey(contractCase.omittedField())).isFalse();
 
             List<Message> correctedMessages = List.of(
@@ -385,7 +387,7 @@ class DemoSimulatedProviderTest {
             AssistantMessage valid = complete(provider, request(
                     runId, 1, correctedMessages, List.of(), format));
             assertThat(valid.stopReason()).isEqualTo(StopReason.STOP);
-            JsonObject validJson = CODEC.parseObject(valid.text());
+            Map<String, Object> validJson = CODEC.parseObject(valid.text());
             assertThat(validJson.containsKey(contractCase.omittedField())).isTrue();
         }
     }
@@ -394,7 +396,7 @@ class DemoSimulatedProviderTest {
     @Test
     void syntheticToolStructuredOutputCorrectsInvalidSubmission() throws Exception {
         DemoSimulatedProvider provider = new DemoSimulatedProvider();
-        JsonObject schema = DemoOutputContracts.INCIDENT_REPORT.contract().schema();
+        Map<String, Object> schema = DemoOutputContracts.INCIDENT_REPORT.contract().schema();
         ToolDefinition synthetic = new ToolDefinition(
                 "ja_submit_output", "Submit final structured answer", schema);
         CompletionRequest first = request(
@@ -419,7 +421,7 @@ class DemoSimulatedProviderTest {
         ToolCall validCall = valid.toolCalls().getFirst();
         assertThat(validCall.name()).isEqualTo("ja_submit_output");
         assertThat(validCall.arguments().containsKey("suggestions")).isTrue();
-        assertThat(validCall.arguments().getString("title")).isNotBlank();
+        assertThat(JsonMaps.getString(validCall.arguments(), "title")).isNotBlank();
     }
 
     /** Verifies multimodal requests summarize each real materialized attachment accurately. */
@@ -455,7 +457,7 @@ class DemoSimulatedProviderTest {
         assertThat(first.toolCalls()).hasSize(1);
         ToolCall delegate = first.toolCalls().getFirst();
         assertThat(delegate.name()).isEqualTo("delegate_subtask");
-        assertThat(delegate.arguments().getString("task")).contains("数据库");
+        assertThat(JsonMaps.getString(delegate.arguments(), "task")).contains("数据库");
         assertThat(delegate.arguments().containsKey("backgroundSummary")).isTrue();
 
         List<Message> secondMessages = List.of(
@@ -470,8 +472,8 @@ class DemoSimulatedProviderTest {
         assertThat(second.stopReason()).isEqualTo(StopReason.TOOL_USE);
         ToolCall poll = second.toolCalls().getFirst();
         assertThat(poll.name()).isEqualTo("get_subtask_result");
-        assertThat(poll.arguments().getString("childSessionId")).isEqualTo("child-1");
-        assertThat(poll.arguments().getString("childRunId")).isEqualTo("run-child-1");
+        assertThat(JsonMaps.getString(poll.arguments(), "childSessionId")).isEqualTo("child-1");
+        assertThat(JsonMaps.getString(poll.arguments(), "childRunId")).isEqualTo("run-child-1");
 
         List<Message> thirdMessages = new ArrayList<>(secondMessages);
         thirdMessages.add(ToolResultMessage.text(
@@ -488,7 +490,7 @@ class DemoSimulatedProviderTest {
     @Test
     void combinedRunsOrderToolsThenReturnsValidStructuredOutput() throws Exception {
         DemoSimulatedProvider provider = new DemoSimulatedProvider();
-        JsonObject schema = DemoOutputContracts.ORDER_ANALYSIS.contract().schema();
+        Map<String, Object> schema = DemoOutputContracts.ORDER_ANALYSIS.contract().schema();
         ResponseFormat format = new ResponseFormat(DemoOutputContracts.ORDER_ANALYSIS_ID, schema, true);
         List<ToolDefinition> tools = List.of(
                 definition("check_inventory"), definition("refund_order"));
@@ -504,9 +506,9 @@ class DemoSimulatedProviderTest {
                 .containsExactly("check_inventory", "refund_order");
         ToolCall inventoryCall = firstMessage.toolCalls().get(0);
         ToolCall refundCall = firstMessage.toolCalls().get(1);
-        assertThat(inventoryCall.arguments().getString("orderId"))
+        assertThat(JsonMaps.getString(inventoryCall.arguments(), "orderId"))
                 .isEqualTo("ORD-20261221-1024");
-        assertThat(refundCall.arguments().getString("orderId"))
+        assertThat(JsonMaps.getString(refundCall.arguments(), "orderId"))
                 .isEqualTo("ORD-20261221-1024");
 
         List<Message> secondMessages = List.of(
@@ -525,12 +527,12 @@ class DemoSimulatedProviderTest {
                 "run-combined", 1, secondMessages, tools, format));
 
         assertThat(second.stopReason()).isEqualTo(StopReason.STOP);
-        JsonObject output = CODEC.parseObject(second.text());
-        assertThat(output.getString("orderId")).isEqualTo("ORD-20261221-1024");
-        assertThat(output.getString("status")).isEqualTo("REFUND_APPROVED");
+        Map<String, Object> output = CODEC.parseObject(second.text());
+        assertThat(JsonMaps.getString(output, "orderId")).isEqualTo("ORD-20261221-1024");
+        assertThat(JsonMaps.getString(output, "status")).isEqualTo("REFUND_APPROVED");
         assertThat(output.get("amount")).isNotNull();
-        assertThat(output.get("risks")).isInstanceOf(JsonArray.class);
-        assertThat(((JsonArray) output.get("risks")).size()).isPositive();
+        assertThat(output.get("risks")).isInstanceOf(List.class);
+        assertThat((List<?>) output.get("risks")).isNotEmpty();
     }
 
     /** Verifies mid-run steer/follow-up guidance finishes LONG/INCIDENT/CALC without re-looping tools. */
@@ -675,8 +677,8 @@ class DemoSimulatedProviderTest {
 
         AssistantMessage reply = complete(provider, second);
         assertThat(reply.stopReason()).isEqualTo(StopReason.STOP);
-        JsonObject parsed = new JacksonJsonCodec().parseObject(reply.text());
-        assertThat(parsed.getString("orderId")).isEqualTo("ORD-20261221-1024");
+        Map<String, Object> parsed = new JacksonJsonCodec().parseObject(reply.text());
+        assertThat(JsonMaps.getString(parsed, "orderId")).isEqualTo("ORD-20261221-1024");
     }
 
     /** Verifies batch refund structured output preserves ORD-1024 128.00 and quoted ORD-1025 68.00 with mixed outcomes. */
@@ -687,10 +689,10 @@ class DemoSimulatedProviderTest {
                 DemoOutputContracts.ORDER_ANALYSIS_ID,
                 DemoOutputContracts.ORDER_ANALYSIS.contract().schema(),
                 true);
-        ToolCall c1 = ToolCall.of("tc-1", "refund_order", JsonObject.builder()
-                .put("orderId", "ORD-1024").put("amount", "128.00").put("reason", "破损").build());
-        ToolCall c2 = ToolCall.of("tc-2", "refund_order", JsonObject.builder()
-                .put("orderId", "ORD-1025").put("amount", "68.00").put("reason", "重复下单").build());
+        ToolCall c1 = ToolCall.of("tc-1", "refund_order", JsonMaps.of(
+                "orderId", "ORD-1024", "amount", "128.00", "reason", "破损"));
+        ToolCall c2 = ToolCall.of("tc-2", "refund_order", JsonMaps.of(
+                "orderId", "ORD-1025", "amount", "68.00", "reason", "重复下单"));
         AssistantMessage callsMsg = new AssistantMessage(
                 List.of(c1, c2), "demo", "demo-sim", "demo-1", null,
                 io.github.kongweiguang.ja.ai.model.Usage.ZERO, StopReason.TOOL_USE,
@@ -706,10 +708,10 @@ class DemoSimulatedProviderTest {
                         "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-1025\",\"amount\":\"68.00\"}"));
         AssistantMessage approvedReply = complete(provider, request(
                 "run-batch-exact-approved", 1, bothApproved, List.of(), format));
-        JsonObject approvedJson = CODEC.parseObject(approvedReply.text());
-        assertThat(approvedJson.getString("orderId")).isEqualTo("ORD-1024, ORD-1025");
-        assertThat(approvedJson.getString("status")).isEqualTo("REFUND_APPROVED");
-        assertThat(((io.github.kongweiguang.ja.ai.json.JsonNumber) approvedJson.get("amount")).value())
+        Map<String, Object> approvedJson = CODEC.parseObject(approvedReply.text());
+        assertThat(JsonMaps.getString(approvedJson, "orderId")).isEqualTo("ORD-1024, ORD-1025");
+        assertThat(JsonMaps.getString(approvedJson, "status")).isEqualTo("REFUND_APPROVED");
+        assertThat(JsonMaps.toBigDecimal((Number) approvedJson.get("amount")))
                 .isEqualByComparingTo("196.00");
         assertThat(approvedJson.get("risks").toString())
                 .contains("ORD-1024")
@@ -726,9 +728,9 @@ class DemoSimulatedProviderTest {
                 ToolResultMessage.error("tc-2", "refund_order", "Denied by operator"));
         AssistantMessage mixedReply = complete(provider, request(
                 "run-batch-exact-mixed", 1, mixed, List.of(), format));
-        JsonObject mixedJson = CODEC.parseObject(mixedReply.text());
-        assertThat(mixedJson.getString("status")).isEqualTo("PARTIALLY_REFUNDED");
-        assertThat(((io.github.kongweiguang.ja.ai.json.JsonNumber) mixedJson.get("amount")).value())
+        Map<String, Object> mixedJson = CODEC.parseObject(mixedReply.text());
+        assertThat(JsonMaps.getString(mixedJson, "status")).isEqualTo("PARTIALLY_REFUNDED");
+        assertThat(JsonMaps.toBigDecimal((Number) mixedJson.get("amount")))
                 .isEqualByComparingTo("128.00");
         assertThat(mixedJson.get("risks").toString())
                 .contains("ORD-1024")
@@ -744,9 +746,9 @@ class DemoSimulatedProviderTest {
                         "{\"status\":\"REFUNDED\",\"orderId\":\"ORD-1025\",\"amount\":\"68.00\"}"));
         AssistantMessage single68Reply = complete(provider, request(
                 "run-single-68", 1, single68, List.of(), format));
-        JsonObject single68Json = CODEC.parseObject(single68Reply.text());
-        assertThat(single68Json.getString("orderId")).isEqualTo("ORD-1025");
-        assertThat(((io.github.kongweiguang.ja.ai.json.JsonNumber) single68Json.get("amount")).value())
+        Map<String, Object> single68Json = CODEC.parseObject(single68Reply.text());
+        assertThat(JsonMaps.getString(single68Json, "orderId")).isEqualTo("ORD-1025");
+        assertThat(JsonMaps.toBigDecimal((Number) single68Json.get("amount")))
                 .isEqualByComparingTo("68.00");
     }
 
@@ -942,7 +944,7 @@ class DemoSimulatedProviderTest {
                 List.of(definition("tool_search"), definition("lookup_invoice")), null));
         assertThat(turn2.stopReason()).isEqualTo(StopReason.TOOL_USE);
         assertThat(turn2.toolCalls()).extracting(ToolCall::name).containsExactly("lookup_invoice");
-        assertThat(turn2.toolCalls().getFirst().arguments().getString("invoiceId"))
+        assertThat(JsonMaps.getString(turn2.toolCalls().getFirst().arguments(), "invoiceId"))
                 .isEqualTo("INV-2026-9942");
         messages.add(ToolResultMessage.text(
                 turn2.toolCalls().getFirst().id(),
@@ -969,7 +971,7 @@ class DemoSimulatedProviderTest {
                 List.of(UserMessage.text("查询客户工单 tkt-2026-7711")),
                 List.of(definition("query_support_ticket")), null));
         assertThat(ticketCall.toolCalls()).extracting(ToolCall::name).containsExactly("query_support_ticket");
-        assertThat(ticketCall.toolCalls().getFirst().arguments().getString("ticketId"))
+        assertThat(JsonMaps.getString(ticketCall.toolCalls().getFirst().arguments(), "ticketId"))
                 .isEqualTo("TKT-2026-7711");
 
         AssistantMessage slaCall = complete(provider, request(
@@ -977,7 +979,7 @@ class DemoSimulatedProviderTest {
                 List.of(UserMessage.text("查一下 gold 级别 SLA 政策")),
                 List.of(definition("get_sla_policy")), null));
         assertThat(slaCall.toolCalls()).extracting(ToolCall::name).containsExactly("get_sla_policy");
-        assertThat(slaCall.toolCalls().getFirst().arguments().getString("tier"))
+        assertThat(JsonMaps.getString(slaCall.toolCalls().getFirst().arguments(), "tier"))
                 .isEqualTo("GOLD");
     }
 
@@ -1027,7 +1029,7 @@ class DemoSimulatedProviderTest {
         return new ToolDefinition(
                 name,
                 "Demo tool " + name,
-                JsonObject.builder().put("type", "object").build());
+                JsonMaps.of("type", "object"));
     }
 
     /** Returns every default supported image and document MIME type. */
@@ -1038,6 +1040,6 @@ class DemoSimulatedProviderTest {
     }
 
     /** One structured-output contract case used by the correction test loop. */
-    private record ContractCase(String id, JsonObject schema, String omittedField) {
+    private record ContractCase(String id, Map<String, Object> schema, String omittedField) {
     }
 }

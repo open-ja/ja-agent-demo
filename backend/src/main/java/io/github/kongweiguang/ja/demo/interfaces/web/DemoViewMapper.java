@@ -44,12 +44,7 @@ import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputSlice;
 import io.github.kongweiguang.ja.ai.error.SensitiveDataSanitizer;
 import io.github.kongweiguang.ja.ai.json.JacksonJsonCodec;
-import io.github.kongweiguang.ja.ai.json.JsonArray;
-import io.github.kongweiguang.ja.ai.json.JsonBoolean;
 import io.github.kongweiguang.ja.ai.json.JsonCodec;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
-import io.github.kongweiguang.ja.ai.json.JsonString;
-import io.github.kongweiguang.ja.ai.json.JsonValue;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.ModelCapabilities;
@@ -676,7 +671,7 @@ final class DemoViewMapper {
      */
     static ChildRunView childRun(StoredRun child, String title, String fallbackSummary) {
         String summary;
-        if (child.terminalResultJson() != null && !child.terminalResultJson().fields().isEmpty()) {
+        if (child.terminalResultJson() != null && !child.terminalResultJson().isEmpty()) {
             summary = clip(JSON_CODEC.toJson(child.terminalResultJson()), 2_000);
         } else if (fallbackSummary != null && !fallbackSummary.isBlank()) {
             summary = clip(fallbackSummary, 2_000);
@@ -1115,7 +1110,7 @@ final class DemoViewMapper {
                     List.of(), List.of(), null, null, false, 0L, compactionView, null,
                     entry.createdAt());
         }
-        if (entry.type() != EntryType.MESSAGE || !(entry.payload() instanceof JsonObject payload)) {
+        if (entry.type() != EntryType.MESSAGE || !(entry.payload() instanceof Map<?, ?> payload)) {
             return new MessageView(
                     entry.id(), entry.parentId(), entry.type().name(), "system", null, null,
                     List.of(), List.of(), null, null, false, 0L, null, null, entry.createdAt());
@@ -1171,7 +1166,7 @@ final class DemoViewMapper {
                 tool.flags().requiresApproval(),
                 tool.flags().deferred(),
                 sortedTags,
-                JsonViews.toJava(tool.definition().parameters()));
+                tool.definition().parameters());
     }
 
     /** Maps one skill descriptor. */
@@ -1216,22 +1211,22 @@ final class DemoViewMapper {
         return SafeText.clean(value, 300);
     }
 
-    private static String textField(JsonValue value) {
-        return value instanceof JsonString string ? string.value() : null;
+    private static String textField(Object value) {
+        return value instanceof String string ? string : null;
     }
 
-    private static boolean booleanField(JsonValue value) {
-        return value instanceof JsonBoolean bool && bool.value();
+    private static boolean booleanField(Object value) {
+        return value instanceof Boolean bool && bool;
     }
 
-    private static List<JsonValue> contentBlocks(JsonObject payload) {
-        return payload.get("content") instanceof JsonArray array ? array.values() : List.of();
+    private static List<?> contentBlocks(Map<?, ?> payload) {
+        return payload.get("content") instanceof List<?> array ? array : List.of();
     }
 
-    private static String textFromContent(JsonObject payload) {
+    private static String textFromContent(Map<?, ?> payload) {
         StringBuilder text = new StringBuilder();
-        for (JsonValue blockValue : contentBlocks(payload)) {
-            if (blockValue instanceof JsonObject block
+        for (Object blockValue : contentBlocks(payload)) {
+            if (blockValue instanceof Map<?, ?> block
                     && "text".equals(textField(block.get("type")))) {
                 String value = textField(block.get("text"));
                 if (value != null) {
@@ -1242,10 +1237,10 @@ final class DemoViewMapper {
         return text.toString();
     }
 
-    private static String thinkingFromContent(JsonObject payload) {
+    private static String thinkingFromContent(Map<?, ?> payload) {
         StringBuilder thinking = new StringBuilder();
-        for (JsonValue blockValue : contentBlocks(payload)) {
-            if (blockValue instanceof JsonObject block
+        for (Object blockValue : contentBlocks(payload)) {
+            if (blockValue instanceof Map<?, ?> block
                     && "thinking".equals(textField(block.get("type")))) {
                 String value = textField(block.get("thinking"));
                 if (value != null) {
@@ -1256,20 +1251,20 @@ final class DemoViewMapper {
         return thinking.toString();
     }
 
-    private static List<ToolCallView> toolCalls(JsonObject payload) {
+    private static List<ToolCallView> toolCalls(Map<?, ?> payload) {
         List<ToolCallView> calls = new ArrayList<>();
-        for (JsonValue blockValue : contentBlocks(payload)) {
-            if (!(blockValue instanceof JsonObject block)
+        for (Object blockValue : contentBlocks(payload)) {
+            if (!(blockValue instanceof Map<?, ?> block)
                     || !"tool-call".equals(textField(block.get("type")))) {
                 continue;
             }
-            JsonValue arguments = block.get("arguments");
+            Object arguments = block.get("arguments");
             calls.add(new ToolCallView(
                     textField(block.get("id")),
                     textField(block.get("name")),
                     arguments == null
                             ? null
-                            : sanitizeValue(toPlainStringValue(JsonViews.toJava(arguments)))));
+                            : sanitizeValue(toPlainStringValue(arguments))));
         }
         return calls;
     }
@@ -1290,8 +1285,7 @@ final class DemoViewMapper {
         if (value == null) {
             return null;
         }
-        Object converted = value instanceof JsonValue jsonValue ? JsonViews.toJava(jsonValue) : value;
-        if (converted instanceof Map<?, ?> map) {
+        if (value instanceof Map<?, ?> map) {
             Map<String, Object> result = new LinkedHashMap<>();
             map.forEach((key, item) -> result.put(String.valueOf(key), toPlainStringValue(item)));
             return result;

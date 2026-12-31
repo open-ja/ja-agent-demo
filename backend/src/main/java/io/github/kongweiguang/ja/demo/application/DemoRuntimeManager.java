@@ -100,7 +100,7 @@ import io.github.kongweiguang.ja.agent.trace.OperationalMetrics;
 import io.github.kongweiguang.ja.ai.media.AttachmentPolicy;
 import io.github.kongweiguang.ja.ai.media.AttachmentReader;
 import io.github.kongweiguang.ja.ai.error.JaException;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.model.AttachmentLimits;
 import io.github.kongweiguang.ja.ai.model.ContentBlock;
@@ -126,9 +126,9 @@ import io.github.kongweiguang.ja.mcp.McpServerStatus;
 import io.github.kongweiguang.ja.skills.SkillCatalog;
 import io.github.kongweiguang.ja.skills.SkillDocument;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.spring.properties.JaGuardrailProperties;
-import io.github.kongweiguang.ja.spring.properties.JaProperties;
-import io.github.kongweiguang.ja.spring.properties.JaToolOutputProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaGuardrailProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaToolOutputProperties;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
@@ -1651,7 +1651,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
                     String content = externalContent != null
                             ? externalContent
                             : serializeJson(values == null ? Map.of() : values);
-                    JsonObject details = externalDetails == null ? null : toJsonObject(externalDetails);
+                    Map<String, Object> details = externalDetails == null ? null : JsonMaps.copyObject(externalDetails);
                     ToolResult toolResult = ToolResult.of(
                             List.of(TextContent.of(content)),
                             details,
@@ -1719,7 +1719,7 @@ public final class DemoRuntimeManager implements AutoCloseable {
             return new ChildProjection(null, null);
         }
         boolean needsSummary = child.terminalResultJson() == null
-                || child.terminalResultJson().fields().isEmpty();
+                || child.terminalResultJson().isEmpty();
         String finalEntryId = needsSummary ? child.finalEntryId() : null;
         String title = null;
         String summary = null;
@@ -1925,14 +1925,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
                     }
                     if ("output.correction_requested".equals(event.eventType())) {
                         eventCount++;
-                        Integer attempt = event.payload().getInt("attempt");
+                        Integer attempt = JsonMaps.getInt(event.payload(), "attempt");
                         if (attempt != null && attempt > maxAttempt) {
                             maxAttempt = attempt;
                         }
                     }
-                    String eventStrategy = event.payload().getString("strategyUsed");
+                    String eventStrategy = JsonMaps.getString(event.payload(), "strategyUsed");
                     if (eventStrategy == null || eventStrategy.isBlank()) {
-                        eventStrategy = event.payload().getString("outputStrategy");
+                        eventStrategy = JsonMaps.getString(event.payload(), "outputStrategy");
                     }
                     if (eventStrategy != null && !eventStrategy.isBlank()) {
                         strategyUsed = eventStrategy.trim().toUpperCase(Locale.ROOT);
@@ -1969,9 +1969,9 @@ public final class DemoRuntimeManager implements AutoCloseable {
             io.github.kongweiguang.ja.agent.session.SessionEntry entry) {
         return entry != null
                 && entry.type() == EntryType.MESSAGE
-                && entry.payload() instanceof JsonObject payload
-                && ("user".equals(payload.getString("type"))
-                        || "user".equals(payload.getString("role")));
+                && entry.payload() instanceof Map<?, ?> payload
+                && ("user".equals(payload.get("type"))
+                        || "user".equals(payload.get("role")));
     }
 
     /** Collapses whitespace and bounds a child task prompt into a concise card title. */
@@ -1986,24 +1986,21 @@ public final class DemoRuntimeManager implements AutoCloseable {
     /** Returns visible text stored inside a session message entry payload. */
     private static String extractEntryText(io.github.kongweiguang.ja.agent.session.SessionEntry entry) {
         if (entry == null || entry.type() != EntryType.MESSAGE
-                || !(entry.payload() instanceof JsonObject payload)) {
+                || !(entry.payload() instanceof Map<?, ?> payload)) {
             return "";
         }
-        if (payload.get("content") instanceof io.github.kongweiguang.ja.ai.json.JsonArray array) {
+        if (payload.get("content") instanceof List<?> array) {
             StringBuilder text = new StringBuilder();
-            for (io.github.kongweiguang.ja.ai.json.JsonValue blockValue : array.values()) {
-                if (blockValue instanceof JsonObject block
-                        && "text".equals(block.getString("type"))) {
-                    String chunk = block.getString("text");
-                    if (chunk != null) {
-                        text.append(chunk);
-                    }
+            for (Object blockValue : array) {
+                if (blockValue instanceof Map<?, ?> block
+                        && "text".equals(block.get("type"))
+                        && block.get("text") instanceof String chunk) {
+                    text.append(chunk);
                 }
             }
             return text.toString().strip();
         }
-        String content = payload.getString("content");
-        return content == null ? "" : content.strip();
+        return payload.get("content") instanceof String content ? content.strip() : "";
     }
 
     /**
@@ -2545,14 +2542,14 @@ public final class DemoRuntimeManager implements AutoCloseable {
 
     /** Registers the external client-executed {@code browser_capture_context} tool definition. */
     private static AgentTool browserCaptureContextTool() {
-        JsonObject parameters = JsonObject.builder()
+        Map<String, Object> parameters = JsonMaps.builder()
                 .put("type", "object")
-                .put("properties", JsonObject.builder()
-                        .put("includeSelection", JsonObject.builder()
+                .put("properties", JsonMaps.builder()
+                        .put("includeSelection", JsonMaps.builder()
                                 .put("type", "boolean")
                                 .put("description", "Whether to include currently selected text in the captured context.")
                                 .build())
-                        .put("includeViewport", JsonObject.builder()
+                        .put("includeViewport", JsonMaps.builder()
                                 .put("type", "boolean")
                                 .put("description", "Whether to include viewport size and scroll offsets.")
                                 .build())
@@ -2853,8 +2850,8 @@ public final class DemoRuntimeManager implements AutoCloseable {
         }
     }
 
-    /** Converts a generic Jackson-decoded map into a Ja {@link JsonObject}. */
-    private static JsonObject toJsonObject(Map<String, Object> values) {
+    /** Converts a generic Jackson-decoded map into an immutable pure-JDK JSON map. */
+    private static Map<String, Object> toJsonObject(Map<String, Object> values) {
         io.github.kongweiguang.ja.ai.json.JacksonJsonCodec codec =
                 new io.github.kongweiguang.ja.ai.json.JacksonJsonCodec();
         try {

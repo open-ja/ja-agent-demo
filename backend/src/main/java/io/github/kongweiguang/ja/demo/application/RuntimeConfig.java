@@ -5,7 +5,9 @@ import io.github.kongweiguang.ja.ai.model.ModelApi;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ThinkingLevel;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionMode;
-import io.github.kongweiguang.ja.spring.properties.JaProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaCompactionProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaModelProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
@@ -159,15 +161,15 @@ public record RuntimeConfig(
             org.springframework.core.env.Environment environment) {
         Objects.requireNonNull(properties, "properties");
         Objects.requireNonNull(demoProperties, "demoProperties");
-        JaProperties.ModelProperties model = properties.getModel();
-        JaProperties.CompactionProperties compaction = properties.getCompaction();
+        JaModelProperties model = properties.getModel();
+        JaCompactionProperties compaction = properties.getCompaction();
         boolean autoCompactEnabled = compaction.isEnabled();
         int contextWindowTokens = compaction.getContextWindowTokens();
         int outputReserveTokens = compaction.getOutputReserveTokens();
         double autoCompactThreshold = compaction.getAutoCompactThreshold();
         int keepRecentTokens = Math.max(1, compaction.getKeepRecentTokens());
         int keepRecentTurns = Math.max(1, compaction.getKeepRecentTurns());
-        JaProperties.CompactionProperties.SummaryMode boundSummaryMode =
+        JaCompactionProperties.SummaryMode boundSummaryMode =
                 compaction.getSummary().getMode();
         String summaryMode = boundSummaryMode == null
                 ? DEFAULT_SUMMARY_MODE

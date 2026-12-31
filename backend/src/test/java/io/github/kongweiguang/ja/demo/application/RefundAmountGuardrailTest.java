@@ -8,9 +8,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionBatch;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
 import io.github.kongweiguang.ja.agent.store.memory.InMemoryAgentStore;
 import io.github.kongweiguang.ja.agent.tool.internal.ReflectiveToolRegistrar;
-import io.github.kongweiguang.ja.ai.json.JsonNumber;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
-import io.github.kongweiguang.ja.ai.json.JsonString;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.ModelRef;
 import io.github.kongweiguang.ja.ai.model.ToolResultMessage;
@@ -25,6 +23,7 @@ import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoBackendTools;
 import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -57,9 +56,9 @@ class RefundAmountGuardrailTest {
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
         List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
         ModelProvider provider = new StubRefundProvider(
-                JsonObject.builder()
+                JsonMaps.builder()
                         .put("orderId", "ORD-BAD-" + label)
-                        .put("amount", JsonNumber.of(amount))
+                        .put("amount", amount)
                         .put("reason", "test")
                         .build());
 
@@ -84,9 +83,9 @@ class RefundAmountGuardrailTest {
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
         List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
         ModelProvider provider = new StubRefundProvider(
-                JsonObject.builder()
+                JsonMaps.builder()
                         .put("orderId", "ORD-BAD-STR")
-                        .put("amount", new JsonString("128.000"))
+                        .put("amount", "128.000")
                         .put("reason", "test")
                         .build());
 
@@ -111,9 +110,9 @@ class RefundAmountGuardrailTest {
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
         List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
         ModelProvider provider = new StubRefundProvider(
-                JsonObject.builder()
+                JsonMaps.builder()
                         .put("orderId", "ORD-GOOD-1")
-                        .put("amount", JsonNumber.of(new BigDecimal("128.50")))
+                        .put("amount", new BigDecimal("128.50"))
                         .put("reason", "valid refund")
                         .build());
 
@@ -133,9 +132,9 @@ class RefundAmountGuardrailTest {
     }
 
     private static final class StubRefundProvider implements ModelProvider {
-        private final JsonObject refundArgs;
+        private final Map<String, Object> refundArgs;
 
-        private StubRefundProvider(JsonObject refundArgs) {
+        private StubRefundProvider(Map<String, Object> refundArgs) {
             this.refundArgs = refundArgs;
         }
 

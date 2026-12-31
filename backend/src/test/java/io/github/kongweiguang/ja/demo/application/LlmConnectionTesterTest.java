@@ -25,7 +25,7 @@ import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
 import io.github.kongweiguang.ja.mcp.McpExtension;
 import io.github.kongweiguang.ja.skills.SkillCatalog;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.spring.properties.JaProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.time.Duration;

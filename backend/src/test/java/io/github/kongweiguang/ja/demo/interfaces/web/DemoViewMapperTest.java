@@ -38,7 +38,7 @@ import io.github.kongweiguang.ja.agent.suspension.SuspensionState;
 import io.github.kongweiguang.ja.agent.tool.ReplayPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolExecutionPolicy;
 import io.github.kongweiguang.ja.agent.tool.ToolOrigin;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.AssistantMessage;
 import io.github.kongweiguang.ja.ai.model.ImageContent;
 import io.github.kongweiguang.ja.ai.model.MediaModality;
@@ -136,7 +136,7 @@ class DemoViewMapperTest {
                 new ApprovalRequest(
                         "call-1",
                         "refund_order",
-                        JsonObject.builder().put("orderId", "ORD-1024").build(),
+                        JsonMaps.of("orderId", "ORD-1024"),
                         "需人工确认"),
                 now.plusSeconds(3600),
                 ItemState.ANSWERED,
@@ -151,7 +151,7 @@ class DemoViewMapperTest {
                 new InputRequest(
                         "待补充信息",
                         "填写原因",
-                        JsonObject.builder().put("type", "object").build()),
+                        JsonMaps.of("type", "object")),
                 now.plusSeconds(3600),
                 ItemState.PENDING,
                 null,
@@ -185,7 +185,7 @@ class DemoViewMapperTest {
                 0,
                 "call-1",
                 "refund_order",
-                JsonObject.builder().put("orderId", "ORD-1").build(),
+                JsonMaps.of("orderId", "ORD-1"),
                 "hash-1",
                 ReplayPolicy.NEVER,
                 "exec-1",
@@ -226,7 +226,7 @@ class DemoViewMapperTest {
     void runSnapshotAndStructuredOutputProjectCleanly() {
         Instant now = Instant.parse("2026-12-22T08:00:00Z");
         StoredRun stored = sampleStoredRun(
-                JsonObject.builder()
+                JsonMaps.builder()
                         .put("orderId", "ORD-1")
                         .put("status", "REFUND_APPROVED")
                         .put("amount", "128.00")
@@ -371,7 +371,7 @@ class DemoViewMapperTest {
                 "entry-final", "session-1", null, 2L, EntryType.MESSAGE,
                 MessageCodec.toJson(assistant), now);
         StructuredOutputView output = DemoViewMapper.structuredOutput(
-                sampleStoredRun(JsonObject.builder().put("orderId", "ORD-1").build(),
+                sampleStoredRun(JsonMaps.of("orderId", "ORD-1"),
                         DemoOutputContracts.ORDER_ANALYSIS_ID, now));
         assertThat(DemoViewMapper.message(assistantEntry, "session-1", Map.of("entry-final", output))
                 .structuredOutput()).isSameAs(output);
@@ -384,7 +384,7 @@ class DemoViewMapperTest {
     void childRunSerializesJsonProperlyAndFallsBackToPlainTextSummary() {
         Instant now = Instant.parse("2026-12-22T08:00:00Z");
         StoredRun structured = sampleStoredRun(
-                JsonObject.builder().put("verdict", "PASS").build(),
+                JsonMaps.of("verdict", "PASS"),
                 DemoOutputContracts.ORDER_ANALYSIS_ID,
                 now);
         DemoApiModels.ChildRunView structuredView = DemoViewMapper.childRun(structured, "ignored");
@@ -407,7 +407,7 @@ class DemoViewMapperTest {
     void structuredOutputUsesActualStrategyAndCorrectionAttempts() {
         Instant now = Instant.parse("2026-12-22T08:00:00Z");
         StoredRun stored = sampleStoredRun(
-                JsonObject.builder().put("orderId", "ORD-1025").put("amount", "68.00").build(),
+                JsonMaps.of("orderId", "ORD-1025", "amount", "68.00"),
                 DemoOutputContracts.ORDER_ANALYSIS_ID,
                 now);
         StructuredOutputView view = DemoViewMapper.structuredOutput(stored, "TOOL_FALLBACK", 2);
@@ -420,10 +420,10 @@ class DemoViewMapperTest {
     void projectedArgumentsRecursivelySanitizeSensitiveFields() {
         Instant now = Instant.parse("2026-12-22T08:00:00Z");
         RunKey runKey = RunKey.of(SessionKey.of("session-1"), "run-1");
-        JsonObject leakyArgs = JsonObject.builder()
+        Map<String, Object> leakyArgs = JsonMaps.builder()
                 .put("orderId", "ORD-1024")
                 .put("apiKey", "sk-secret-value-12345")
-                .put("nested", JsonObject.builder()
+                .put("nested", JsonMaps.builder()
                         .put("password", "hunter2")
                         .put("note", "Bearer my-jwt-token")
                         .build())
@@ -458,10 +458,10 @@ class DemoViewMapperTest {
                 .doesNotContain("hunter2")
                 .doesNotContain("my-jwt-token");
 
-        JsonObject assistantPayload = JsonObject.builder()
+        Map<String, Object> assistantPayload = JsonMaps.builder()
                 .put("type", "assistant")
-                .put("content", io.github.kongweiguang.ja.ai.json.JsonArray.of(
-                        JsonObject.builder()
+                .put("content", List.of(
+                        JsonMaps.builder()
                                 .put("type", "tool-call")
                                 .put("id", "tc-1")
                                 .put("name", "refund_order")
@@ -540,7 +540,7 @@ class DemoViewMapperTest {
                 cancellation);
     }
 
-    private static StoredRun sampleStoredRun(JsonObject resultJson, String contractId, Instant now) {
+    private static StoredRun sampleStoredRun(Map<String, Object> resultJson, String contractId, Instant now) {
         SessionKey sessionKey = SessionKey.of("session-1");
         RunProfileSnapshot profile = RunProfileSnapshot.fromProfile(
                 RunProfile.builder("order-assistant", ModelRef.mock("demo-model"))

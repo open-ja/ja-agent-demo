@@ -39,7 +39,7 @@ import io.github.kongweiguang.ja.agent.tool.internal.ReflectiveToolRegistrar;
 import io.github.kongweiguang.ja.agent.delivery.wire.AgentEventWireCodec;
 import io.github.kongweiguang.ja.ai.error.JaErrorCode;
 import io.github.kongweiguang.ja.ai.error.JaException;
-import io.github.kongweiguang.ja.ai.json.JsonObject;
+import io.github.kongweiguang.ja.ai.json.JsonMaps;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.DocumentContent;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
@@ -67,7 +67,7 @@ import io.github.kongweiguang.ja.demo.infrastructure.tools.DemoRefundLedger;
 import io.github.kongweiguang.ja.mcp.McpExtension;
 import io.github.kongweiguang.ja.skills.SkillCatalog;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.spring.properties.JaProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -210,7 +210,7 @@ class DemoRuntimeManagerTest {
             } else {
                 mock.enqueueToolCall(
                         "call-1", "refund_order",
-                        JsonObject.builder().put("orderId", "O-1001").put("amount", 10.0).put("reason", "ok").build());
+                        JsonMaps.of("orderId", "O-1001", "amount", 10.0, "reason", "ok"));
             }
             return mock;
         });
@@ -364,9 +364,9 @@ class DemoRuntimeManagerTest {
                     .activeEntries()
                     .stream()
                     .map(entry -> entry.payload())
-                    .filter(JsonObject.class::isInstance)
-                    .map(JsonObject.class::cast)
-                    .filter(payload -> "refund_order".equals(payload.getString("toolName")))
+                    .filter(Map.class::isInstance)
+                    .map(Map.class::cast)
+                    .filter(payload -> "refund_order".equals(payload.get("toolName")))
                     .map(payload -> new JacksonJsonCodec().toJson(payload))
                     .findFirst()
                     .orElseThrow();
@@ -403,7 +403,7 @@ class DemoRuntimeManagerTest {
             assertThat(completed.state()).isEqualTo(RunState.COMPLETED);
             assertThat(completed.outputContractId()).isEqualTo(DemoOutputContracts.INCIDENT_REPORT_ID);
             assertThat(completed.terminalResultJson()).isNotNull();
-            assertThat(completed.terminalResultJson().getString("title")).isEqualTo("Order outage");
+            assertThat(JsonMaps.getString(completed.terminalResultJson(), "title")).isEqualTo("Order outage");
         }
     }
 
@@ -714,8 +714,7 @@ class DemoRuntimeManagerTest {
             } else {
                 mock.enqueueToolCall(
                         "call-1", "refund_order",
-                        JsonObject.builder().put("orderId", "O-1003").put("amount", 10.0)
-                                .put("reason", "ok").build());
+                        JsonMaps.of("orderId", "O-1003", "amount", 10.0, "reason", "ok"));
             }
             return mock;
         });
@@ -801,7 +800,7 @@ class DemoRuntimeManagerTest {
             } else {
                 mock.enqueueToolCall(
                         "call-1", "refund_order",
-                        JsonObject.builder().put("orderId", "O-1002").put("amount", 10.0).put("reason", "ok").build());
+                        JsonMaps.of("orderId", "O-1002", "amount", 10.0, "reason", "ok"));
             }
             return mock;
         });
@@ -1395,12 +1394,12 @@ class DemoRuntimeManagerTest {
             private final ToolDefinition definition = new ToolDefinition(
                     "refund_order",
                     "Refund one order after human approval",
-                    JsonObject.builder()
+                    JsonMaps.builder()
                             .put("type", "object")
-                            .put("properties", JsonObject.builder()
-                                    .put("orderId", JsonObject.builder().put("type", "string").build())
-                                    .put("amount", JsonObject.builder().put("type", "number").build())
-                                    .put("reason", JsonObject.builder().put("type", "string").build())
+                            .put("properties", JsonMaps.builder()
+                                    .put("orderId", JsonMaps.of("type", "string"))
+                                    .put("amount", JsonMaps.of("type", "number"))
+                                    .put("reason", JsonMaps.of("type", "string"))
                                     .build())
                             .build());
 
@@ -1417,12 +1416,12 @@ class DemoRuntimeManagerTest {
             @Override
             public CompletionStage<ToolResult> execute(
                     ToolCallContext context,
-                    JsonObject arguments,
+                    Map<String, Object> arguments,
                     CancellationToken cancellation,
                     ToolUpdateSink updates) {
                 executions.incrementAndGet();
                 return CompletableFuture.completedFuture(
-                        ToolResult.text("Refunded " + arguments.getString("orderId")));
+                        ToolResult.text("Refunded " + JsonMaps.getString(arguments, "orderId")));
             }
         };
     }

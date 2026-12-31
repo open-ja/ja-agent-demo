@@ -36,8 +36,9 @@ import io.github.kongweiguang.ja.skills.SkillsExtension;
 import io.github.kongweiguang.ja.skills.source.ClasspathSkillSource;
 import io.github.kongweiguang.ja.spring.actuator.JaHealthIndicator;
 import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
-import io.github.kongweiguang.ja.spring.properties.JaProperties;
-import io.github.kongweiguang.ja.spring.properties.JaStorageProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaSseProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaStorageProperties;
 import io.github.kongweiguang.ja.store.jdbc.JdbcAgentSchema;
 import io.github.kongweiguang.ja.store.jdbc.JdbcAgentStore;
 import io.github.kongweiguang.ja.store.local.LocalFileAttachmentBlobStore;
@@ -71,7 +72,7 @@ import org.springframework.core.type.AnnotatedTypeMetadata;
  * @author kongweiguang
  */
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties({DemoProperties.class, JaStorageProperties.class})
+@EnableConfigurationProperties(DemoProperties.class)
 public class DemoConfiguration {
     private static final Logger LOGGER = LoggerFactory.getLogger(DemoConfiguration.class);
     private static final List<String> SKILL_NAMES = List.of("incident-triage", "java-backend-review");
@@ -169,7 +170,7 @@ public class DemoConfiguration {
             LiveEventChannel liveEventChannel,
             AgentEventWireCodec wireCodec,
             JaProperties properties) {
-        JaProperties.SseProperties sse = properties.getSse();
+        JaSseProperties sse = properties.getSse();
         EventDeliveryOptions options = new EventDeliveryOptions(
                 sse.getBufferSize(),
                 EventDeliveryOptions.DEFAULT_REPLAY_PAGE_SIZE,

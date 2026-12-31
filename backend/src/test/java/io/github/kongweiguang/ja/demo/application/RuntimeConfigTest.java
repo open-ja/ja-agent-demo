@@ -4,7 +4,7 @@ package io.github.kongweiguang.ja.demo.application;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.kongweiguang.ja.spring.properties.JaProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
 import io.github.kongweiguang.ja.ai.model.ModelApi;
 import org.junit.jupiter.api.Test;
 

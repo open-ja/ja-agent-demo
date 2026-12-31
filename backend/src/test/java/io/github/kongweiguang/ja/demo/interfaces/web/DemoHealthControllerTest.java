@@ -10,7 +10,7 @@ import static org.mockito.Mockito.when;
 
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.HealthResponse;
-import io.github.kongweiguang.ja.spring.properties.JaStorageProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaStorageProperties;
 import java.math.BigDecimal;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;

@@ -4,7 +4,7 @@ package io.github.kongweiguang.ja.demo.interfaces.web;
 import io.github.kongweiguang.ja.demo.application.DemoConfiguration;
 import io.github.kongweiguang.ja.demo.application.DemoRuntimeManager;
 import io.github.kongweiguang.ja.demo.interfaces.web.DemoApiModels.HealthResponse;
-import io.github.kongweiguang.ja.spring.properties.JaStorageProperties;
+import io.github.kongweiguang.ja.starter.common.properties.JaStorageProperties;
 import javax.sql.DataSource;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.web.bind.annotation.GetMapping;
