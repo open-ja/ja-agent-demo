@@ -11,7 +11,8 @@
       (() => {
         try {
           const saved = localStorage.getItem('ja-studio-theme');
-          const dark = saved === 'dark';
+          const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          const dark = saved === 'dark' || (saved !== 'light' && prefersDark);
           document.documentElement.classList.toggle('dark', dark);
           document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
         } catch (_) {

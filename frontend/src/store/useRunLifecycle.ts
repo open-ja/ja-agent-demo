@@ -2248,7 +2248,7 @@ export function useRunLifecycle(params: UseRunLifecycleParams) {
       const runs = currentRunIdsForSession(sessionId);
       if (stream?.transportExhausted) {
         void manualResync();
-      } else if (runs.suspended) {
+      } else if (runs.suspended || stream?.paused) {
         void Promise.all([
           refreshRunSnapshot(sessionId, runs.suspended ?? runs.active ?? undefined, { syncStreamState: true }),
           refreshSessionSnapshot(sessionId),

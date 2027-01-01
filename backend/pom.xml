@@ -37,41 +37,46 @@
         <livekit-rtc.version>0.1.3</livekit-rtc.version>
     </properties>
 
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>io.github.kongweiguang</groupId>
+                <artifactId>ja-bom</artifactId>
+                <version>${ja.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
             <artifactId>ja-spring-boot-starter</artifactId>
-            <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
             <artifactId>ja-store-jdbc</artifactId>
-            <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
             <artifactId>ja-store-local</artifactId>
-            <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
             <artifactId>ja-skills</artifactId>
-            <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
             <artifactId>ja-mcp</artifactId>
-            <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
             <artifactId>ja-observability</artifactId>
-            <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
             <artifactId>ja-protocol</artifactId>
-            <version>${ja.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
@@ -125,7 +130,6 @@
         <dependency>
             <groupId>io.github.kongweiguang</groupId>
             <artifactId>ja-testkit</artifactId>
-            <version>${ja.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>

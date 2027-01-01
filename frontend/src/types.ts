@@ -424,9 +424,19 @@ export interface RuntimeValidationIssue {
 }
 
 export interface RuntimeDiagnostics {
+  version: string;
+  instanceId: string;
+  storeKind: string;
+  storeCapabilities: string[];
+  activeSessions: number;
+  activeRuns: number;
+  profiles: unknown[];
+  tools: unknown[];
+  extensions: unknown[];
+  validationIssues: Array<string | RuntimeValidationIssue>;
+  // Optional legacy/UI-computed aliases
   status?: string;
   healthy?: boolean;
-  version?: string;
   runtimeVersion?: string;
   frameworkVersion?: string;
   activeModel?: string;
@@ -435,7 +445,6 @@ export interface RuntimeDiagnostics {
   profileCount?: number;
   toolCount?: number;
   mcpServerCount?: number;
-  validationIssues: Array<string | RuntimeValidationIssue>;
   details?: Record<string, unknown>;
 }
 

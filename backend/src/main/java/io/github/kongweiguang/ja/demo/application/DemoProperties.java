@@ -342,6 +342,8 @@ public class DemoProperties {
         private Duration timeout = Duration.ofSeconds(5);
         private boolean requiresApproval = true;
         private String toolPrefix;
+        private boolean deferTools;
+        private boolean trustReadOnlyAnnotations;
 
         /** Returns the stable server identity. */
         public String getId() {
@@ -401,6 +403,26 @@ public class DemoProperties {
         /** Sets the optional model-facing tool prefix. */
         public void setToolPrefix(String toolPrefix) {
             this.toolPrefix = toolPrefix;
+        }
+
+        /** Returns whether discovered MCP tools default to deferred loading behind tool_search. */
+        public boolean isDeferTools() {
+            return deferTools;
+        }
+
+        /** Sets whether discovered MCP tools default to deferred loading behind tool_search. */
+        public void setDeferTools(boolean deferTools) {
+            this.deferTools = deferTools;
+        }
+
+        /** Returns whether read-only annotations from this MCP server may be trusted. */
+        public boolean isTrustReadOnlyAnnotations() {
+            return trustReadOnlyAnnotations;
+        }
+
+        /** Sets whether read-only annotations from this MCP server may be trusted. */
+        public void setTrustReadOnlyAnnotations(boolean trustReadOnlyAnnotations) {
+            this.trustReadOnlyAnnotations = trustReadOnlyAnnotations;
         }
 
         /** Prevents transport headers and URL credentials from appearing in diagnostic logs. */

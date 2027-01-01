@@ -206,7 +206,7 @@ class DemoBackendToolsTest {
     @Test
     void refundOrderRequiresApprovalAndExposesCanonicalTools() {
         DemoBackendTools tools = new DemoBackendTools(null, new DemoRefundLedger());
-        List<AgentTool> scanned = new ReflectiveToolRegistrar().scan(tools);
+        List<AgentTool> scanned = ReflectiveToolRegistrar.shared().scan(tools);
 
         List<String> names = scanned.stream()
                 .map(tool -> tool.definition().name())

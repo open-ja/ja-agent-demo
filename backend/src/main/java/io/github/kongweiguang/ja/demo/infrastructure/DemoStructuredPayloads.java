@@ -8,6 +8,7 @@ import io.github.kongweiguang.ja.ai.model.AttachmentContent;
 import io.github.kongweiguang.ja.ai.model.CompletionRequest;
 import io.github.kongweiguang.ja.ai.model.ContentBlock;
 import io.github.kongweiguang.ja.ai.model.DocumentContent;
+import io.github.kongweiguang.ja.ai.model.ImageContent;
 import io.github.kongweiguang.ja.ai.model.MediaModality;
 import io.github.kongweiguang.ja.ai.model.Message;
 import io.github.kongweiguang.ja.ai.model.TextContent;
@@ -104,10 +105,11 @@ final class DemoStructuredPayloads {
         for (Message message : request.messages()) {
             for (ContentBlock block : contentBlocks(message)) {
                 if (block instanceof AttachmentContent attachment) {
+                    boolean urlSource = attachment instanceof ImageContent img && img.isUrl();
                     String fileName = attachment instanceof DocumentContent document
                             ? document.fileName()
-                            : null;
-                    long bytes = attachment.isInline() ? decodedBytes(attachment.base64Data()) : 0L;
+                            : (urlSource ? "(remote image URL)" : null);
+                    long bytes = attachment.isInline() ? decodedBytes(attachment.base64Data()) : -1L;
                     result.add(new ReceivedAttachment(
                             attachment.modality(),
                             attachment.mimeType(),

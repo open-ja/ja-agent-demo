@@ -479,7 +479,10 @@ export function Composer({ active = true, submitting, onSubmit }: ComposerProps)
             onChange={(event) => setText(event.target.value)}
             onPaste={handlePaste}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (event.key === 'Enter'
+                && !event.shiftKey
+                && !event.nativeEvent.isComposing
+                && event.nativeEvent.keyCode !== 229) {
                 event.preventDefault();
                 void handleSubmit();
               }

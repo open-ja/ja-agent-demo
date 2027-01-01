@@ -16,11 +16,20 @@ server:
   forward-headers-strategy: ${JA_DEMO_FORWARD_HEADERS_STRATEGY:framework}
 
 ja:
+  storage:
+    jdbc:
+      auto-install-schema: ${JA_STORAGE_JDBC_AUTO_INSTALL_SCHEMA:false}
   demo:
-    # Production never reads developer credential files and does not enable Vite origins.
+    # Production never reads developer credential files, does not enable Vite origins,
+    # and disables unconfigured demo voice credentials by default.
     read-local-pi-auth: false
     allowed-origins: []
     capability-overrides: []
+    voice:
+      enabled: ${JA_VOICE_ENABLED:false}
+      livekit:
+        api-key: ${JA_VOICE_LIVEKIT_API_KEY:}
+        api-secret: ${JA_VOICE_LIVEKIT_API_SECRET:}
 
 logging:
   level:

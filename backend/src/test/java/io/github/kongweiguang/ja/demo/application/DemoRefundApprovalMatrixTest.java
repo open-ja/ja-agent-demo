@@ -167,7 +167,7 @@ class DemoRefundApprovalMatrixTest {
     private static DemoRuntimeManagerTest.Harness harness(
             InMemoryAgentStore store, DemoRefundLedger ledger) {
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
-        List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
+        List<AgentTool> tools = ReflectiveToolRegistrar.shared().scan(backendTools);
         return DemoRuntimeManagerTest.Harness.create(
                 store, new DemoSimulatedProvider(), tools, backendTools, ledger);
     }

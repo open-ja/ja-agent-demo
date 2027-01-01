@@ -2850,12 +2850,13 @@ public final class DemoRuntimeManager implements AutoCloseable {
         }
     }
 
+    private static final io.github.kongweiguang.ja.ai.json.JacksonJsonCodec SHARED_JSON_CODEC =
+            new io.github.kongweiguang.ja.ai.json.JacksonJsonCodec();
+
     /** Converts a generic Jackson-decoded map into an immutable pure-JDK JSON map. */
     private static Map<String, Object> toJsonObject(Map<String, Object> values) {
-        io.github.kongweiguang.ja.ai.json.JacksonJsonCodec codec =
-                new io.github.kongweiguang.ja.ai.json.JacksonJsonCodec();
         try {
-            return codec.parseObject(JSON_MAPPER.writeValueAsString(values));
+            return SHARED_JSON_CODEC.parseObject(JSON_MAPPER.writeValueAsString(values));
         } catch (Exception error) {
             throw JaException.invalidArgument("Invalid JSON values payload");
         }

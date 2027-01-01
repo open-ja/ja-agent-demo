@@ -47,6 +47,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -73,8 +74,10 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  */
 @RestController
 @RequestMapping("/api/v1/compat")
+@ConditionalOnProperty(prefix = "ja.agent.protocol", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class ProtocolCompatV1Controller {
     private static final Logger LOGGER = LoggerFactory.getLogger(ProtocolCompatV1Controller.class);
+    private static final JsonCodec SHARED_CODEC = JacksonJsonCodec.shared();
     private static final Duration SSE_TIMEOUT = Duration.ofMinutes(10);
     private static final Duration NON_STREAMING_TIMEOUT = Duration.ofMinutes(3);
     private static final String SESSION_ID_HEADER = "X-Ja-Session-Id";
@@ -114,7 +117,7 @@ public class ProtocolCompatV1Controller {
                 ? ProtocolResponseOptions.defaults()
                 : defaultResponseOptions;
         this.principalResolver = Objects.requireNonNull(principalResolver, "principalResolver");
-        this.codec = new JacksonJsonCodec();
+        this.codec = SHARED_CODEC;
         this.openAiConverter = new OpenAiChatRequestConverter(codec, effectiveMediaPolicy);
         this.anthropicConverter = new AnthropicMessagesRequestConverter(codec, effectiveMediaPolicy);
         this.geminiConverter = new GeminiGenerateRequestConverter(codec, effectiveMediaPolicy);

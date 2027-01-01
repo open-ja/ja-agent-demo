@@ -315,7 +315,7 @@ public class DemoBackendTools {
     /** Searches the built-in Ja 1.0 architecture and operations knowledge base. */
     @JaTool(
             name = "knowledge_search",
-            description = "Search built-in Ja 1.0 runtime, JDBC 10-table store, Suspension, Skills, MCP, and observability knowledge.",
+            description = "Search built-in Ja 1.0 runtime, JDBC 5-table WAL v2 store, Suspension, Skills, MCP, and observability knowledge.",
             readOnly = true,
             concurrencySafe = true,
             replayPolicy = ReplayPolicy.SAFE)

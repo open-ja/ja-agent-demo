@@ -24,7 +24,7 @@ class DemoDeferredToolsTest {
     @Test
     void scansAllFourDeferredToolsWithExpectedFlagsAndTags() {
         DemoDeferredTools bean = new DemoDeferredTools();
-        List<AgentTool> scanned = new ReflectiveToolRegistrar().scan(bean);
+        List<AgentTool> scanned = ReflectiveToolRegistrar.shared().scan(bean);
 
         assertThat(scanned)
                 .extracting(tool -> tool.definition().name())

@@ -285,8 +285,11 @@ final class DemoReportRenderer {
                         .append(attachment.fileName() == null
                                 ? "(inline image)"
                                 : tableCell(attachment.fileName(), 120))
-                        .append("`，解码后约 `").append(attachment.decodedBytes())
-                        .append("` 字节。\n");
+                        .append("`，")
+                        .append(attachment.decodedBytes() < 0
+                                ? "远端 URL 引用"
+                                : "解码后约 `" + attachment.decodedBytes() + "` 字节")
+                        .append("。\n");
             }
             report.append("\n所有 `ImageContent` / `DocumentContent` 均保留真实 `mimeType`、"
                     + "`fileName`（文档）与 `modality()`；Provider 未伪造附件类型。\n");
@@ -374,7 +377,11 @@ final class DemoReportRenderer {
                     .append(attachment.fileName() == null
                             ? "(inline image)"
                             : tableCell(attachment.fileName(), 120))
-                    .append("` | ").append(attachment.decodedBytes()).append(" bytes |\n");
+                    .append("` | ")
+                    .append(attachment.decodedBytes() < 0
+                            ? "remote URL"
+                            : attachment.decodedBytes() + " bytes")
+                    .append(" |\n");
         }
     }
 

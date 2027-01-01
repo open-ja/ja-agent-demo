@@ -48,7 +48,7 @@ interface PromptCard {
   wide?: boolean;
 }
 
-const INCIDENT_CONTRACT_ID = 'incident_report_v1';
+const INCIDENT_CONTRACT_ID = 'incident-report';
 
 const promptCards: PromptCard[] = [
   {

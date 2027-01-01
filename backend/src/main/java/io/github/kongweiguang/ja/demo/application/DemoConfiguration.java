@@ -10,12 +10,9 @@ import io.github.kongweiguang.ja.agent.context.PromptSection;
 import io.github.kongweiguang.ja.agent.extension.AgentExtension;
 import io.github.kongweiguang.ja.agent.middleware.AgentMiddleware;
 import io.github.kongweiguang.ja.agent.middleware.ToolGuardrail;
-import io.github.kongweiguang.ja.agent.session.attachment.AttachmentBlobStore;
-import io.github.kongweiguang.ja.agent.session.attachment.InMemoryAttachmentBlobStore;
 import io.github.kongweiguang.ja.agent.store.AgentStore;
 import io.github.kongweiguang.ja.agent.delivery.LiveEventChannel;
 import io.github.kongweiguang.ja.agent.tool.AgentTool;
-import io.github.kongweiguang.ja.agent.tool.InMemoryToolOutputStore;
 import io.github.kongweiguang.ja.agent.tool.ToolOutputStore;
 import io.github.kongweiguang.ja.agent.tool.search.ToolSearchOptions;
 import io.github.kongweiguang.ja.agent.trace.ExecutionTraceBridge;
@@ -39,12 +36,6 @@ import io.github.kongweiguang.ja.spring.autoconfigure.JaToolBeanScanner;
 import io.github.kongweiguang.ja.starter.common.properties.JaProperties;
 import io.github.kongweiguang.ja.starter.common.properties.JaSseProperties;
 import io.github.kongweiguang.ja.starter.common.properties.JaStorageProperties;
-import io.github.kongweiguang.ja.store.jdbc.JdbcAgentSchema;
-import io.github.kongweiguang.ja.store.jdbc.JdbcAgentStore;
-import io.github.kongweiguang.ja.store.local.LocalFileAttachmentBlobStore;
-import io.github.kongweiguang.ja.store.local.LocalFileToolOutputStore;
-import java.nio.file.Path;
-import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -52,22 +43,17 @@ import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.ConditionContext;
-import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.ConfigurationCondition;
 import org.springframework.core.env.Environment;
-import org.springframework.core.type.AnnotatedTypeMetadata;
 
 /**
- * Clean-slate Ja 1.0 composition root for JDBC persistence with filesystem-backed attachment blobs
- * and offloaded tool outputs, shared live event delivery, Skills, optional MCP, and hot-swappable
- * runtime generations.
+ * Clean-slate Ja 1.0 composition root delegating storage, inline JDBC attachments, and
+ * {@code ToolOutputStore} wiring directly to the Ja Spring Boot Starter auto-configurations,
+ * while contributing shared live event delivery, Skills, optional MCP, and hot-swappable runtime
+ * generations.
  *
  * @author kongweiguang
  */
@@ -91,60 +77,6 @@ public class DemoConfiguration {
             return hasDataSource ? "jdbc" : "local";
         }
         return mode.name().toLowerCase(Locale.ROOT);
-    }
-
-    /**
-     * Stores attachment binaries in memory under {@code ephemeral} mode, or durably on disk under
-     * {@code {localDir}/blobs} for persistent storage modes.
-     */
-    @Bean(destroyMethod = "close")
-    @ConditionalOnMissingBean(AttachmentBlobStore.class)
-    public AttachmentBlobStore localAttachmentBlobStore(JaStorageProperties storageProperties) {
-        if (storageProperties.getMode() == JaStorageProperties.Mode.EPHEMERAL) {
-            return new InMemoryAttachmentBlobStore();
-        }
-        Path blobsDir = Path.of(storageProperties.getLocal().getDir()).resolve("blobs");
-        return new LocalFileAttachmentBlobStore(blobsDir);
-    }
-
-    /**
-     * Stores offloaded large tool outputs in memory under {@code ephemeral} mode, or durably on
-     * disk partitioned by {@code SessionKey} for persistent modes.
-     *
-     * <p>Uses Spring's inferred destroy method so {@code LocalFileToolOutputStore#close()} runs on
-     * shutdown while {@code InMemoryToolOutputStore} requires no close hook.
-     */
-    @Bean
-    @ConditionalOnMissingBean(ToolOutputStore.class)
-    public ToolOutputStore localToolOutputStore(JaStorageProperties storageProperties) {
-        if (storageProperties.getMode() == JaStorageProperties.Mode.EPHEMERAL) {
-            return new InMemoryToolOutputStore();
-        }
-        Path toolOutputsDir = Path.of(storageProperties.getLocal().getDir()).resolve("tool-outputs");
-        return new LocalFileToolOutputStore(toolOutputsDir);
-    }
-
-    /**
-     * Installs or verifies the Ja schema and provides the unified {@link JdbcAgentStore} when
-     * {@code ja.storage.mode} resolves to {@code jdbc}.
-     *
-     * <p>Honors {@code ja.storage.jdbc.auto-install-schema}; when {@code false}, startup verifies
-     * the existing schema instead of mutating DDL.
-     */
-    @Bean
-    @Conditional(JdbcStoreModeCondition.class)
-    @ConditionalOnMissingBean(AgentStore.class)
-    public JdbcAgentStore jdbcAgentStore(
-            DataSource dataSource,
-            AttachmentBlobStore attachmentBlobStore,
-            JaStorageProperties storageProperties) {
-        if (storageProperties.getJdbc().isAutoInstallSchema()) {
-            JdbcAgentSchema.install(dataSource);
-        } else {
-            JdbcAgentSchema.verify(dataSource);
-        }
-        return new JdbcAgentStore(
-                dataSource, new JacksonJsonCodec(), Clock.systemUTC(), attachmentBlobStore);
     }
 
     /** Shared transient live channel preserved across configuration hot swaps. */
@@ -209,6 +141,8 @@ public class DemoConfiguration {
                         .timeout(server.getTimeout())
                         .requiresApproval(server.isRequiresApproval())
                         .toolPrefix(server.getToolPrefix())
+                        .deferTools(server.isDeferTools())
+                        .trustReadOnlyAnnotations(server.isTrustReadOnlyAnnotations())
                         .build());
             } catch (RuntimeException error) {
                 LOGGER.warn("Ignoring invalid optional MCP server definition: {}",
@@ -311,35 +245,5 @@ public class DemoConfiguration {
                 effectiveMode,
                 manager.currentRuntime().autoRecovery(),
                 probeDataSource);
-    }
-
-    /**
-     * Activates the demo {@link JdbcAgentStore} bean only when {@code ja.storage.mode} is
-     * {@code jdbc}, or {@code auto} with a {@link DataSource} bean present.
-     *
-     * @author kongweiguang
-     */
-    static final class JdbcStoreModeCondition implements ConfigurationCondition {
-        @Override
-        public ConfigurationPhase getConfigurationPhase() {
-            return ConfigurationPhase.REGISTER_BEAN;
-        }
-
-        @Override
-        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            String raw = context.getEnvironment().getProperty("ja.storage.mode");
-            String mode = raw == null || raw.isBlank()
-                    ? "auto"
-                    : raw.trim().toLowerCase(Locale.ROOT);
-            if ("jdbc".equals(mode)) {
-                return true;
-            }
-            if (!"auto".equals(mode)) {
-                return false;
-            }
-            ConfigurableListableBeanFactory beanFactory = context.getBeanFactory();
-            return beanFactory != null
-                    && beanFactory.getBeanNamesForType(DataSource.class, true, false).length > 0;
-        }
     }
 }

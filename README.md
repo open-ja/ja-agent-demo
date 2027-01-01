@@ -124,7 +124,7 @@ Vite 开发地址为 `http://localhost:5173` 或 `http://127.0.0.1:5173`，后�
 ### Ja 0.3.6 关键语义与对齐说明
 
 - **延迟工具搜索（Deferred Tool Search）与多协议网关**：默认开启 `ja.agent.tool-search.enabled=true`（内置 `tool_search` + 纯 JDK 字段加权 BM25），常驻工具与延迟工具分离加载以保护 Prompt Cache 前缀；前端 Capabilities Inspector 展示 Deferred 分组徽章，`ToolCallCard` 专项渲染 `tool_search` 命中芯片，并内置 **`ProtocolPlayground`** 支持 5 套协议（OpenAI / Anthropic / Gemini / AG-UI 1.0 / Vercel AI SDK v1）在线试跑与片段复制。
-- **短坐标与 12 表零 BLOB 存储**：后端依赖已切换为 `io.github.kongweiguang:ja-*` `0.3.6` 短坐标与统一 `ja.storage.*` 配置；`ja-store-jdbc` 安装 12 张表（含 `ja_run_command`，零 DB BLOB，标量 `estimated_cost_currency`/`estimated_cost_amount` + `idx_ja_run_cost`），附件与卸载工具输出由 `ja-store-local`（单层 64 字符 SHA-256 分区目录）管理。
+- **短坐标与 5 表 ACID WAL v2 存储**：后端依赖通过 `ja-bom` 管理 `io.github.kongweiguang:ja-*` `0.3.6` 短坐标与统一 `ja.storage.*` 配置；`ja-store-jdbc` 安装 5 张表（`ja_schema_meta`、`ja_session_index`、`ja_session_wal`、`ja_session_attachment`、`ja_tool_output`），附件默认内联 `payload_bytes`，超长工具输出经 `JdbcToolOutputStore` 落表；在 `local` 模式下由 `LocalStorageBundle`（单层 64 字符 SHA-256 分区目录）统一管理并支持删除级联清理。
 - **持久控制命令、`PAUSED` 与 `EXTERNAL_CALL`**：`STEER`、`FOLLOW_UP`、`PAUSE` 与 `RESUME` 均经 `ja_run_command` 持久化；支持安全边界暂停/恢复（`RunState.PAUSED`）以及客户端执行的外部工具委派（`SuspensionKind.EXTERNAL_CALL` / `browser_capture_context`）。
 - **内置内容守卫与大输出卸载**：默认启用 `PromptInjectionGuardrail`（`BLOCK`）、`PiiRedactionGuardrail` 与工具输出卸载（`OffloadingToolOutputProjector` + `read_tool_output`）。
 - **`CANCEL_REQUESTED` 与 `CANCELLED` 分离**：取消请求通过 `CancelResult` 区分意图落盘（`CANCEL_REQUESTED`，活动节点仍会续租并安全提交已确认工具事实）与终态已确认（`CANCELLED`）；子任务取消同样返回真实状态。前端与子任务父句柄选择严格区分两者，不把 `CANCEL_REQUESTED` 当作已完成取消或可用父 Run。

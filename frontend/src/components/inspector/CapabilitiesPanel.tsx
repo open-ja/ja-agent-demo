@@ -452,6 +452,16 @@ export function CapabilitiesPanel() {
                     {runtimeVersion && (
                       <span className="font-mono text-[10px] text-faint">Ja {runtimeVersion}</span>
                     )}
+                    {diagnostics.storeKind && (
+                      <span className="rounded bg-subtle px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                        store: {diagnostics.storeKind}
+                      </span>
+                    )}
+                    {typeof diagnostics.activeSessions === 'number' && (
+                      <span className="text-[10px] text-faint">
+                        活跃会话 {diagnostics.activeSessions} · 运行中 {diagnostics.activeRuns ?? 0}
+                      </span>
+                    )}
                   </div>
                   {issues.length > 0 && (
                     <ul className="mt-2.5 space-y-1.5">

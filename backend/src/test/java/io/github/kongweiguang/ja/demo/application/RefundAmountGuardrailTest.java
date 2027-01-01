@@ -54,7 +54,7 @@ class RefundAmountGuardrailTest {
             throws Exception {
         DemoRefundLedger ledger = new DemoRefundLedger();
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
-        List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
+        List<AgentTool> tools = ReflectiveToolRegistrar.shared().scan(backendTools);
         ModelProvider provider = new StubRefundProvider(
                 JsonMaps.builder()
                         .put("orderId", "ORD-BAD-" + label)
@@ -81,7 +81,7 @@ class RefundAmountGuardrailTest {
     void guardrailRejectsStringAmountWithRawScaleThree() throws Exception {
         DemoRefundLedger ledger = new DemoRefundLedger();
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
-        List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
+        List<AgentTool> tools = ReflectiveToolRegistrar.shared().scan(backendTools);
         ModelProvider provider = new StubRefundProvider(
                 JsonMaps.builder()
                         .put("orderId", "ORD-BAD-STR")
@@ -108,7 +108,7 @@ class RefundAmountGuardrailTest {
     void guardrailAllowsValidAmountAndOpensApprovalSuspension() throws Exception {
         DemoRefundLedger ledger = new DemoRefundLedger();
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
-        List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
+        List<AgentTool> tools = ReflectiveToolRegistrar.shared().scan(backendTools);
         ModelProvider provider = new StubRefundProvider(
                 JsonMaps.builder()
                         .put("orderId", "ORD-GOOD-1")

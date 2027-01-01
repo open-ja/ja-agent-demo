@@ -3,7 +3,10 @@ package io.github.kongweiguang.ja.demo.voice;
 
 import jakarta.annotation.PostConstruct;
 import java.time.Duration;
+import java.util.Arrays;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.core.env.Environment;
 
 /**
  * Externalized configuration for the LiveKit digital-human voice mode under
@@ -20,6 +23,12 @@ public class VoiceProperties {
     private LiveKit livekit = new LiveKit();
     private Speech speech = new Speech();
     private Pipeline pipeline = new Pipeline();
+    private Environment environment;
+
+    @Autowired(required = false)
+    public void setEnvironment(Environment environment) {
+        this.environment = environment;
+    }
 
     public boolean isEnabled() {
         return enabled;
@@ -75,10 +84,21 @@ public class VoiceProperties {
             requireNonBlank(livekit.getUrl(), "ja.demo.voice.livekit.url");
             requireNonBlank(livekit.getApiKey(), "ja.demo.voice.livekit.api-key");
             requireNonBlank(livekit.getApiSecret(), "ja.demo.voice.livekit.api-secret");
+            if (isProdProfile()
+                    && ("devkey".equals(livekit.getApiKey()) || "secret".equals(livekit.getApiSecret()))) {
+                throw new IllegalArgumentException(
+                        "Default LiveKit dev credentials (devkey/secret) are forbidden in prod profile");
+            }
             requireNonBlank(speech.getBaseUrl(), "ja.demo.voice.speech.base-url");
             requireNonBlank(speech.getSttModel(), "ja.demo.voice.speech.stt-model");
             requireNonBlank(speech.getTtsModel(), "ja.demo.voice.speech.tts-model");
         }
+    }
+
+    private boolean isProdProfile() {
+        return environment != null
+                && Arrays.stream(environment.getActiveProfiles())
+                        .anyMatch("prod"::equalsIgnoreCase);
     }
 
     /** Returns the LiveKit URL advertised to browsers, falling back to the internal signaling URL. */

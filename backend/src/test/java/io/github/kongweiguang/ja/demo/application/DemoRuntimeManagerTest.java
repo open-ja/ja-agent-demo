@@ -288,7 +288,7 @@ class DemoRuntimeManagerTest {
     void outcomeUnknownDrillLeavesSingleLedgerRowAfterConfirmSucceeded() throws Exception {
         DemoRefundLedger ledger = new DemoRefundLedger();
         DemoBackendTools backendTools = new DemoBackendTools(null, ledger);
-        List<AgentTool> tools = new ReflectiveToolRegistrar().scan(backendTools);
+        List<AgentTool> tools = ReflectiveToolRegistrar.shared().scan(backendTools);
         try (Harness harness = Harness.create(
                 new InMemoryAgentStore(), new DemoSimulatedProvider(), tools, backendTools, ledger)) {
             DemoRuntimeManager manager = harness.manager();
